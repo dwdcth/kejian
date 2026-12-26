@@ -68,6 +68,7 @@ pub struct SjglApp {
     pub new_task_draft: String,
     pub note_search: String,
     pub note_body_draft: String,
+    pub source_split_dirty: bool,
     pub note_editor_mode: crate::state::NoteEditorMode,
     pub note_canvas: crate::rich_canvas::NoteCanvasState,
     pub expanded_note_folders: HashSet<sjgl_core::Id>,
@@ -117,16 +118,42 @@ impl SjglApp {
             .filter(|n| n.is_folder)
             .map(|n| n.id)
             .collect();
-        let (first_note_id, first_note_title, first_note_body, first_folder_id) = snap
+        let (
+            first_note_id,
+            first_note_title,
+            first_note_body,
+            first_note_format,
+            first_folder_id,
+        ) = snap
             .notes
             .iter()
             .find(|n| !n.is_folder)
-            .map(|n| (Some(n.id), n.title.clone(), n.body.clone(), n.parent_note_id))
-            .unwrap_or((None, String::new(), String::new(), None));
-        let note_canvas = crate::rich_canvas::NoteCanvasState::new_from_markdown(
+            .map(|n| {
+                (
+                    Some(n.id),
+                    n.title.clone(),
+                    n.body.clone(),
+                    n.format,
+                    n.parent_note_id,
+                )
+            })
+            .unwrap_or((
+                None,
+                String::new(),
+                String::new(),
+                sjgl_core::NoteFormat::Docxml,
+                None,
+            ));
+        let first_note_md = sjgl_notes::engine::doc_to_markdown(
+            &first_note_body,
+            &first_note_title,
+            first_note_format,
+        );
+        let note_canvas = crate::rich_canvas::NoteCanvasState::new_from_note(
             first_note_id,
             &first_note_title,
             &first_note_body,
+            first_note_format,
         );
         let first_task_id = snap.tasks.first().map(|t| t.id);
         let first_conflict_id = snap.conflicts.first().map(|c| c.id);
@@ -161,7 +188,8 @@ impl SjglApp {
             quick_capture_draft: String::new(),
             new_task_draft: String::new(),
             note_search: String::new(),
-            note_body_draft: first_note_body,
+            note_body_draft: first_note_md,
+            source_split_dirty: false,
             note_editor_mode: crate::state::NoteEditorMode::Wysiwyg,
             note_canvas,
             expanded_note_folders: initial_folders.clone(),
@@ -448,6 +476,7 @@ impl SjglApp {
             }
             let title = n.title.clone();
             let body = n.body.clone();
+            let format = n.format;
             self.selected_folder_id = n.parent_note_id;
             self.selected_note_id = Some(note_id);
             if !self.open_note_tabs.contains(&note_id) {
@@ -455,12 +484,19 @@ impl SjglApp {
             }
             self.selected_revision_id = None;
             self.note_find_idx = 0;
-            self.note_body_draft = body.clone();
+            self.note_body_draft = sjgl_notes::engine::doc_to_markdown(&body, &title, format);
+            self.source_split_dirty = false;
             self.note_canvas
-                .sync_from_markdown(Some(note_id), &title, &body);
+                .sync_from_note(Some(note_id), &title, &body, format);
         } else {
             self.selected_note_id = Some(note_id);
-            self.note_canvas.sync_from_markdown(Some(note_id), "", "");
+            self.source_split_dirty = false;
+            self.note_canvas.sync_from_note(
+                Some(note_id),
+                "",
+                "",
+                sjgl_core::NoteFormat::Markdown,
+            );
         }
         self.note_canvas.open_block_menu = None;
         self.note_canvas.slash_selected_idx = 0;
@@ -484,7 +520,9 @@ impl SjglApp {
             } else {
                 self.selected_note_id = None;
                 self.note_body_draft.clear();
-                self.note_canvas.sync_from_markdown(None, "", "");
+                self.source_split_dirty = false;
+                self.note_canvas
+                    .sync_from_note(None, "", "", sjgl_core::NoteFormat::Markdown);
             }
         }
     }
@@ -524,6 +562,7 @@ impl SjglApp {
                 project_name: None,
                 task_id: None,
                 parent_note_id: None,
+                format: sjgl_core::NoteFormat::Folder,
                 is_folder: true,
                 pinned: false,
                 archived: false,
@@ -539,16 +578,18 @@ impl SjglApp {
             fid
         };
         let nid = uuid::Uuid::new_v4();
-        let body = format!("# {date_str}\n\n## 今日重点\n\n- [ ] \n\n## 时间记录\n\n- @time 09:00-09:30 晨间规划\n");
+        let md = format!("# {date_str}\n\n## 今日重点\n\n- [ ] \n\n## 时间记录\n\n- @time 09:00-09:30 晨间规划\n");
+        let body = sjgl_notes::engine::markdown_to_docxml(&md, &date_str);
         self.snap.notes.push(NoteVm {
             id: nid,
             title: date_str.clone(),
             visibility: "private".into(),
-            body: body.clone(),
+            body,
             project_id: None,
             project_name: None,
             task_id: None,
             parent_note_id: Some(folder_id),
+            format: sjgl_core::NoteFormat::Docxml,
             is_folder: false,
             pinned: false,
             archived: false,
@@ -588,7 +629,8 @@ impl SjglApp {
             });
         } else {
             let nid = uuid::Uuid::new_v4();
-            let body = format!("# {clean}\n\n");
+            let md = format!("# {clean}\n\n");
+            let body = sjgl_notes::engine::markdown_to_docxml(&md, clean);
             self.snap.notes.push(NoteVm {
                 id: nid,
                 title: clean.to_string(),
@@ -598,6 +640,7 @@ impl SjglApp {
                 project_name: None,
                 task_id: None,
                 parent_note_id: self.selected_folder_id,
+                format: sjgl_core::NoteFormat::Docxml,
                 is_folder: false,
                 pinned: false,
                 archived: false,
@@ -660,6 +703,7 @@ impl SjglApp {
                 .map(|r| r.body.clone())
         {
             let title = n.title.clone();
+            let format = n.format;
             let old_body = std::mem::replace(&mut n.body, rev_body.clone());
             n.revisions.insert(
                 0,
@@ -671,9 +715,11 @@ impl SjglApp {
                 },
             );
             n.updated_label = "刚刚".into();
-            self.note_body_draft = rev_body.clone();
+            self.note_body_draft = sjgl_notes::engine::doc_to_markdown(&rev_body, &title, format);
+            self.source_split_dirty = false;
+            self.note_canvas.dirty = false;
             self.note_canvas
-                .sync_from_markdown(Some(note_id), &title, &rev_body);
+                .sync_from_note(Some(note_id), &title, &rev_body, format);
             self.note_canvas.dirty = false;
             self.selected_revision_id = None;
             self.push_toast(ToastTone::Success, "已恢复到选中历史版本");
@@ -689,7 +735,8 @@ impl SjglApp {
             return;
         }
         if let Some(n) = self.snap.notes.iter_mut().find(|x| x.id == source_note_id)
-            && let Some(updated) = link_first_mention(&n.body, target_title)
+            && let Some(updated) =
+                link_first_mention_for_format(&n.body, &n.title, n.format, target_title)
         {
             n.body = updated;
             self.push_toast(ToastTone::Success, format!("已转为双链：[[{target_title}]]"));
@@ -720,7 +767,8 @@ impl SjglApp {
             });
         } else {
             let id = uuid::Uuid::new_v4();
-            let body = format!("# {title}\n\n- [ ] 待办任务 +项目 30m\n");
+            let md = format!("# {title}\n\n- [ ] 待办任务 +项目 30m\n");
+            let body = sjgl_notes::engine::markdown_to_docxml(&md, &title);
             self.snap.notes.insert(
                 0,
                 NoteVm {
@@ -732,6 +780,7 @@ impl SjglApp {
                     project_name: None,
                     task_id: None,
                     parent_note_id,
+                    format: sjgl_core::NoteFormat::Docxml,
                     is_folder: false,
                     pinned: false,
                     archived: false,
@@ -745,8 +794,14 @@ impl SjglApp {
             );
             self.selected_note_id = Some(id);
             self.selected_folder_id = parent_note_id;
-            self.note_body_draft = body.clone();
-            self.note_canvas.sync_from_markdown(Some(id), &title, &body);
+            self.note_body_draft = md;
+            self.source_split_dirty = false;
+            self.note_canvas.sync_from_note(
+                Some(id),
+                &title,
+                &body,
+                sjgl_core::NoteFormat::Docxml,
+            );
             self.note_canvas.open_block_menu = None;
             self.note_canvas.slash_selected_idx = 0;
         }
@@ -778,6 +833,7 @@ impl SjglApp {
                 project_name: None,
                 task_id: None,
                 parent_note_id,
+                format: sjgl_core::NoteFormat::Folder,
                 is_folder: true,
                 pinned: false,
                 archived: false,
@@ -864,7 +920,9 @@ impl SjglApp {
                 } else {
                     self.selected_note_id = None;
                     self.note_body_draft.clear();
-                    self.note_canvas.sync_from_markdown(None, "", "");
+                    self.source_split_dirty = false;
+                    self.note_canvas
+                        .sync_from_note(None, "", "", sjgl_core::NoteFormat::Markdown);
                 }
             }
             self.push_toast(ToastTone::Info, "已删除（子项已自动上移）");
@@ -941,6 +999,7 @@ impl SjglApp {
                     self.note_canvas
                         .insert_uploaded_image(&url, caption.as_deref());
                     self.note_body_draft = self.note_canvas.to_markdown();
+                    self.source_split_dirty = false;
                     self.note_canvas.dirty = true;
                     self.note_canvas.invalidate_layout();
                     self.push_toast(ToastTone::Success, "图片已保存并插入笔记");
@@ -958,9 +1017,36 @@ impl SjglApp {
         let Some(note_id) = self.selected_note_id else {
             return;
         };
-        if self.note_editor_mode == crate::state::NoteEditorMode::Wysiwyg {
-            self.note_body_draft = self.note_canvas.to_markdown();
-        }
+        let (body, fmt) = match self.note_editor_mode {
+            crate::state::NoteEditorMode::Wysiwyg => {
+                self.note_body_draft = self.note_canvas.to_markdown();
+                self.source_split_dirty = false;
+                (self.note_canvas.to_docxml(), sjgl_core::NoteFormat::Docxml)
+            }
+            crate::state::NoteEditorMode::SourceSplit if !self.source_split_dirty => (
+                self.note_canvas.to_docxml(),
+                sjgl_core::NoteFormat::Docxml,
+            ),
+            crate::state::NoteEditorMode::SourceSplit => {
+                let title = self
+                    .snap
+                    .notes
+                    .iter()
+                    .find(|n| n.id == note_id)
+                    .map(|n| n.title.clone())
+                    .unwrap_or_default();
+                let xml = sjgl_notes::engine::markdown_to_docxml(&self.note_body_draft, &title);
+                self.note_canvas.dirty = false;
+                self.note_canvas.sync_from_note(
+                    Some(note_id),
+                    &title,
+                    &xml,
+                    sjgl_core::NoteFormat::Docxml,
+                );
+                self.source_split_dirty = false;
+                (xml, sjgl_core::NoteFormat::Docxml)
+            }
+        };
         let auto_extract = self
             .snap
             .notes
@@ -968,9 +1054,9 @@ impl SjglApp {
             .find(|n| n.id == note_id)
             .map(|n| n.auto_extract_tasks)
             .unwrap_or(true);
-        let body = self.note_body_draft.clone();
         if let Some(n) = self.snap.notes.iter_mut().find(|n| n.id == note_id) {
             n.body = body.clone();
+            n.format = fmt;
             n.updated_label = "刚刚".into();
         }
         self.send_cmd(WorkerCmd::SaveNote {
@@ -1010,6 +1096,8 @@ impl SjglApp {
                 *line = line.replacen("[x]", "[ ]", 1).replacen("[X]", "[ ]", 1);
             }
             self.note_body_draft = lines.join("\n");
+            self.source_split_dirty = true;
+            self.note_canvas.dirty = true;
         }
     }
 
@@ -1563,15 +1651,30 @@ impl SjglApp {
                         if !self.open_note_tabs.contains(&first.id) {
                             self.open_note_tabs.push(first.id);
                         }
-                        self.note_body_draft = first.body.clone();
-                        self.note_canvas
-                            .sync_from_markdown(Some(first.id), &first.title, &first.body);
+                        self.note_body_draft = sjgl_notes::engine::doc_to_markdown(
+                            &first.body,
+                            &first.title,
+                            first.format,
+                        );
+                        self.source_split_dirty = false;
+                        self.note_canvas.sync_from_note(
+                            Some(first.id),
+                            &first.title,
+                            &first.body,
+                            first.format,
+                        );
                         self.note_canvas.open_block_menu = None;
                         self.note_canvas.slash_selected_idx = 0;
                     } else {
                         self.selected_note_id = None;
                         self.note_body_draft.clear();
-                        self.note_canvas.sync_from_markdown(None, "", "");
+                        self.source_split_dirty = false;
+                        self.note_canvas.sync_from_note(
+                            None,
+                            "",
+                            "",
+                            sjgl_core::NoteFormat::Markdown,
+                        );
                     }
                 } else if let Some(sel_id) = self.selected_note_id
                     && let Some(note) = self
@@ -1584,10 +1687,19 @@ impl SjglApp {
                     if self.note_editor_mode == crate::state::NoteEditorMode::Wysiwyg
                         || self.note_canvas.note_id != Some(sel_id)
                     {
-                        self.note_body_draft = note.body.clone();
+                        self.note_body_draft = sjgl_notes::engine::doc_to_markdown(
+                            &note.body,
+                            &note.title,
+                            note.format,
+                        );
+                        self.source_split_dirty = false;
                     }
-                    self.note_canvas
-                        .sync_from_markdown(Some(sel_id), &note.title, &note.body);
+                    self.note_canvas.sync_from_note(
+                        Some(sel_id),
+                        &note.title,
+                        &note.body,
+                        note.format,
+                    );
                     self.note_canvas.open_block_menu = None;
                     self.note_canvas.slash_selected_idx = 0;
                 }
@@ -1633,8 +1745,14 @@ impl SjglApp {
                 new_body,
                 created_count,
             } => {
+                let is_xml = sjgl_notes::engine::looks_like_docxml(&new_body);
+                let mut saved_fmt = sjgl_core::NoteFormat::Docxml;
                 if let Some(n) = self.snap.notes.iter_mut().find(|n| n.id == note_id) {
                     n.body = new_body.clone();
+                    if is_xml {
+                        n.format = sjgl_core::NoteFormat::Docxml;
+                    }
+                    saved_fmt = n.format;
                 }
                 if self.selected_note_id == Some(note_id) {
                     let title = self
@@ -1644,9 +1762,12 @@ impl SjglApp {
                         .find(|n| n.id == note_id)
                         .map(|n| n.title.clone())
                         .unwrap_or_default();
-                    self.note_body_draft = new_body.clone();
+                    self.note_body_draft =
+                        sjgl_notes::engine::doc_to_markdown(&new_body, &title, saved_fmt);
+                    self.source_split_dirty = false;
+                    self.note_canvas.dirty = false;
                     self.note_canvas
-                        .sync_from_markdown(Some(note_id), &title, &new_body);
+                        .sync_from_note(Some(note_id), &title, &new_body, saved_fmt);
                     self.note_canvas.dirty = false;
                     self.note_canvas.open_block_menu = None;
                     self.note_canvas.slash_selected_idx = 0;
@@ -1671,6 +1792,7 @@ impl SjglApp {
                 self.note_canvas
                     .insert_uploaded_image(&url, caption.as_deref());
                 self.note_body_draft = self.note_canvas.to_markdown();
+                self.source_split_dirty = false;
                 self.note_canvas.dirty = true;
                 self.note_canvas.invalidate_layout();
             }
@@ -1967,6 +2089,105 @@ impl App for SjglApp {
             app.quit();
         }
     }
+}
+
+/// 按笔记格式将正文中首个未链接的 `target_title` 转为双链：
+/// - DocxXML：在原文档模型内把首个匹配文本段切分为 `quiet-wiki:` link run 并无损重序列化；
+/// - Markdown：委托 [`link_first_mention`] 插入 `[[target_title]]`。
+pub fn link_first_mention_for_format(
+    body: &str,
+    title: &str,
+    format: sjgl_core::NoteFormat,
+    target_title: &str,
+) -> Option<String> {
+    let clean = target_title.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if format == sjgl_core::NoteFormat::Docxml || sjgl_notes::engine::looks_like_docxml(body) {
+        let mut doc = sjgl_notes::engine::parse_note_document(body, title, format);
+        let t_lower = clean.to_lowercase();
+
+        fn find_match_ci(s: &str, needle_lower: &str) -> Option<(usize, usize)> {
+            let mut cursor = 0usize;
+            while cursor < s.len() {
+                let rest = &s[cursor..];
+                if rest.starts_with("[[")
+                    && let Some(end) = rest.find("]]")
+                {
+                    cursor += end + 2;
+                    continue;
+                }
+                let mut acc = String::new();
+                let mut end_off = cursor;
+                for ch in rest.chars() {
+                    acc.extend(ch.to_lowercase());
+                    end_off += ch.len_utf8();
+                    if acc.len() >= needle_lower.len() {
+                        break;
+                    }
+                }
+                if acc == needle_lower {
+                    return Some((cursor, end_off));
+                }
+                let step = rest.chars().next().map_or(1, char::len_utf8);
+                cursor += step;
+            }
+            None
+        }
+
+        fn patch_blocks(
+            blocks: &mut [sjgl_notes::fdl_core::model::Block],
+            clean: &str,
+            t_lower: &str,
+        ) -> bool {
+            use sjgl_notes::fdl_core::model::{BlockKind, RichText};
+            for b in blocks {
+                if !matches!(b.kind, BlockKind::Code { .. }) && b.kind.has_text() {
+                    let mut hit = false;
+                    let mut next = RichText::default();
+                    for (range, marks) in b.text.spans() {
+                        let seg = &b.text.text[range];
+                        if !hit
+                            && marks.link.is_none()
+                            && !marks.code
+                            && let Some((s, e)) = find_match_ci(seg, t_lower)
+                        {
+                            next.push(&seg[..s], marks.clone());
+                            let mut link_marks = marks.clone();
+                            link_marks.link = Some(format!("quiet-wiki:{clean}"));
+                            next.push(&seg[s..e], link_marks);
+                            next.push(&seg[e..], marks.clone());
+                            hit = true;
+                        } else {
+                            next.push(seg, marks.clone());
+                        }
+                    }
+                    if hit {
+                        b.text = next;
+                        return true;
+                    }
+                }
+                if patch_blocks(&mut b.children, clean, t_lower) {
+                    return true;
+                }
+                if let BlockKind::Table(t) = &mut b.kind {
+                    for cell in t.rows.iter_mut().flatten() {
+                        if patch_blocks(&mut cell.blocks, clean, t_lower) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+
+        if patch_blocks(&mut doc.blocks, clean, &t_lower) {
+            return Some(sjgl_notes::engine::render_docxml(&doc));
+        }
+        return None;
+    }
+    link_first_mention(body, clean)
 }
 
 /// 将正文中首个位于代码块之外的未链接 `target_title` 替换为 `[[target_title]]`。

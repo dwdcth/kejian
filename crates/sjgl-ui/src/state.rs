@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
-use sjgl_core::{AnchorId, Id, RiskLevel, TaskStatus};
+use sjgl_core::{AnchorId, Id, NoteFormat, RiskLevel, TaskStatus};
 use sjgl_sched::DiagnosticSeverity;
 use uuid::Uuid;
 
@@ -174,6 +174,7 @@ pub struct NoteVm {
     pub project_name: Option<String>,
     pub task_id: Option<Id>,
     pub parent_note_id: Option<Id>,
+    pub format: NoteFormat,
     pub is_folder: bool,
     pub pinned: bool,
     pub archived: bool,
@@ -446,7 +447,8 @@ pub fn find_backlinks_and_mentions(
         let mut ul_snippet: Option<String> = None;
         let mut in_fence = false;
 
-        for raw in n.body.lines() {
+        let md_view = sjgl_notes::engine::doc_to_markdown(&n.body, &n.title, n.format);
+        for raw in md_view.lines() {
             let trimmed = raw.trim_start();
             if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
                 in_fence = !in_fence;
@@ -1209,6 +1211,7 @@ impl WorkspaceSnapshot {
                     project_name: Some("sjgl 桌面工作台".into()),
                     task_id: None,
                     parent_note_id: None,
+                    format: NoteFormat::Folder,
                     is_folder: true,
                     pinned: false,
                     archived: false,
@@ -1228,6 +1231,7 @@ impl WorkspaceSnapshot {
                     project_name: Some("双向同步引擎 v1".into()),
                     task_id: None,
                     parent_note_id: Some(f_product),
+                    format: NoteFormat::Folder,
                     is_folder: true,
                     pinned: false,
                     archived: false,
@@ -1247,6 +1251,7 @@ impl WorkspaceSnapshot {
                     project_name: Some("Quiet.md 迁移文档".into()),
                     task_id: None,
                     parent_note_id: None,
+                    format: NoteFormat::Folder,
                     is_folder: true,
                     pinned: false,
                     archived: false,
@@ -1261,11 +1266,12 @@ impl WorkspaceSnapshot {
                     id: n1,
                     title: "M6 发布与验收清单".into(),
                     visibility: "org".into(),
-                    body: "# M6 发布与验收清单\n\n支持 **加粗**、*斜体*、`行内代码` 与 [[双链示例]]，保存时自动同步 D13 任务与工时。\n\n- [x] 验证 ldd 零 webkit / gtk / soup 依赖 +sjgl 15m ^t_4e5f6a7b\n- [ ] 导出 8 视图明暗 16 张离屏 PNG +sjgl 30m ^t_9a1b2c3d\n- @time 09:00-10:30 联调编辑器渲染 ^e_1122aabb\n\n> 预览与所见即所得模式均隐藏行尾短锚点，代码块内的示例行不参与提取。\n\n| 验收项 | 状态 |\n| --- | --- |\n| CPUI 离屏截图 | 已就绪 |\n| 离线图片粘贴 | 联调中 |\n\n```rust\n// 代码块示例：- [ ] 不会被 D13 提取\nfn ready() -> bool { true }\n```".into(),
+                    body: sjgl_notes::engine::markdown_to_docxml("# M6 发布与验收清单\n\n支持 **加粗**、*斜体*、`行内代码` 与 [[双链示例]]，保存时自动同步 D13 任务与工时。\n\n- [x] 验证 ldd 零 webkit / gtk / soup 依赖 +sjgl 15m ^t_4e5f6a7b\n- [ ] 导出 8 视图明暗 16 张离屏 PNG +sjgl 30m ^t_9a1b2c3d\n- @time 09:00-10:30 联调编辑器渲染 ^e_1122aabb\n\n> 预览与所见即所得模式均隐藏行尾短锚点，代码块内的示例行不参与提取。\n\n| 验收项 | 状态 |\n| --- | --- |\n| CPUI 离屏截图 | 已就绪 |\n| 离线图片粘贴 | 联调中 |\n\n```rust\n// 代码块示例：- [ ] 不会被 D13 提取\nfn ready() -> bool { true }\n```", "M6 发布与验收清单"),
                     project_id: Some(p_core),
                     project_name: Some("sjgl 桌面工作台".into()),
                     task_id: Some(t3),
                     parent_note_id: Some(f_product),
+                    format: NoteFormat::Docxml,
                     is_folder: false,
                     pinned: true,
                     archived: false,
@@ -1293,11 +1299,12 @@ impl WorkspaceSnapshot {
                     id: n2,
                     title: "同步协议 3-way 合并记录".into(),
                     visibility: "org".into(),
-                    body: "# 同步冲突裁决规范\n\n- 不同字段各自修改 → 自动合并（`Merged`）\n- 同一字段双边修改 → 持久化 `sync_conflicts` 等待人工裁决\n- 私密笔记（`private`）仅作者本人可拉取与裁决\n\n相关：[[M6 发布与验收清单]]".into(),
+                    body: sjgl_notes::engine::markdown_to_docxml("# 同步冲突裁决规范\n\n- 不同字段各自修改 → 自动合并（`Merged`）\n- 同一字段双边修改 → 持久化 `sync_conflicts` 等待人工裁决\n- 私密笔记（`private`）仅作者本人可拉取与裁决\n\n相关：[[M6 发布与验收清单]]", "同步协议 3-way 合并记录"),
                     project_id: Some(p_sync),
                     project_name: Some("双向同步引擎 v1".into()),
                     task_id: Some(t5),
                     parent_note_id: Some(f_arch),
+                    format: NoteFormat::Docxml,
                     is_folder: false,
                     pinned: false,
                     archived: false,
@@ -1312,11 +1319,12 @@ impl WorkspaceSnapshot {
                     id: n3,
                     title: "Quiet.md patch 维护指南".into(),
                     visibility: "private".into(),
-                    body: "# 上游快照与零冲突红线\n\n严禁在同一二进制同时链接两套 `libsqlite3-sys`。\n所有补丁统一保留在 `patches/quiet-md/`。".into(),
+                    body: sjgl_notes::engine::markdown_to_docxml("# 上游快照与零冲突红线\n\n严禁在同一二进制同时链接两套 `libsqlite3-sys`。\n所有补丁统一保留在 `patches/quiet-md/`。", "Quiet.md patch 维护指南"),
                     project_id: Some(p_docs),
                     project_name: Some("Quiet.md 迁移文档".into()),
                     task_id: None,
                     parent_note_id: Some(f_handbook),
+                    format: NoteFormat::Docxml,
                     is_folder: false,
                     pinned: false,
                     archived: false,

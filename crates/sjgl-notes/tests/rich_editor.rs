@@ -422,3 +422,102 @@ fn siyuan_wikilink_fold_colors_outline_stats_and_find() {
     assert!(s.wikilink_query().is_none());
     assert!(s.to_markdown().contains("[[同步协议 3-way 合并记录]]"));
 }
+
+#[test]
+fn docxml_lossless_roundtrip_preserves_colors_fold_image_width_and_anchors() {
+    let md = concat!(
+        "# 折叠标题\n",
+        "\n",
+        "彩色重点与高亮\n",
+        "\n",
+        "参考 [[目标文档]]\n",
+        "\n",
+        "- [ ] 买牛奶 ^t_abcd1234\n",
+        "- @time 09:00-10:30 晨会 ^e_11223344\n",
+    );
+    let mut s = RichEditorSession::from_markdown(md, "无损文档");
+    let h1_id = s.doc().blocks[0].id;
+    let p_id = s.doc().blocks[1].id;
+
+    // 折叠标题 + 块背景 + 文字色 + 高亮背景色 + 插入缩放图片
+    assert!(s.toggle_fold(h1_id));
+    s.set_block_bg(p_id, Some("light-yellow"));
+    s.core_mut().sel = Selection {
+        anchor: Pos::new(p_id, 0),
+        head: Pos::new(p_id, s.core().len_of(p_id)),
+    };
+    s.set_text_color(Some("red"));
+    s.set_bg_color(Some("yellow"));
+
+    let url = "/storage/local/org-1/notes/diagram.png";
+    s.move_end(false);
+    s.insert_image(url, Some("架构图"));
+    let img_id = s
+        .doc()
+        .blocks
+        .iter()
+        .find_map(|b| matches!(b.kind, BlockKind::Image { .. }).then_some(b.id))
+        .expect("image block");
+    assert!(s.set_image_width(img_id, Some(320.0)));
+
+    let xml = s.to_docxml();
+    assert!(sjgl_notes::looks_like_docxml(&xml), "expected <title> root:\n{xml}");
+
+    // 往返重新解析 DocxXML：全部富属性与 D13 锚点 100% 无损保留
+    let reloaded = RichEditorSession::from_docxml(&xml, "无损文档").expect("reload docxml");
+    let re_h1 = reloaded.doc().blocks[0].id;
+    let re_p = &reloaded.doc().blocks[1];
+    assert!(reloaded.is_folded(re_h1), "folded state lost");
+    assert_eq!(
+        re_p.bg.as_ref().map(|c| c.0.as_str()),
+        Some("light-yellow"),
+        "block bg lost"
+    );
+    assert!(
+        re_p.text
+            .runs
+            .iter()
+            .any(|r| r.marks.text_color.as_ref().map(|c| c.0.as_str()) == Some("red")),
+        "text_color lost"
+    );
+    assert!(
+        re_p.text
+            .runs
+            .iter()
+            .any(|r| r.marks.bg_color.as_ref().map(|c| c.0.as_str()) == Some("yellow")),
+        "bg_color lost"
+    );
+
+    let re_img_id = reloaded
+        .doc()
+        .blocks
+        .iter()
+        .find_map(|b| matches!(b.kind, BlockKind::Image { .. }).then_some(b.id))
+        .expect("reloaded image block");
+    assert_eq!(reloaded.image_width_of(re_img_id), Some(320.0), "image width lost");
+
+    let re_todo = reloaded
+        .doc()
+        .blocks
+        .iter()
+        .find(|b| matches!(b.kind, BlockKind::Todo { .. }))
+        .expect("reloaded todo");
+    assert_eq!(reloaded.anchor_of(re_todo.id), Some("^t_abcd1234"));
+
+    let re_time = reloaded
+        .doc()
+        .blocks
+        .iter()
+        .find(|b| b.text.text.starts_with("@time"))
+        .expect("reloaded @time");
+    assert_eq!(reloaded.anchor_of(re_time.id), Some("^e_11223344"));
+
+    // 双链提取与干净 Markdown 导出均正常
+    assert_eq!(sjgl_notes::wiki_links(&xml), vec!["目标文档".to_string()]);
+    let md_out = reloaded.to_markdown();
+    assert!(!md_out.contains("<title"), "to_markdown leaked xml:\n{md_out}");
+    assert!(md_out.contains("[[目标文档]]"), "got:\n{md_out}");
+    assert!(md_out.contains("^t_abcd1234"), "got:\n{md_out}");
+    assert!(md_out.contains("^e_11223344"), "got:\n{md_out}");
+    assert!(md_out.contains("width=\"320\""), "got:\n{md_out}");
+}

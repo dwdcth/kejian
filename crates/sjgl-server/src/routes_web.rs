@@ -1338,12 +1338,19 @@ async fn web_note_save(
     } else {
         f.summary.trim()
     };
+    let save_body = if note.format_enum() == NoteFormat::Docxml
+        && !sjgl_notes::engine::looks_like_docxml(&f.body)
+    {
+        sjgl_notes::engine::markdown_to_docxml(&f.body, f.title.trim())
+    } else {
+        f.body.clone()
+    };
     let _ = save_note_with_d13(
         &state.db,
         &state.device_id,
         org.id,
         id,
-        &f.body,
+        &save_body,
         summary,
         auth.user.id,
         member.id,

@@ -25,7 +25,7 @@ use sjgl_core::{
 };
 use sjgl_import::{export_detailed_csv, export_solidtime_zip, run_import_path, ImportOptions};
 use sjgl_notes::directives::CoreSyntaxAdapter;
-use sjgl_notes::engine::{outline, parse_markdown};
+use sjgl_notes::engine::outline;
 use sjgl_notes::fs_sync::export_notes_to_dir;
 use sjgl_notes::service::{NewNote, NotesService};
 use sjgl_sched::{
@@ -409,12 +409,13 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                     format: if is_folder {
                         NoteFormat::Folder
                     } else {
-                        NoteFormat::Markdown
+                        NoteFormat::Docxml
                     },
                     body: if is_folder {
                         String::new()
                     } else {
-                        format!("# {title}\n\n- [ ] 待办事项 +项目 30m\n")
+                        let md = format!("# {title}\n\n- [ ] 待办事项 +项目 30m\n");
+                        sjgl_notes::engine::markdown_to_docxml(&md, &title)
                     },
                     project_id,
                     task_id: None,
@@ -505,8 +506,11 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                     .await?;
                 f.id
             };
-            let body = format!(
-                "# {date_str}\n\n## 今日重点\n\n- [ ] \n\n## 时间记录\n\n- @time 09:00-09:30 晨间规划\n"
+            let body = sjgl_notes::engine::markdown_to_docxml(
+                &format!(
+                    "# {date_str}\n\n## 今日重点\n\n- [ ] \n\n## 时间记录\n\n- @time 09:00-09:30 晨间规划\n"
+                ),
+                &date_str,
             );
             let created = svc
                 .create_note(NewNote {
@@ -514,7 +518,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                     author_id: user_id,
                     visibility: NoteVisibility::Private,
                     title: date_str.clone(),
-                    format: NoteFormat::Markdown,
+                    format: NoteFormat::Docxml,
                     body,
                     project_id: None,
                     task_id: None,
@@ -579,7 +583,12 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             let (backend, org_id, user_id, _) = require_ctx(st)?;
             let svc = NotesService::new(backend.db().clone());
             let src = svc.get_note(org_id, source_note_id).await?;
-            if let Some(updated_body) = crate::app::link_first_mention(&src.body, &target_title) {
+            if let Some(updated_body) = crate::app::link_first_mention_for_format(
+                &src.body,
+                &src.title,
+                src.format_enum(),
+                &target_title,
+            ) {
                 let ctx = local_parse_context();
                 let adapter = CoreSyntaxAdapter::new(&ctx);
                 let syntax = adapter.syntax();
@@ -1592,7 +1601,7 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
     let db_notes = svc.list_notes(org_id, user_id, false).await?;
     let mut note_vms = Vec::with_capacity(db_notes.len());
     for n in db_notes {
-        let doc = parse_markdown(&n.body, &n.title, None);
+        let doc = sjgl_notes::engine::parse_note_document(&n.body, &n.title, n.format_enum());
         let out_items: Vec<(u8, String)> = outline(&doc)
             .into_iter()
             .map(|o| (o.level, o.text))
@@ -1619,6 +1628,7 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
                 body: r.body,
             })
             .collect();
+        let n_format = n.format_enum();
         let pname = n
             .project_id
             .and_then(|pid| proj_names.get(&pid).map(|x| x.0.clone()));
@@ -1631,6 +1641,7 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
             project_name: pname,
             task_id: n.task_id,
             parent_note_id: n.parent_note_id,
+            format: n_format,
             is_folder: n.format == "folder",
             pinned: n.pinned,
             archived: n.archived,

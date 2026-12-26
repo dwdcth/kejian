@@ -5,7 +5,141 @@
 //! 再导出）使用上游文档引擎，不直接依赖 upstream 快照——单一上游边界。
 
 use fdl_core::model::{Block, BlockKind, Document};
+use sjgl_core::enums::NoteFormat;
 use sjgl_core::error::{SjglError, SjglResult};
+
+/// 判断正文字面形态是否为 Quiet DocxXML（`<title>...</title>` 或 `<title ...>`）。
+pub fn looks_like_docxml(body: &str) -> bool {
+    let t = body.trim_start();
+    t.starts_with("<title>") || t.starts_with("<title ")
+}
+
+/// 按笔记格式解析文档树（`Docxml` 或自动识别 `<title>` 走无损 `docxml::parse`）。
+pub fn parse_note_document(body: &str, title: &str, format: NoteFormat) -> Document {
+    if format == NoteFormat::Docxml || looks_like_docxml(body) {
+        if let Ok(doc) = fdl_core::docxml::parse(body) {
+            return doc;
+        }
+    }
+    parse_markdown(body, title, None)
+}
+
+/// 将任意格式笔记正文派生为干净的 Markdown（供 `.md` 导出、源码视图与文本检索）。
+pub fn doc_to_markdown(body: &str, title: &str, format: NoteFormat) -> String {
+    if format == NoteFormat::Docxml || looks_like_docxml(body) {
+        let doc = parse_note_document(body, title, format);
+        let raw = render_markdown(&doc);
+        let with_anchors = unescape_d13_anchors_md(&raw);
+        unescape_wikilinks_md(&with_anchors)
+    } else {
+        body.to_string()
+    }
+}
+
+/// 还原围栏代码块之外被 `fdl_core::markdown::export` 转义的 D13 行尾锚点（`^t\_<8hex>`/`^e\_<8hex>`）。
+pub(crate) fn unescape_d13_anchors_md(md: &str) -> String {
+    if !md.contains(r"\_") {
+        return md.to_string();
+    }
+    let outside: std::collections::HashSet<usize> = crate::fence::lines_outside_fences(md)
+        .into_iter()
+        .map(|(idx, _)| idx)
+        .collect();
+    let mut lines: Vec<String> = md.split('\n').map(str::to_string).collect();
+    for (idx, line) in lines.iter_mut().enumerate() {
+        if !outside.contains(&idx) {
+            continue;
+        }
+        let trimmed = line.trim_end();
+        let b = trimmed.as_bytes();
+        let n = b.len();
+        if n >= 12
+            && b[n - 12] == b'^'
+            && (b[n - 11] == b't' || b[n - 11] == b'e')
+            && b[n - 10] == b'\\'
+            && b[n - 9] == b'_'
+            && b[n - 8..]
+                .iter()
+                .all(|&x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x))
+        {
+            let before = &trimmed[..n - 12];
+            if !before.chars().next_back().is_none_or(char::is_whitespace) {
+                continue;
+            }
+            let kind = b[n - 11] as char;
+            let hex = &trimmed[n - 8..];
+            let tail = &line[trimmed.len()..];
+            *line = format!("{before}^{kind}_{hex}{tail}");
+        }
+    }
+    lines.join("\n")
+}
+
+/// 还原围栏代码块之外被 `fdl_core::markdown::export` 转义的有效 `[[目标]]` 双链。
+pub(crate) fn unescape_wikilinks_md(md: &str) -> String {
+    if !md.contains(r"\[\[") {
+        return md.to_string();
+    }
+    let outside: std::collections::HashSet<usize> = crate::fence::lines_outside_fences(md)
+        .into_iter()
+        .map(|(idx, _)| idx)
+        .collect();
+    let mut lines: Vec<String> = md.split('\n').map(str::to_string).collect();
+    for (idx, line) in lines.iter_mut().enumerate() {
+        if !outside.contains(&idx) || !line.contains(r"\[\[") {
+            continue;
+        }
+        let mut out = String::with_capacity(line.len());
+        let mut rest = line.as_str();
+        while let Some(open) = rest.find(r"\[\[") {
+            out.push_str(&rest[..open]);
+            let after_open = &rest[open + 4..];
+            if let Some(close) = after_open.find(r"\]\]") {
+                let inner = &after_open[..close];
+                if !inner.trim().is_empty() && !inner.contains('\n') && !inner.contains(r"\[") {
+                    out.push_str("[[");
+                    out.push_str(inner);
+                    out.push_str("]]");
+                    rest = &after_open[close + 4..];
+                    continue;
+                }
+            }
+            out.push_str(r"\[\[");
+            rest = after_open;
+        }
+        out.push_str(rest);
+        *line = out;
+    }
+    lines.join("\n")
+}
+
+/// 两版本正文的格式感知 diff：
+/// - 同为 DocxXML 时走 `fdl_core::diff` 纯文本比较（绝不暴露 XML 标签）；
+/// - 混合格式（历史 Markdown → 当前 DocxXML）先归一化为可读纯文本再比较；
+/// - 同为 Markdown 时按原文逐行比较。
+pub fn diff_note_bodies(old_body: &str, new_body: &str, format: NoteFormat) -> DocDiff {
+    let old_xml = looks_like_docxml(old_body);
+    let new_xml = looks_like_docxml(new_body);
+    if old_xml && new_xml {
+        diff_documents(old_body, new_body, false)
+    } else if old_xml || new_xml || format == NoteFormat::Docxml {
+        let a = parse_note_document(
+            old_body,
+            "",
+            if old_xml { NoteFormat::Docxml } else { NoteFormat::Markdown },
+        )
+        .plain_text();
+        let b = parse_note_document(
+            new_body,
+            "",
+            if new_xml { NoteFormat::Docxml } else { NoteFormat::Markdown },
+        )
+        .plain_text();
+        diff_documents(&a, &b, true)
+    } else {
+        diff_documents(old_body, new_body, true)
+    }
+}
 
 /// Markdown 文本 → 上游文档模型（`fdl_core::markdown::parse_file`）。
 ///
@@ -131,11 +265,54 @@ pub fn outline(doc: &Document) -> Vec<OutlineItem> {
     out
 }
 
-/// `[[目标]]`（含 `![[嵌入]]`）目标提取：跳过围栏代码块与行内 code span，
-/// `[[目标|显示]]`/`[[目标#小节]]` 取目标部分，保序去重、跳过空目标。
-pub fn wiki_links(md: &str) -> Vec<String> {
+/// `[[目标]]`（含 `![[嵌入]]` 及 DocxXML `quiet-wiki:` run）目标提取：
+/// 跳过围栏代码块与行内 code span，`[[目标|显示]]`/`[[目标#小节]]` 取目标部分，
+/// 保序去重、跳过空目标。
+pub fn wiki_links(body: &str) -> Vec<String> {
+    if looks_like_docxml(body)
+        && let Ok(doc) = fdl_core::docxml::parse(body)
+    {
+        let mut out: Vec<String> = Vec::new();
+        fn walk(blocks: &[Block], out: &mut Vec<String>) {
+            for b in blocks {
+                if !matches!(b.kind, BlockKind::Code { .. }) {
+                    for (_, m) in b.text.spans() {
+                        if let Some(url) = m.link.as_deref()
+                            && let Some(raw) = url.strip_prefix("quiet-wiki:")
+                        {
+                            let target = raw
+                                .split('|')
+                                .next()
+                                .unwrap_or(raw)
+                                .split('#')
+                                .next()
+                                .unwrap_or(raw)
+                                .trim()
+                                .to_string();
+                            if !target.is_empty() && !out.contains(&target) {
+                                out.push(target);
+                            }
+                        }
+                    }
+                    for target in links_in_line(&b.text.text) {
+                        if !out.contains(&target) {
+                            out.push(target);
+                        }
+                    }
+                }
+                walk(&b.children, out);
+                if let BlockKind::Table(t) = &b.kind {
+                    for cell in t.rows.iter().flatten() {
+                        walk(&cell.blocks, out);
+                    }
+                }
+            }
+        }
+        walk(&doc.blocks, &mut out);
+        return out;
+    }
     let mut out: Vec<String> = Vec::new();
-    for (_, line) in crate::fence::lines_outside_fences(md) {
+    for (_, line) in crate::fence::lines_outside_fences(body) {
         for target in links_in_line(line) {
             if !out.contains(&target) {
                 out.push(target);
@@ -208,10 +385,15 @@ fn find_backtick_run(s: &str, n: usize) -> Option<usize> {
     None
 }
 
-/// 正文纯文本（`body_plain` 列的生成函数：剥 Markdown 语法、保留全文文字，
+/// 正文纯文本（`body_plain` 列的生成函数：自动识别 DocxXML / Markdown，
 /// 供关键词与拼音检索）。
-pub fn plain_text(md: &str, title: &str) -> String {
-    parse_markdown(md, title, None).plain_text()
+pub fn plain_text(body: &str, title: &str) -> String {
+    if looks_like_docxml(body)
+        && let Ok(doc) = fdl_core::docxml::parse(body)
+    {
+        return doc.plain_text();
+    }
+    parse_markdown(body, title, None).plain_text()
 }
 
 // ---------------------------------------------------------------------------

@@ -11,7 +11,7 @@ use chrono::{Offset, TimeZone, Utc};
 use sjgl_core::DirectiveKind;
 use sjgl_core::entities::{note_entity_refs, note_revisions, notes, tasks};
 use sjgl_core::short_syntax::ParseContext;
-use sjgl_notes::{CoreSyntaxAdapter, DiffKind, DocDiff, SearchHit, parse_markdown, parse_note_directives};
+use sjgl_notes::{CoreSyntaxAdapter, DiffKind, DocDiff, SearchHit, parse_note_directives};
 use uuid::Uuid;
 
 use crate::html::{Html, TrustedHtml, badge, card, esc, fmt_duration_mins};
@@ -186,14 +186,23 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
 
     // 编辑器 + 预览双栏
     let editor_pane = if let Some(note) = &data.selected {
-        let preview = render_safe_note_preview(&note.body, &note.title);
+        let note_fmt = note.format_enum();
+        let is_docxml = note_fmt == sjgl_core::NoteFormat::Docxml
+            || sjgl_notes::engine::looks_like_docxml(&note.body);
+        let md_view = sjgl_notes::engine::doc_to_markdown(&note.body, &note.title, note_fmt);
+        let preview = if is_docxml {
+            let sess = sjgl_notes::RichEditorSession::from_note_body(&note.body, &note.title, note_fmt);
+            TrustedHtml::from_escaped_builder(sjgl_notes::sanitize::document_to_safe_html(sess.doc()))
+        } else {
+            render_safe_note_preview(&md_view, &note.title)
+        };
         let tz: chrono_tz::Tz = ctx.user.timezone.parse().unwrap_or(chrono_tz::UTC);
         let now_utc = Utc::now();
         let offset = tz.offset_from_utc_datetime(&now_utc.naive_utc()).fix();
         let today = now_utc.with_timezone(&tz).date_naive();
         let parse_ctx = ParseContext::new(today, now_utc, offset);
         let adapter = CoreSyntaxAdapter::new(&parse_ctx);
-        let directives = parse_note_directives(&note.body, &adapter.syntax());
+        let directives = parse_note_directives(&md_view, &adapter.syntax());
 
         // 锚点 → 关联实体映射
         let ref_by_anchor: HashMap<&str, &note_entity_refs::Model> = data
@@ -305,6 +314,11 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
                 .collect(),
         ));
         let checked = if note.auto_extract_tasks { "checked" } else { "" };
+        let fmt_badge = if is_docxml {
+            badge("DocxXML", "accent").0
+        } else {
+            badge("Markdown", "default").0
+        };
         format!(
             r#"<div class="stack-sm">
   <div class="form-row">
@@ -321,6 +335,7 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
     <form method="post" action="/web/notes/{nid}/sync-directives" class="inline-form">
       <button type="submit" class="btn btn-sm">同步指令</button>
     </form>
+    {fmt_badge}
     <span class="spacer"></span>
     <a class="btn btn-sm" href="/api/v1/organizations/{org}/notes/{nid}/export.md">导出 .md</a>
     <form method="post" action="/web/notes/{nid}/delete" class="inline-form">
@@ -396,7 +411,7 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
             nid = esc(&note.id.to_string()),
             org = esc(&ctx.org_id().to_string()),
             title = esc(&note.title),
-            body = esc(&note.body),
+            body = esc(&md_view),
             preview_html = preview.as_str(),
         )
     } else {
@@ -414,7 +429,7 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
 
     // —— 右栏：大纲 / 反向链接 / 关联任务 / 历史版本 diff ——
     let aside_html = if let Some(note) = &data.selected {
-        let doc = parse_markdown(&note.body, &note.title, None);
+        let doc = sjgl_notes::engine::parse_note_document(&note.body, &note.title, note.format_enum());
         let items = sjgl_notes::outline(&doc);
         let mut outline_html = String::new();
         if items.is_empty() {

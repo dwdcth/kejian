@@ -29,6 +29,16 @@ pub fn document_to_safe_html(doc: &fdl_core::model::Document) -> String {
     w.out
 }
 
+/// 按笔记格式（DocxXML 或 Markdown）渲染白名单安全 HTML。
+pub fn note_to_safe_html(
+    body: &str,
+    title: &str,
+    format: sjgl_core::enums::NoteFormat,
+) -> String {
+    let doc = crate::engine::parse_note_document(body, title, format);
+    document_to_safe_html(&doc)
+}
+
 /// 输出安全等级自检（测试与 CI 断言用）：结构化校验输出 HTML——
 /// 每个标签名与属性名必须在白名单内（因而绝不可能出现 `on*` 事件属性），
 /// 每个 `href`/`src` 属性值必须通过 [`safe_url`]。文本节点（已转义，

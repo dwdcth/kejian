@@ -146,10 +146,11 @@ pub fn slugify(title: &str) -> String {
     if s.is_empty() { "untitled".to_string() } else { s.chars().take(60).collect() }
 }
 
-/// 单笔记导出文本（frontmatter + 空行 + 正文原样）。
+/// 单笔记导出为 Markdown 文本（frontmatter + 空行 + 正文；DocxXML 笔记自动派生干净 Markdown）。
 pub fn export_note_md(m: &notes::Model) -> String {
     let fm = NoteFrontMatter::from_model(m);
-    format!("---\n{}---\n\n{}", fm.to_yaml(), m.body)
+    let md_body = crate::engine::doc_to_markdown(&m.body, &m.title, m.format_enum());
+    format!("---\n{}---\n\n{}", fm.to_yaml(), md_body)
 }
 
 /// 导出文件名：`<slug>.md`；同目录冲突时 `<slug>-<id8>.md`。

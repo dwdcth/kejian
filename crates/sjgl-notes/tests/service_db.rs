@@ -457,3 +457,137 @@ async fn folder_move_cycle_guard_and_delete_reparents_children() {
     let after = svc.get_note(org, note.id).await.unwrap();
     assert_eq!(after.parent_note_id, Some(root.id));
 }
+
+#[tokio::test]
+async fn docxml_save_body_d13_and_entity_writeback_are_lossless() {
+    use sjgl_core::contracts::{AnchorId, EntityLineChange, EntityLineUpdate};
+    use sjgl_notes::{
+        doc_to_markdown, diff_note_bodies, export_note_md, parse_docxml, render_docxml,
+        update_note_line_from_entity, DiffKind, RichEditorSession,
+    };
+    use sjgl_notes::fdl_core::editor::core::{Pos, Selection};
+    use sjgl_notes::fdl_core::model::BlockKind;
+
+    let (_db, svc, org, alice, _bob) = setup().await;
+    let syntax = test_syntax();
+
+    // 构造含折叠标题、文字颜色、荧光高亮、块背景、待办与 @time 的 DocxXML
+    let mut sess = RichEditorSession::from_markdown(
+        "# 排期标题\n\n彩色重点\n\n- [ ] 完成核心接口 +开发 30m\n- @time 09:00-10:00 评审\n",
+        "DocxXML 测试",
+    );
+    let h1_id = sess.doc().blocks[0].id;
+    let p_id = sess.doc().blocks[1].id;
+    assert!(sess.toggle_fold(h1_id));
+    sess.set_block_bg(p_id, Some("light-yellow"));
+    sess.core_mut().sel = Selection {
+        anchor: Pos::new(p_id, 0),
+        head: Pos::new(p_id, sess.core().len_of(p_id)),
+    };
+    sess.set_text_color(Some("red"));
+    sess.set_bg_color(Some("yellow"));
+    let initial_xml = sess.to_docxml();
+
+    let mut input = new_note(org, alice, "DocxXML 测试", &initial_xml);
+    input.format = NoteFormat::Docxml;
+    let note = svc.create_note(input).await.unwrap();
+    assert_eq!(note.format_enum(), NoteFormat::Docxml);
+
+    // 1. save_body 执行 D13 同步并回写 ^t_ / ^e_ 锚点，同时 100% 保留 XML 样式与折叠态
+    let mut sink = MemSink::new();
+    let (saved, out) = svc
+        .save_body(
+            org,
+            note.id,
+            &initial_xml,
+            "D13 DocxXML 同步",
+            alice,
+            Some("dev-xml"),
+            &syntax,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.format_enum(), NoteFormat::Docxml);
+    assert_eq!(out.created_tasks, 1);
+    assert_eq!(out.created_time_entries, 1);
+    assert!(saved.body.contains("^t_") && saved.body.contains("^e_"), "{}", saved.body);
+
+    let parsed = parse_docxml(&saved.body).expect("valid docxml after save_body");
+    assert!(parsed.blocks[0].folded, "heading fold state must survive save_body");
+    assert_eq!(
+        parsed.blocks[1].bg.as_ref().map(|c| c.0.as_str()),
+        Some("light-yellow"),
+        "block bg must survive save_body"
+    );
+    assert!(
+        parsed.blocks[1]
+            .text
+            .runs
+            .iter()
+            .any(|r| r.marks.text_color.as_ref().map(|c| c.0.as_str()) == Some("red")),
+        "inline text color must survive save_body"
+    );
+    assert!(
+        parsed.blocks[1]
+            .text
+            .runs
+            .iter()
+            .any(|r| r.marks.bg_color.as_ref().map(|c| c.0.as_str()) == Some("yellow")),
+        "inline highlight bg must survive save_body"
+    );
+
+    // 幂等再保存一次：零新建、零更新、零解绑
+    let mut sink2 = MemSink::new();
+    let (saved2, out2) = svc
+        .save_body(org, note.id, &saved.body, "幂等保存", alice, None, &syntax, &mut sink2)
+        .await
+        .unwrap();
+    assert_eq!(out2.created_total(), 0);
+    assert_eq!(out2.updated, 0);
+    assert_eq!(out2.unbound, 0);
+    assert_eq!(saved2.body, saved.body);
+
+    // 2. 实体侧完成态回写：翻转 Todo { done: true } 且无损保留其他块样式
+    let refs = NotesService::load_ref_rows(&_db, org).await.unwrap();
+    let task_ref = refs.iter().find(|r| r.entity_type == "task").unwrap();
+    let task_anchor: AnchorId = task_ref.anchor.clone();
+    let updated_xml = update_note_line_from_entity(
+        &saved.body,
+        &EntityLineUpdate {
+            anchor: task_anchor,
+            entity_type: task_ref.entity_type.clone(),
+            entity_id: task_ref.entity_id,
+            change: EntityLineChange::TaskDone { done: true },
+        },
+    );
+    let reparsed_after = parse_docxml(&updated_xml).expect("valid docxml after writeback");
+    assert!(reparsed_after.blocks[0].folded);
+    assert_eq!(
+        reparsed_after.blocks[1].bg.as_ref().map(|c| c.0.as_str()),
+        Some("light-yellow")
+    );
+    assert!(reparsed_after.blocks.iter().any(|b| matches!(b.kind, BlockKind::Todo { done: true })));
+
+    // 3. export_note_md 输出干净 Markdown（不含 <title> 标签）
+    let exported = export_note_md(&saved);
+    assert!(!exported.contains("<title"), "export_note_md leaked xml:\n{exported}");
+    assert!(exported.contains("完成核心接口"), "got:\n{exported}");
+
+    // 4. doc_to_markdown 与 diff_note_bodies 返回干净文本 diff（不暴露 XML 标签）
+    let md_view = doc_to_markdown(&updated_xml, &saved.title, NoteFormat::Docxml);
+    assert!(!md_view.contains("<title"), "doc_to_markdown leaked xml:\n{md_view}");
+    let mut modified_doc = reparsed_after.clone();
+    modified_doc.blocks[1].text = sjgl_notes::fdl_core::model::RichText::plain("彩色重点已修改");
+    let modified_xml = render_docxml(&modified_doc);
+    let diff = diff_note_bodies(&saved.body, &modified_xml, NoteFormat::Docxml);
+    assert!(diff.added > 0 && diff.removed > 0, "{diff:?}");
+    assert!(
+        diff.lines
+            .iter()
+            .filter(|l| l.kind != DiffKind::Same)
+            .all(|l| !l.text.contains("<title") && !l.text.contains("<p ")),
+        "diff leaked raw xml tags: {:?}",
+        diff.lines
+    );
+}

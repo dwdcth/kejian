@@ -71,6 +71,7 @@ pub enum CanvasAction {
 pub struct NoteCanvasState {
     pub session: RichEditorSession,
     pub note_id: Option<sjgl_core::Id>,
+    pub format: sjgl_core::NoteFormat,
     pub dirty: bool,
     pub open_block_menu: Option<BlockId>,
     pub slash_selected_idx: usize,
@@ -504,14 +505,24 @@ impl VisualLayout {
 
 impl NoteCanvasState {
     pub fn new_from_markdown(note_id: Option<sjgl_core::Id>, title: &str, md: &str) -> Self {
+        Self::new_from_note(note_id, title, md, sjgl_core::NoteFormat::Markdown)
+    }
+
+    pub fn new_from_note(
+        note_id: Option<sjgl_core::Id>,
+        title: &str,
+        body: &str,
+        format: sjgl_core::NoteFormat,
+    ) -> Self {
         Self {
-            session: RichEditorSession::from_markdown(md, title),
+            session: RichEditorSession::from_note_body(body, title, format),
             note_id,
+            format,
             dirty: false,
             open_block_menu: None,
             slash_selected_idx: 0,
             selected_image: None,
-            last_synced_md: md.to_string(),
+            last_synced_md: body.to_string(),
             layout_cache: None,
             layout_key: None,
             layout_dirty: true,
@@ -546,15 +557,26 @@ impl NoteCanvasState {
     }
 
     pub fn sync_from_markdown(&mut self, note_id: Option<sjgl_core::Id>, title: &str, md: &str) {
+        self.sync_from_note(note_id, title, md, sjgl_core::NoteFormat::Markdown);
+    }
+
+    pub fn sync_from_note(
+        &mut self,
+        note_id: Option<sjgl_core::Id>,
+        title: &str,
+        body: &str,
+        format: sjgl_core::NoteFormat,
+    ) {
         let switched_note = self.note_id != note_id;
-        let external_update = !self.dirty && self.last_synced_md != md;
+        let external_update = !self.dirty && (self.last_synced_md != body || self.format != format);
         if !switched_note && !external_update {
             return;
         }
-        self.session = RichEditorSession::from_markdown(md, title);
+        self.session = RichEditorSession::from_note_body(body, title, format);
         self.note_id = note_id;
+        self.format = format;
         self.dirty = false;
-        self.last_synced_md = md.to_string();
+        self.last_synced_md = body.to_string();
         self.open_block_menu = None;
         self.slash_selected_idx = 0;
         self.selected_image = None;
@@ -583,6 +605,10 @@ impl NoteCanvasState {
 
     pub fn to_markdown(&self) -> String {
         self.session.to_markdown()
+    }
+
+    pub fn to_docxml(&self) -> String {
+        self.session.to_docxml()
     }
 
     pub fn content_height(&self) -> f32 {

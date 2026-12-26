@@ -53,6 +53,15 @@ impl TrustedHtml {
         Self(sjgl_notes::sanitize::markdown_to_safe_html(md, title))
     }
 
+    /// 经 `sjgl_notes::sanitize::note_to_safe_html` 按格式（DocxXML / Markdown）渲染的安全 HTML。
+    pub fn from_sanitized_note(
+        body: &str,
+        title: &str,
+        format: sjgl_core::NoteFormat,
+    ) -> Self {
+        Self(sjgl_notes::sanitize::note_to_safe_html(body, title, format))
+    }
+
     #[allow(dead_code)]
     pub(crate) fn from_escaped_builder(inner: String) -> Self {
         Self(inner)

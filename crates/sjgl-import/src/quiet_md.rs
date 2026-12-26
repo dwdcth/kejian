@@ -41,6 +41,7 @@ struct ParsedQuietDoc {
     imported: ImportedNote,
     history: Vec<RawHistoryItem>,
     is_folder: bool,
+    is_docxml: bool,
 }
 
 /// Import a Quiet.md library packed into a ZIP archive.
@@ -263,7 +264,7 @@ fn parse_doc_content(
         } else {
             doc_title
         };
-        let body = engine::render_markdown(&doc);
+        let body = engine::render_docxml(&doc);
         let mut meta = NoteFrontMatter {
             visibility: "private".into(),
             auto_extract_tasks: true,
@@ -368,6 +369,7 @@ fn build_docs_from_map(
             cur = cur.rsplit_once('/').map_or("", |(p, _)| p);
         }
 
+        let is_docxml = rel.to_ascii_lowercase().ends_with(".xml");
         note_docs.push(ParsedQuietDoc {
             _rel_path: rel.clone(),
             parent_dir,
@@ -379,6 +381,7 @@ fn build_docs_from_map(
             },
             history,
             is_folder: false,
+            is_docxml,
         });
     }
 
@@ -419,6 +422,7 @@ fn build_docs_from_map(
             },
             history: Vec::new(),
             is_folder: true,
+            is_docxml: false,
         });
     }
 
@@ -432,8 +436,19 @@ fn build_docs_from_map(
     out
 }
 
-fn note_unchanged(existing: &notes::Model, imported: &ImportedNote, is_folder: bool) -> bool {
-    let want_fmt = if is_folder { "folder" } else { "markdown" };
+fn note_unchanged(
+    existing: &notes::Model,
+    imported: &ImportedNote,
+    is_folder: bool,
+    is_docxml: bool,
+) -> bool {
+    let want_fmt = if is_folder {
+        "folder"
+    } else if is_docxml {
+        "docxml"
+    } else {
+        "markdown"
+    };
     existing.deleted_at.is_none()
         && existing.format == want_fmt
         && existing.title == imported.title
@@ -536,11 +551,17 @@ async fn persist_docs(
                 .one(&tx)
                 .await?;
             match existing {
-                Some(ref m) if note_unchanged(m, &doc.imported, doc.is_folder) => {
+                Some(ref m) if note_unchanged(m, &doc.imported, doc.is_folder, doc.is_docxml) => {
                     summary.skipped_existing += 1;
                 }
                 Some(m) => {
-                    let want_fmt = if doc.is_folder { "folder" } else { "markdown" };
+                    let want_fmt = if doc.is_folder {
+                        "folder"
+                    } else if doc.is_docxml {
+                        "docxml"
+                    } else {
+                        "markdown"
+                    };
                     let mut am: notes::ActiveModel = m.clone().into();
                     am.title = Set(doc.imported.title.clone());
                     am.format = Set(want_fmt.into());
@@ -556,7 +577,13 @@ async fn persist_docs(
                 }
                 None => {
                     let now = Some(Utc::now().naive_utc());
-                    let want_fmt = if doc.is_folder { "folder" } else { "markdown" };
+                    let want_fmt = if doc.is_folder {
+                        "folder"
+                    } else if doc.is_docxml {
+                        "docxml"
+                    } else {
+                        "markdown"
+                    };
                     notes::ActiveModel {
                         id: Set(note_id),
                         organization_id: Set(org),
@@ -622,13 +649,19 @@ async fn persist_docs(
             .one(&tx)
             .await?;
 
+        let want_fmt = if doc.is_folder {
+            "folder"
+        } else if doc.is_docxml {
+            "docxml"
+        } else {
+            "markdown"
+        };
         let saved_id = match existing {
-            Some(ref m) if note_unchanged(m, &doc.imported, doc.is_folder) => {
+            Some(ref m) if note_unchanged(m, &doc.imported, doc.is_folder, doc.is_docxml) => {
                 summary.skipped_existing += 1;
                 m.id
             }
             Some(m) => {
-                let want_fmt = if doc.is_folder { "folder" } else { "markdown" };
                 let body_changed = m.body != doc.imported.body;
                 let updated =
                     NotesService::upsert_imported_note_tx(&tx, &doc.imported, org, author).await?;
@@ -648,9 +681,9 @@ async fn persist_docs(
             None => {
                 let created =
                     NotesService::upsert_imported_note_tx(&tx, &doc.imported, org, author).await?;
-                if doc.is_folder && created.format != "folder" {
+                if created.format != want_fmt {
                     let mut am: notes::ActiveModel = created.clone().into();
-                    am.format = Set("folder".into());
+                    am.format = Set(want_fmt.into());
                     am.update(&tx).await?;
                 }
                 summary.notes_created += 1;

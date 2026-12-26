@@ -29,13 +29,14 @@ pub mod sanitize;
 pub mod service;
 
 pub use directives::{
-    anchor_for, line_hash, parse_note_directives, sync_note_directives,
+    anchor_for, line_hash, parse_note_directives, sync_docxml_directives, sync_note_directives,
     update_note_line_from_entity, update_note_line_from_entity_tz, CoreSyntaxAdapter,
     DirectiveRefRow, EntitySink, SyncOutcome, Syntax,
 };
 pub use engine::{
-    diff_documents, markdown_to_docxml, outline, parse_docxml, parse_markdown, plain_text,
-    render_docxml, render_markdown, wiki_links, DeferredEditorCore, DiffKind, DiffLine, DocDiff,
+    diff_documents, diff_note_bodies, doc_to_markdown, looks_like_docxml, markdown_to_docxml,
+    outline, parse_docxml, parse_markdown, parse_note_document, plain_text, render_docxml,
+    render_markdown, wiki_links, DeferredEditorCore, DiffKind, DiffLine, DocDiff,
     EditorCoreAdapter, LiveEditorCore, OutlineItem, DEFERRED_EDITOR_MSG,
 };
 pub use entities::SCHEMA_SQL;
@@ -44,7 +45,9 @@ pub use fs_sync::{
     NoteFrontMatter,
 };
 pub use rich_editor::{RichBlockKind, RichEditorSession, SlashCommand, SlashItem};
-pub use sanitize::{assert_no_active_payload, document_to_safe_html, markdown_to_safe_html};
+pub use sanitize::{
+    assert_no_active_payload, document_to_safe_html, markdown_to_safe_html, note_to_safe_html,
+};
 pub use service::{create_schema, NewNote, NotesService, SearchHit};
 
 #[cfg(test)]

@@ -323,7 +323,23 @@ impl RichEditorSession {
     /// 递归剥离所有非代码块末尾的 D13 锚点存入 `anchors` 旁表（保留样式
     /// `runs`）；保证 `doc.blocks` 非空并将光标置于首个正文文本单元偏移 0。
     pub fn from_markdown(md: &str, title: &str) -> Self {
-        let mut doc = engine::parse_markdown(md, title, None);
+        let doc = engine::parse_markdown(md, title, None);
+        Self::from_document(doc)
+    }
+
+    /// 从 Quiet DocxXML 无损创建编辑会话（完整保留颜色、高亮、块背景、折叠态与图片宽度）。
+    pub fn from_docxml(xml: &str, _title: &str) -> sjgl_core::error::SjglResult<Self> {
+        let doc = engine::parse_docxml(xml)?;
+        Ok(Self::from_document(doc))
+    }
+
+    /// 按笔记格式自动路由加载 DocxXML 或 Markdown。
+    pub fn from_note_body(body: &str, title: &str, format: sjgl_core::enums::NoteFormat) -> Self {
+        let doc = engine::parse_note_document(body, title, format);
+        Self::from_document(doc)
+    }
+
+    fn from_document(mut doc: Document) -> Self {
         let mut anchors = HashMap::new();
 
         fn strip_blocks(blocks: &mut [Block], anchors: &mut HashMap<BlockId, String>) {
@@ -411,6 +427,48 @@ impl RichEditorSession {
         let rendered = engine::render_markdown(&doc);
         let with_anchors = unescape_attached_anchors(&rendered, &attached);
         unescape_wikilinks(&with_anchors)
+    }
+
+    /// 无损导出为 Quiet DocxXML（完整保留文字颜色、荧光高亮、块背景、折叠态、表格列宽与图片宽度），
+    /// 并把 `anchors` 旁表中的 D13 锚点回附到对应块末尾。
+    pub fn to_docxml(&self) -> String {
+        let mut doc = self.core.doc.clone();
+        let mut attached: HashSet<&str> = HashSet::new();
+
+        fn restore_anchors<'a>(
+            blocks: &mut [Block],
+            anchors: &'a HashMap<BlockId, String>,
+            attached: &mut HashSet<&'a str>,
+        ) {
+            for b in blocks {
+                if b.kind.has_text()
+                    && !matches!(b.kind, BlockKind::Code { .. })
+                    && let Some(anchor) = anchors.get(&b.id)
+                {
+                    let trimmed = b.text.text.trim_end();
+                    if !trimmed.ends_with(anchor.as_str()) {
+                        let sep = if b.text.text.is_empty()
+                            || b.text.text.ends_with(char::is_whitespace)
+                        {
+                            ""
+                        } else {
+                            " "
+                        };
+                        b.text.push(&format!("{sep}{anchor}"), Marks::default());
+                    }
+                    attached.insert(anchor.as_str());
+                }
+                restore_anchors(&mut b.children, anchors, attached);
+                if let BlockKind::Table(t) = &mut b.kind {
+                    for cell in t.rows.iter_mut().flatten() {
+                        restore_anchors(&mut cell.blocks, anchors, attached);
+                    }
+                }
+            }
+        }
+
+        restore_anchors(&mut doc.blocks, &self.anchors, &mut attached);
+        engine::render_docxml(&doc)
     }
 
     pub fn core(&self) -> &Core {

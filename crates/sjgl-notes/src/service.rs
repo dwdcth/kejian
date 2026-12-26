@@ -192,9 +192,31 @@ impl NotesService {
             Self::insert_revision(db, &note, author, note.body.clone(), summary).await?;
         }
 
+        let is_docxml =
+            note.format_enum() == NoteFormat::Docxml || engine::looks_like_docxml(new_body);
+        if is_docxml {
+            let _ = engine::parse_docxml(new_body)?;
+        }
+
         let outcome = if note.auto_extract_tasks {
             let refs_snapshot = Self::load_ref_rows(db, org).await?;
-            let o = directives::sync_note_directives(note_id, new_body, &refs_snapshot, syntax, sink)?;
+            let o = if is_docxml {
+                directives::sync_docxml_directives(
+                    note_id,
+                    new_body,
+                    &refs_snapshot,
+                    syntax,
+                    sink,
+                )?
+            } else {
+                directives::sync_note_directives(
+                    note_id,
+                    new_body,
+                    &refs_snapshot,
+                    syntax,
+                    sink,
+                )?
+            };
             for row in &o.refs {
                 Self::persist_ref_row(db, org, row).await?;
             }
@@ -213,6 +235,9 @@ impl NotesService {
 
         let final_body = outcome.new_body.clone();
         let mut am: notes::ActiveModel = note.clone().into();
+        if is_docxml {
+            am.format = Set("docxml".to_string());
+        }
         am.body = Set(final_body);
         am.body_plain = Set(engine::plain_text(&outcome.new_body, &note.title));
         am.updated_at = Set(Some(now_naive()));
@@ -412,7 +437,7 @@ impl NotesService {
         let a = self.find_revision(org, note_id, older).await?;
         let b = self.find_revision(org, note_id, newer).await?;
         let note = Self::find_active_note(&self.db, org, note_id).await?;
-        Ok(engine::diff_documents(&a.body, &b.body, note.format_enum() == NoteFormat::Markdown))
+        Ok(engine::diff_note_bodies(&a.body, &b.body, note.format_enum()))
     }
 
     /// 恢复到历史版本：当前正文先存档（“恢复前快照”），再写入版本正文。

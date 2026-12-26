@@ -982,12 +982,18 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                         });
                                     });
                                 divider_h(ui, border);
-                                ui.textarea(&mut app.note_body_draft)
+                                if ui
+                                    .textarea(&mut app.note_body_draft)
                                     .mono()
                                     .h(440)
                                     .placeholder(
                                         "输入 Markdown… 支持 - [ ] 任务 +项目 30m 与 - @time 09:00-10:30 描述",
-                                    );
+                                    )
+                                    .changed()
+                                {
+                                    app.source_split_dirty = true;
+                                    app.note_canvas.dirty = true;
+                                }
                             });
 
                         // 右：D13 结构化实时预览（隐藏锚点 + 渲染胶囊）
@@ -1305,16 +1311,27 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
         match (app.note_editor_mode, next_mode) {
             (NoteEditorMode::Wysiwyg, NoteEditorMode::SourceSplit) => {
                 app.note_body_draft = app.note_canvas.to_markdown();
+                app.source_split_dirty = false;
             }
             (NoteEditorMode::SourceSplit, NoteEditorMode::Wysiwyg) => {
-                let (nid, title) = active_note
-                    .as_ref()
-                    .map(|n| (Some(n.id), n.title.as_str()))
-                    .unwrap_or((None, ""));
-                app.note_canvas
-                    .sync_from_markdown(nid, title, &app.note_body_draft);
-                app.note_canvas.open_block_menu = None;
-                app.note_canvas.slash_selected_idx = 0;
+                if app.source_split_dirty {
+                    let (nid, title) = active_note
+                        .as_ref()
+                        .map(|n| (Some(n.id), n.title.as_str()))
+                        .unwrap_or((None, ""));
+                    let xml = sjgl_notes::engine::markdown_to_docxml(&app.note_body_draft, title);
+                    app.note_canvas.dirty = false;
+                    app.note_canvas.sync_from_note(
+                        nid,
+                        title,
+                        &xml,
+                        sjgl_core::NoteFormat::Docxml,
+                    );
+                    app.note_canvas.dirty = true;
+                    app.source_split_dirty = false;
+                    app.note_canvas.open_block_menu = None;
+                    app.note_canvas.slash_selected_idx = 0;
+                }
             }
             _ => {}
         }
@@ -1413,9 +1430,19 @@ pub fn render_right(app: &mut SjglApp, ui: &mut Ui<'_>) {
                 });
             });
             ui.text(&note.title).text_sm().font_bold();
-            if let Some(ref p) = note.project_name {
-                ui.badge(format!("关联项目：{p}")).primary();
-            }
+            ui.row().gap(6).items_center().children(|ui| {
+                let is_docxml = note.format == sjgl_core::NoteFormat::Docxml;
+                ui.badge(if is_docxml { "DocxXML" } else { "Markdown" }).tone(
+                    if is_docxml {
+                        Tone::Accent
+                    } else {
+                        Tone::Neutral
+                    },
+                );
+                if let Some(ref p) = note.project_name {
+                    ui.badge(format!("关联项目：{p}")).primary();
+                }
+            });
             ui.text(format!("最近更新：{}", note.updated_label))
                 .text_size(11)
                 .muted();
@@ -1550,7 +1577,8 @@ pub fn render_right(app: &mut SjglApp, ui: &mut Ui<'_>) {
             });
             for rev in &note.revisions {
                 let expanded = app.selected_revision_id == Some(rev.id);
-                let diff = sjgl_notes::engine::diff_documents(&rev.body, &note.body, true);
+                let diff =
+                    sjgl_notes::engine::diff_note_bodies(&rev.body, &note.body, note.format);
                 ui.key(rev.id, |ui| {
                     ui.container(inner_card_style(&t).p(8).gap(4)).children(|ui| {
                         let ((), hdr) = ui

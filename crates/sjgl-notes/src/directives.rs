@@ -548,14 +548,77 @@ pub fn update_note_line_from_entity(md: &str, update: &EntityLineUpdate) -> Stri
     update_note_line_from_entity_tz(md, update, Utc.fix())
 }
 
-/// 带时区版：`TimeRange`（UTC）按 `tz` 的本地墙钟写成行内文本。
+/// 带时区版：`TimeRange`（UTC）按 `tz` 的本地墙钟写成行内文本（自动兼容 DocxXML 无损原位回写）。
 pub fn update_note_line_from_entity_tz(
-    md: &str,
+    body: &str,
     update: &EntityLineUpdate,
     tz: FixedOffset,
 ) -> String {
-    let mut lines: Vec<String> = md.split('\n').map(str::to_string).collect();
-    for (i, line) in crate::fence::lines_outside_fences(md) {
+    if crate::engine::looks_like_docxml(body)
+        && let Ok(mut doc) = fdl_core::docxml::parse(body)
+    {
+        fn patch_blocks(
+            blocks: &mut [fdl_core::model::Block],
+            update: &EntityLineUpdate,
+            tz: FixedOffset,
+        ) -> bool {
+            for b in blocks {
+                if !matches!(b.kind, fdl_core::model::BlockKind::Code { .. }) && b.kind.has_text() {
+                    let trimmed = b.text.text.trim_end();
+                    if trimmed.ends_with(update.anchor.0.as_str()) {
+                        let before = &trimmed[..trimmed.len() - update.anchor.0.len()];
+                        if before.chars().next_back().is_none_or(char::is_whitespace) {
+                            match &update.change {
+                                EntityLineChange::TaskDone { done } => {
+                                    if matches!(b.kind, fdl_core::model::BlockKind::Todo { .. }) {
+                                        b.kind = fdl_core::model::BlockKind::Todo { done: *done };
+                                        return true;
+                                    }
+                                }
+                                EntityLineChange::TimeEntryDuration { range, .. } => {
+                                    let synth = format!("- {}", b.text.text.trim_start());
+                                    let updated_synth = rewrite_time_payload(&synth, range, tz);
+                                    let next_text = updated_synth
+                                        .strip_prefix("- ")
+                                        .unwrap_or(&updated_synth)
+                                        .to_string();
+                                    let old_anchor_pos = b.text.text.rfind(update.anchor.0.as_str());
+                                    let new_anchor_pos = next_text.rfind(update.anchor.0.as_str());
+                                    if let (Some(oa), Some(na)) = (old_anchor_pos, new_anchor_pos) {
+                                        let mut rt = fdl_core::model::RichText::plain(&next_text[..na]);
+                                        let tail = &b.text.text[oa..];
+                                        rt.push(tail, fdl_core::model::Marks::default());
+                                        b.text = rt;
+                                    } else {
+                                        b.text = fdl_core::model::RichText::plain(next_text);
+                                    }
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if patch_blocks(&mut b.children, update, tz) {
+                    return true;
+                }
+                if let fdl_core::model::BlockKind::Table(t) = &mut b.kind {
+                    for cell in t.rows.iter_mut().flatten() {
+                        if patch_blocks(&mut cell.blocks, update, tz) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        if patch_blocks(&mut doc.blocks, update, tz) {
+            return fdl_core::docxml::serialize(&doc);
+        }
+        return body.to_string();
+    }
+
+    let mut lines: Vec<String> = body.split('\n').map(str::to_string).collect();
+    for (i, line) in crate::fence::lines_outside_fences(body) {
         let trimmed = line.trim_end();
         if !trimmed.ends_with(update.anchor.0.as_str()) {
             continue;
@@ -575,6 +638,121 @@ pub fn update_note_line_from_entity_tz(
         break; // 锚点 per-org 唯一，最多一行
     }
     lines.join("\n")
+}
+
+/// DocxXML 无损 D13 同步：仅抽取待办与 `@time` 块生成合成指令行交给
+/// [`sync_note_directives`] 处理，随后把新锚点与工时回写**原位**附加回对应
+/// `BlockId`（完全保留文档其余块、文字颜色、荧光高亮、块背景、折叠态与图片宽度）。
+pub fn sync_docxml_directives(
+    note_id: Id,
+    xml: &str,
+    refs_in_db: &[DirectiveRefRow],
+    syntax: &Syntax<'_>,
+    sink: &mut dyn EntitySink,
+) -> SjglResult<SyncOutcome> {
+    let mut doc = crate::engine::parse_docxml(xml)?;
+    let mut candidates: Vec<(fdl_core::model::BlockId, bool, String, String)> = Vec::new();
+
+    fn collect(
+        blocks: &[fdl_core::model::Block],
+        out: &mut Vec<(fdl_core::model::BlockId, bool, String, String)>,
+    ) {
+        for b in blocks {
+            match b.kind {
+                fdl_core::model::BlockKind::Code { .. } => {}
+                fdl_core::model::BlockKind::Todo { done } => {
+                    let orig = b.text.text.clone();
+                    let synth = format!("- [{}] {orig}", if done { 'x' } else { ' ' });
+                    out.push((b.id, true, orig, synth));
+                }
+                fdl_core::model::BlockKind::Bullet | fdl_core::model::BlockKind::Text => {
+                    let trimmed = b.text.text.trim_start();
+                    if let Some(after) = trimmed.strip_prefix("@time")
+                        && after.chars().next().is_some_and(char::is_whitespace)
+                    {
+                        let orig = b.text.text.clone();
+                        let synth = format!("- {trimmed}");
+                        out.push((b.id, false, orig, synth));
+                    }
+                }
+                _ => {}
+            }
+            collect(&b.children, out);
+            if let fdl_core::model::BlockKind::Table(t) = &b.kind {
+                for cell in t.rows.iter().flatten() {
+                    collect(&cell.blocks, out);
+                }
+            }
+        }
+    }
+    collect(&doc.blocks, &mut candidates);
+
+    let synth_md = candidates
+        .iter()
+        .map(|(_, _, _, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut outcome = sync_note_directives(note_id, &synth_md, refs_in_db, syntax, sink)?;
+    let updated_lines: Vec<&str> = if synth_md.is_empty() {
+        Vec::new()
+    } else {
+        outcome.new_body.split('\n').collect()
+    };
+
+    let mut mutated = false;
+    fn find_block_mut<'a>(
+        blocks: &'a mut [fdl_core::model::Block],
+        target: fdl_core::model::BlockId,
+    ) -> Option<&'a mut fdl_core::model::Block> {
+        for b in blocks {
+            if b.id == target {
+                return Some(b);
+            }
+            if let Some(found) = find_block_mut(&mut b.children, target) {
+                return Some(found);
+            }
+            if let fdl_core::model::BlockKind::Table(t) = &mut b.kind {
+                for cell in t.rows.iter_mut().flatten() {
+                    if let Some(found) = find_block_mut(&mut cell.blocks, target) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    for ((bid, is_todo, orig, orig_synth), new_synth) in candidates.into_iter().zip(updated_lines) {
+        if new_synth == orig_synth {
+            continue;
+        }
+        let updated_text = if is_todo {
+            new_synth
+                .strip_prefix("- [ ] ")
+                .or_else(|| new_synth.strip_prefix("- [x] "))
+                .or_else(|| new_synth.strip_prefix("- [X] "))
+                .unwrap_or(new_synth)
+        } else {
+            new_synth.strip_prefix("- ").unwrap_or(new_synth)
+        };
+        if let Some(blk) = find_block_mut(&mut doc.blocks, bid) {
+            if let Some(suffix) = updated_text.strip_prefix(&orig) {
+                // 纯锚点追加：直接 push 到原 RichText 尾部，100% 保留原有行内颜色/加粗/高亮 runs！
+                blk.text.push(suffix, fdl_core::model::Marks::default());
+            } else {
+                // @time 载荷被重写（例如 @30m -> 09:00-09:30 ^e_...）
+                blk.text = fdl_core::model::RichText::plain(updated_text);
+            }
+            mutated = true;
+        }
+    }
+
+    outcome.new_body = if mutated {
+        fdl_core::docxml::serialize(&doc)
+    } else {
+        xml.to_string()
+    };
+    Ok(outcome)
 }
 
 /// 翻转任务行首完成标记，其余（缩进/前缀/文本/锚点）原样保留。
