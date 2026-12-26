@@ -1617,7 +1617,14 @@ impl Tool for GetNoteTool {
             require_permission(&perms, "organizations:view")?;
             let note_id = req_uuid(&args, "note_id")?;
             let note = load_note_checked(&ctx.db, ctx.organization_id, ctx.user_id, note_id).await?;
-            Ok(note_json(&note, true))
+            let mut v = note_json(&note, true);
+            if (note.format == "docxml" || note_engine::looks_like_docxml(&note.body))
+                && let Some(obj) = v.as_object_mut()
+            {
+                let md = note_engine::doc_to_markdown(&note.body, &note.title, note.format_enum());
+                obj.insert("body_markdown".to_string(), Value::String(md));
+            }
+            Ok(v)
         })
     }
 }
@@ -2047,7 +2054,15 @@ impl Tool for AppendNoteTool {
             let note_id = req_uuid(&args, "note_id")?;
             let text = req_str(&args, "text")?;
             let note = load_note_checked(&ctx.db, ctx.organization_id, ctx.user_id, note_id).await?;
-            let new_body = if note.body.is_empty() {
+            let new_body = if note.format_enum() == NoteFormat::Docxml
+                || note_engine::looks_like_docxml(&note.body)
+            {
+                let mut doc =
+                    note_engine::parse_note_document(&note.body, &note.title, note.format_enum());
+                let extra = note_engine::parse_markdown(&text, &note.title, None);
+                doc.blocks.extend(extra.blocks);
+                note_engine::render_docxml(&doc)
+            } else if note.body.is_empty() {
                 text
             } else if note.body.ends_with('\n') {
                 format!("{}{text}", note.body)
@@ -2688,7 +2703,19 @@ async fn save_note_body_revision_only(
     let tx = db.begin().await?;
     let now = Utc::now().naive_utc();
     let new_title = title.unwrap_or_else(|| note.title.clone());
-    let new_body = body.unwrap_or_else(|| note.body.clone());
+    let (new_body, new_format) = match body {
+        Some(b) => {
+            if note_engine::looks_like_docxml(&b) {
+                let _ = note_engine::parse_docxml(&b)?;
+                (b, "docxml".to_string())
+            } else if note.format_enum() == NoteFormat::Docxml {
+                (note_engine::markdown_to_docxml(&b, &new_title), "docxml".to_string())
+            } else {
+                (b, note.format.clone())
+            }
+        }
+        None => (note.body.clone(), note.format.clone()),
+    };
     if new_body != note.body {
         note_revisions::ActiveModel {
             id: Set(Uuid::new_v4()),
@@ -2713,6 +2740,7 @@ async fn save_note_body_revision_only(
         id: Unchanged(note.id),
         title: Set(new_title.clone()),
         slug: Set(Some(sjgl_notes::slugify(&new_title))),
+        format: Set(new_format),
         body: Set(new_body.clone()),
         body_plain: Set(note_engine::plain_text(&new_body, &new_title)),
         visibility: Set(visibility.unwrap_or_else(|| note.visibility.clone())),

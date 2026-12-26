@@ -78,6 +78,14 @@ pub struct SjglApp {
     pub note_find_open: bool,
     pub note_find_query: String,
     pub note_find_idx: usize,
+    pub note_replace_open: bool,
+    pub note_replace_query: String,
+    pub note_focus_mode: bool,
+    note_focus_saved_panels: (bool, bool),
+    pub note_read_only: bool,
+    pub note_nav_history: Vec<sjgl_core::Id>,
+    pub note_nav_idx: usize,
+    navigating_history: bool,
     pub note_tag_draft: String,
     pub selected_revision_id: Option<sjgl_core::Id>,
     pub pending_note_scroll_y: Option<f32>,
@@ -199,6 +207,14 @@ impl SjglApp {
             note_find_open: false,
             note_find_query: String::new(),
             note_find_idx: 0,
+            note_replace_open: false,
+            note_replace_query: String::new(),
+            note_focus_mode: false,
+            note_focus_saved_panels: (true, true),
+            note_read_only: false,
+            note_nav_history: first_note_id.into_iter().collect(),
+            note_nav_idx: 0,
+            navigating_history: false,
             note_tag_draft: String::new(),
             selected_revision_id: None,
             pending_note_scroll_y: None,
@@ -484,6 +500,16 @@ impl SjglApp {
             }
             self.selected_revision_id = None;
             self.note_find_idx = 0;
+            if !self.navigating_history {
+                if !self.note_nav_history.is_empty() && self.note_nav_idx + 1 < self.note_nav_history.len()
+                {
+                    self.note_nav_history.truncate(self.note_nav_idx + 1);
+                }
+                if self.note_nav_history.last().copied() != Some(note_id) {
+                    self.note_nav_history.push(note_id);
+                }
+                self.note_nav_idx = self.note_nav_history.len().saturating_sub(1);
+            }
             self.note_body_draft = sjgl_notes::engine::doc_to_markdown(&body, &title, format);
             self.source_split_dirty = false;
             self.note_canvas
@@ -500,6 +526,60 @@ impl SjglApp {
         }
         self.note_canvas.open_block_menu = None;
         self.note_canvas.slash_selected_idx = 0;
+    }
+
+    pub fn can_nav_back(&self) -> bool {
+        (0..self.note_nav_idx).rev().any(|i| {
+            let id = self.note_nav_history[i];
+            self.snap.notes.iter().any(|n| n.id == id && !n.is_folder)
+        })
+    }
+
+    pub fn can_nav_forward(&self) -> bool {
+        (self.note_nav_idx + 1..self.note_nav_history.len()).any(|i| {
+            let id = self.note_nav_history[i];
+            self.snap.notes.iter().any(|n| n.id == id && !n.is_folder)
+        })
+    }
+
+    pub fn nav_back(&mut self) {
+        if let Some(i) = (0..self.note_nav_idx).rev().find(|&i| {
+            let id = self.note_nav_history[i];
+            self.snap.notes.iter().any(|n| n.id == id && !n.is_folder)
+        }) {
+            let target = self.note_nav_history[i];
+            self.note_nav_idx = i;
+            self.navigating_history = true;
+            self.select_note(target);
+            self.navigating_history = false;
+        }
+    }
+
+    pub fn nav_forward(&mut self) {
+        if let Some(i) = (self.note_nav_idx + 1..self.note_nav_history.len()).find(|&i| {
+            let id = self.note_nav_history[i];
+            self.snap.notes.iter().any(|n| n.id == id && !n.is_folder)
+        }) {
+            let target = self.note_nav_history[i];
+            self.note_nav_idx = i;
+            self.navigating_history = true;
+            self.select_note(target);
+            self.navigating_history = false;
+        }
+    }
+
+    pub fn toggle_note_focus_mode(&mut self) {
+        if self.note_focus_mode {
+            let (left, right) = self.note_focus_saved_panels;
+            self.notes_sidebar_open = left;
+            self.right_panel_open = right;
+            self.note_focus_mode = false;
+        } else {
+            self.note_focus_saved_panels = (self.notes_sidebar_open, self.right_panel_open);
+            self.notes_sidebar_open = false;
+            self.right_panel_open = false;
+            self.note_focus_mode = true;
+        }
     }
 
     pub fn close_note_tab(&mut self, note_id: sjgl_core::Id) {
@@ -703,7 +783,13 @@ impl SjglApp {
                 .map(|r| r.body.clone())
         {
             let title = n.title.clone();
-            let format = n.format;
+            let next_fmt = if sjgl_notes::engine::looks_like_docxml(&rev_body) {
+                sjgl_core::NoteFormat::Docxml
+            } else {
+                sjgl_core::NoteFormat::Markdown
+            };
+            n.format = next_fmt;
+            let format = next_fmt;
             let old_body = std::mem::replace(&mut n.body, rev_body.clone());
             n.revisions.insert(
                 0,
@@ -1906,6 +1992,7 @@ impl App for SjglApp {
             self.note_tree_inline_draft.clear();
         } else if esc_pressed && !modal_was_open && !modal_is_open && self.note_find_open {
             self.note_find_open = false;
+            self.note_replace_open = false;
             self.note_canvas.set_find_highlight("", 0);
         } else if esc_pressed
             && !modal_was_open
@@ -1913,6 +2000,8 @@ impl App for SjglApp {
             && self.note_canvas.has_active_popover()
         {
             self.note_canvas.dismiss_popovers();
+        } else if esc_pressed && !modal_was_open && !modal_is_open && self.note_focus_mode {
+            self.toggle_note_focus_mode();
         } else if should_escape_hide_window(modal_was_open, modal_is_open, esc_pressed)
             && !self.headless_demo
             && self.settings.close_to_tray

@@ -468,3 +468,176 @@ async fn mcp_private_note_and_non_member_rbac() {
         .expect("eve call");
     assert_eq!(eve_call["error"]["code"], -32003);
 }
+
+#[tokio::test]
+async fn mcp_docxml_append_update_and_get_are_lossless() {
+    use sjgl_notes::fdl_core::editor::core::{Pos, Selection};
+    use sjgl_notes::{looks_like_docxml, parse_docxml, RichEditorSession};
+
+    sjgl_ai::crypto::init_ephemeral_master_key();
+    let backend = SjglBackend::connect_memory().await.expect("memory db");
+    let db = backend.db().clone();
+    let (alice, org_a) = backend
+        .bootstrap_local_user("Alice", "alice@example.com", "pw123456")
+        .await
+        .expect("alice");
+
+    // 构造含折叠标题与文字颜色的 DocxXML 笔记
+    let mut sess = RichEditorSession::from_markdown("# 折叠节\n\n重点颜色内容\n", "MCP 无损笔记");
+    let h1_id = sess.doc().blocks[0].id;
+    let p_id = sess.doc().blocks[1].id;
+    assert!(sess.toggle_fold(h1_id));
+    sess.core_mut().sel = Selection {
+        anchor: Pos::new(p_id, 0),
+        head: Pos::new(p_id, sess.core().len_of(p_id)),
+    };
+    sess.set_text_color(Some("red"));
+    let xml = sess.to_docxml();
+
+    let notes_svc = NotesService::new(db.clone());
+    let note = notes_svc
+        .create_note(NewNote {
+            organization_id: org_a.id,
+            author_id: alice.id,
+            visibility: NoteVisibility::Org,
+            title: "MCP 无损笔记".into(),
+            format: NoteFormat::Docxml,
+            body: xml,
+            project_id: None,
+            task_id: None,
+            time_entry_id: None,
+            parent_note_id: None,
+            tags: vec![],
+            auto_extract_tasks: false,
+            device_id: Some("dev-a".into()),
+        })
+        .await
+        .expect("create docxml note");
+
+    let mcp = McpServer::new(ToolRegistry::with_default_tools());
+    let ctx_alice = ToolContext {
+        organization_id: org_a.id,
+        user_id: alice.id,
+        db: db.clone(),
+    };
+
+    // 1. append_note 应保持 DocxXML 结构合法并无损保留已有折叠态与文字颜色
+    let app_resp = mcp
+        .handle_json_rpc(
+            &ctx_alice,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "append_note",
+                    "arguments": {
+                        "note_id": note.id,
+                        "text": "追加的新段落"
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("append_note");
+    assert_eq!(app_resp["result"]["isError"], false, "{app_resp:?}");
+    let app_pending_id = uuid::Uuid::parse_str(
+        app_resp["result"]["structuredContent"]["pending_action"]["id"]
+            .as_str()
+            .expect("append pending id"),
+    )
+    .expect("uuid");
+    let app_exec = sjgl_ai::pending::approve_pending(
+        &db,
+        None,
+        org_a.id,
+        alice.id,
+        app_pending_id,
+        "mcp-test",
+    )
+    .await
+    .expect("approve append_note");
+    assert_eq!(app_exec.action.status, "applied");
+    let appended_note = notes_svc.get_note(org_a.id, note.id).await.unwrap();
+    let appended_body = appended_note.body.as_str();
+    assert!(looks_like_docxml(appended_body), "got: {appended_body}");
+    let parsed = parse_docxml(appended_body).expect("valid docxml after append");
+    assert!(parsed.blocks[0].folded, "fold state lost after append_note");
+    assert!(
+        parsed.blocks[1]
+            .text
+            .runs
+            .iter()
+            .any(|r| r.marks.text_color.as_ref().map(|c| c.0.as_str()) == Some("red")),
+        "text color lost after append_note"
+    );
+    assert!(
+        parsed.blocks.iter().any(|b| b.text.text.contains("追加的新段落")),
+        "appended paragraph missing"
+    );
+
+    // 2. get_note 应返回可读的 body_markdown（无 <title> XML 标签）
+    let get_resp = mcp
+        .handle_json_rpc(
+            &ctx_alice,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_note",
+                    "arguments": { "note_id": note.id }
+                }
+            }),
+        )
+        .await
+        .expect("get_note");
+    assert_eq!(get_resp["result"]["isError"], false);
+    let md_view = get_resp["result"]["structuredContent"]["body_markdown"]
+        .as_str()
+        .expect("body_markdown field missing on docxml note");
+    assert!(!md_view.contains("<title"), "body_markdown leaked xml: {md_view}");
+    assert!(md_view.contains("追加的新段落"));
+
+    // 3. update_note 传入 Markdown 时，DocxXML 笔记应自动转回合法 DocxXML 且维持 format="docxml"
+    let upd_resp = mcp
+        .handle_json_rpc(
+            &ctx_alice,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_note",
+                    "arguments": {
+                        "_confirmed": true,
+                        "note_id": note.id,
+                        "body": "# 更新后标题\n\n通过 MCP 写入 Markdown\n"
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("update_note");
+    assert_eq!(upd_resp["result"]["isError"], false);
+    let upd_pending_id = uuid::Uuid::parse_str(
+        upd_resp["result"]["structuredContent"]["pending_action"]["id"]
+            .as_str()
+            .expect("pending id"),
+    )
+    .expect("uuid");
+    let upd_exec = sjgl_ai::pending::approve_pending(
+        &db,
+        None,
+        org_a.id,
+        alice.id,
+        upd_pending_id,
+        "mcp-test",
+    )
+    .await
+    .expect("approve update_note");
+    assert_eq!(upd_exec.action.status, "applied");
+    let after = notes_svc.get_note(org_a.id, note.id).await.unwrap();
+    assert_eq!(after.format_enum(), NoteFormat::Docxml);
+    assert!(parse_docxml(&after.body).is_ok());
+}

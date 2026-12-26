@@ -521,3 +521,68 @@ fn docxml_lossless_roundtrip_preserves_colors_fold_image_width_and_anchors() {
     assert!(md_out.contains("^e_11223344"), "got:\n{md_out}");
     assert!(md_out.contains("width=\"320\""), "got:\n{md_out}");
 }
+
+#[test]
+fn quiet_md_columns_align_autolink_move_and_replace_roundtrip() {
+    use sjgl_notes::rich_editor::Align;
+
+    let mut s = RichEditorSession::from_markdown("旧词 甲\n\n旧词 乙\n", "Quiet 特性");
+    let b0 = s.doc().blocks[0].id;
+    let b1 = s.doc().blocks[1].id;
+
+    // 1. autolink on space
+    s.set_caret(Pos::new(b0, s.core().len_of(b0)));
+    s.insert_text(" https://example.com ");
+    let linked = s
+        .core()
+        .block(b0)
+        .unwrap()
+        .text
+        .runs
+        .iter()
+        .any(|r| r.marks.link.as_deref() == Some("https://example.com"));
+    assert!(linked, "expected autolink on space: {:?}", s.core().block(b0).unwrap().text);
+
+    // 2. soft line break (Shift+Enter)
+    let before_blocks = s.doc().blocks.len();
+    s.soft_line_break();
+    s.insert_text("续行");
+    assert_eq!(s.doc().blocks.len(), before_blocks);
+    assert!(s.core().block(b0).unwrap().text.text.contains('\n'));
+
+    // 3. block horizontal alignment roundtrips through DocxXML
+    s.set_block_align(b0, Align::Center);
+    assert_eq!(s.block_align(b0), Align::Center);
+
+    // 4. insert_columns(2) creates <grid><column>...</column></grid>
+    s.set_caret(Pos::new(b1, s.core().len_of(b1)));
+    s.insert_columns(2);
+    let grid_id = s
+        .doc()
+        .blocks
+        .iter()
+        .find_map(|b| matches!(b.kind, BlockKind::Grid).then_some(b.id))
+        .expect("grid block inserted");
+    let first_col_para = s.core().block(grid_id).unwrap().children[0].children[0].id;
+
+    // 5. move_block_to reorders and rejects self / descendant drop
+    assert!(!s.move_block_to(grid_id, grid_id, true));
+    assert!(!s.move_block_to(grid_id, first_col_para, true));
+    assert!(s.move_block_to(b1, b0, false));
+    assert_eq!(s.doc().blocks[0].id, b1);
+
+    // 6. replace_all
+    let replaced = s.replace_all("旧词", "新词");
+    assert_eq!(replaced, 2);
+
+    // 7. DocxXML roundtrip preserves align="center" + grid/column + autolink + replaced text
+    let xml = s.to_docxml();
+    assert!(xml.contains("<grid>") && xml.contains("<column"), "got:\n{xml}");
+    assert!(xml.contains("align=\"center\""), "got:\n{xml}");
+    assert!(xml.contains("新词"), "got:\n{xml}");
+    assert!(!xml.contains("旧词"), "got:\n{xml}");
+
+    let reloaded = RichEditorSession::from_docxml(&xml, "Quiet 特性").expect("reload");
+    assert!(reloaded.doc().blocks.iter().any(|b| b.align == Align::Center));
+    assert!(reloaded.doc().blocks.iter().any(|b| matches!(b.kind, BlockKind::Grid)));
+}

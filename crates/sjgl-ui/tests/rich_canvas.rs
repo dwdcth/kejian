@@ -564,3 +564,149 @@ fn wikilink_dropdown_and_heading_fold_work() {
         save_offscreen_png(target2.snapshot(), &dir.join("fold_light.png"));
     }
 }
+
+#[test]
+fn quiet_md_columns_align_drag_and_readonly_work() {
+    use sjgl_notes::fdl_core::editor::core::Pos;
+    use sjgl_notes::fdl_core::model::{Align, Block, BlockKind, RichText};
+
+    let shot_dir = std::env::var_os("SJGL_SHOTS_DIR")
+        .or_else(|| std::env::var_os("SJGL_SLASH_SHOT_DIR"))
+        .map(|d| {
+            let p = std::path::PathBuf::from(d);
+            std::fs::create_dir_all(&p).expect("create shot dir");
+            p
+        });
+
+    let url = "/storage/local/demo-org/notes/quiet-center.png";
+    let (iw, ih) = (260u32, 120u32);
+    let mut rgba = Vec::with_capacity((iw * ih * 4) as usize);
+    for y in 0..ih {
+        for x in 0..iw {
+            rgba.extend_from_slice(&[
+                (59 + x * 80 / iw) as u8,
+                (110 + y * 80 / ih) as u8,
+                220,
+                255,
+            ]);
+        }
+    }
+
+    let mut app = HarnessApp::new(
+        "# 居中标题\n\n- [ ] 待办切换测试\n\n",
+        false,
+    );
+    app.canvas.seed_test_image(url, iw, ih, rgba);
+    app.canvas.set_visible_viewport(0.0, 560.0);
+
+    let h1_id = app.canvas.session.doc().blocks[0].id;
+    let todo_id = app.canvas.session.doc().blocks[1].id;
+    app.canvas.session.set_block_align(h1_id, Align::Center);
+
+    // 插入两栏分栏并填入内容
+    app.canvas.session.insert_columns(2);
+    let grid_id = app
+        .canvas
+        .session
+        .doc()
+        .blocks
+        .iter()
+        .find_map(|b| matches!(b.kind, BlockKind::Grid).then_some(b.id))
+        .expect("grid block");
+    let col1_para = app.canvas.session.core().block(grid_id).unwrap().children[0].children[0].id;
+    let col2_para = app.canvas.session.core().block(grid_id).unwrap().children[1].children[0].id;
+    app.canvas
+        .session
+        .core_mut()
+        .block_mut(col1_para)
+        .unwrap()
+        .text = RichText::plain("左栏：目标拆解与排期");
+    app.canvas
+        .session
+        .core_mut()
+        .block_mut(col2_para)
+        .unwrap()
+        .text = RichText::plain("右栏：风险评估与工时预算");
+
+    // 插入居中图片
+    let mut img_blk = Block::new(
+        BlockKind::Image {
+            src_kind: "src".into(),
+            src: url.into(),
+            width: Some(260.0),
+            height: None,
+            caption: Some("居中图片示例".into()),
+            crop: None,
+            share: None,
+        },
+        RichText::default(),
+    );
+    img_blk.align = Align::Center;
+    let img_id = img_blk.id;
+    app.canvas.session.core_mut().doc.blocks.push(img_blk);
+    app.canvas.session.bump();
+    app.canvas.invalidate_layout();
+
+    let mut target = Offscreen::new(820.0, 560.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(app.theme);
+    ctx.frame(&mut target, &mut app);
+    app.rev = app.rev.wrapping_add(1);
+    ctx.frame(&mut target, &mut app);
+
+    // 1. 验证两栏真正水平并排
+    let col1_x = app.canvas.first_line_x_of(col1_para).expect("col1 x");
+    let col2_x = app.canvas.first_line_x_of(col2_para).expect("col2 x");
+    assert!(
+        col2_x > col1_x + 250.0,
+        "expected side-by-side columns: col1_x={col1_x}, col2_x={col2_x}"
+    );
+
+    // 2. 验证居中标题与居中图片均已水平居中偏移
+    let h1_x = app.canvas.first_line_x_of(h1_id).expect("h1 x");
+    assert!(h1_x > 250.0, "expected centered heading x > 250, got {h1_x}");
+    let img_rect = app.canvas.image_rect_of(img_id).expect("centered img rect");
+    assert!(
+        img_rect.x > 200.0,
+        "expected centered image x > 200, got {img_rect:?}"
+    );
+
+    if let Some(ref dir) = shot_dir {
+        save_offscreen_png(target.snapshot(), &dir.join("quiet_features_light.png"));
+    }
+
+    // 3. 先点击画布获得焦点，再测试 Shift+Enter 块内软换行 + Cmd+Enter 待办切换
+    ctx.input.pointer = Some((120.0, 102.0));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+
+    let before_blocks = app.canvas.session.doc().blocks.len();
+    app.canvas.session.set_caret(Pos::new(todo_id, 0));
+    ctx.input.shift = true;
+    ctx.input.keys.push(cpui::Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.shift = false;
+    assert_eq!(app.canvas.session.doc().blocks.len(), before_blocks);
+    assert!(app.canvas.session.core().block(todo_id).unwrap().text.text.contains('\n'));
+
+    ctx.input.command = true;
+    ctx.input.keys.push(cpui::Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.command = false;
+    assert!(matches!(
+        app.canvas.session.core().block(todo_id).unwrap().kind,
+        BlockKind::Todo { done: true }
+    ));
+
+    // 4. 阅读模式阻止文本写入，但允许折叠
+    app.canvas.read_only = true;
+    let before_md = app.canvas.to_markdown();
+    ctx.input.text.push_str("SHOULD_NOT_INSERT");
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.canvas.to_markdown(), before_md);
+    assert!(app.canvas.session.toggle_fold(h1_id));
+    assert!(app.canvas.session.is_folded(h1_id));
+}

@@ -18,6 +18,7 @@ use fdl_core::editor::core::{
     EditKind, Pos, Selection, TITLE,
 };
 use fdl_core::editor::table_ops::{CellSel, CellSelKind};
+pub use fdl_core::model::Align;
 use fdl_core::model::{Block, BlockId, BlockKind, ColorName, Document, Marks, RichText, Table, TableCell};
 
 use crate::engine;
@@ -50,6 +51,7 @@ pub enum SlashCommand {
     Callout,
     Code,
     Table,
+    Columns2,
     Divider,
     TimeEntry,
     Image,
@@ -130,6 +132,12 @@ const SLASH_ITEMS: &[SlashItem] = &[
         label: "表格",
         shortcut: "",
         keywords: "table grid 表格",
+    },
+    SlashItem {
+        cmd: SlashCommand::Columns2,
+        label: "两栏分栏",
+        shortcut: "",
+        keywords: "col columns grid 2col 分栏 两栏",
     },
     SlashItem {
         cmd: SlashCommand::Divider,
@@ -600,6 +608,7 @@ impl RichEditorSession {
         self.core.insert_text(s);
         if s.contains(' ') {
             self.core.markdown_block_shortcut();
+            self.core.autolink();
         }
         if s.chars().any(|c| matches!(c, '*' | '`' | '~' | '_' | ' ')) {
             self.core.markdown_inline_shortcut();
@@ -612,6 +621,101 @@ impl RichEditorSession {
             self.core.enter();
         }
         self.bump();
+    }
+
+    /// 块内软换行（Shift+Enter）。
+    pub fn soft_line_break(&mut self) {
+        self.core.insert_text("\n");
+        self.bump();
+    }
+
+    /// 设置块水平对齐方式（`Left`/`Center`/`Right`/`Justify`）。
+    pub fn set_block_align(&mut self, id: BlockId, align: Align) {
+        self.core.set_align(&[id], align);
+        self.bump();
+    }
+
+    /// 获取块当前水平对齐方式。
+    pub fn block_align(&self, id: BlockId) -> Align {
+        self.core.block(id).map_or(Align::Left, |b| b.align)
+    }
+
+    /// 插入多栏分栏布局（`cols` 自动钳制到 `2..=4`）。
+    pub fn insert_columns(&mut self, cols: usize) {
+        let n = cols.clamp(2, 4);
+        let ratio = 1.0 / n as f32;
+        let mut grid = Block::new(BlockKind::Grid, RichText::default());
+        let mut first_para_id = None;
+        for _ in 0..n {
+            let mut col = Block::new(BlockKind::Column { ratio }, RichText::default());
+            let para = Block::text("");
+            if first_para_id.is_none() {
+                first_para_id = Some(para.id);
+            }
+            col.children.push(para);
+            grid.children.push(col);
+        }
+        let cur = self.current_block_id();
+        let replace_empty = self
+            .core
+            .block(cur)
+            .is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty());
+        if replace_empty && self.core.doc.blocks.iter().any(|b| b.id == cur) {
+            self.core.insert_after(cur, grid);
+            self.core.delete_block(cur);
+        } else {
+            self.core.insert_block(grid);
+        }
+        if let Some(pid) = first_para_id {
+            self.core.sel = Selection::caret(Pos::new(pid, 0));
+        }
+        self.bump();
+    }
+
+    /// 拖拽重排块到目标块之前或之后（拒绝自身与向自身子级拖放）。
+    pub fn move_block_to(&mut self, src: BlockId, target: BlockId, after: bool) -> bool {
+        if src == target {
+            return false;
+        }
+        let (Some(src_path), Some(dst_path)) = (self.core.path(src), self.core.path(target)) else {
+            return false;
+        };
+        if dst_path.starts_with(&src_path) {
+            return false;
+        }
+        self.core.move_block(src, target, after);
+        self.bump();
+        true
+    }
+
+    /// 替换单个匹配区间（UTF-8 边界与长度校验）。
+    pub fn replace_match(&mut self, bid: BlockId, range: std::ops::Range<usize>, with: &str) -> bool {
+        let Some(blk) = self.core.block(bid) else {
+            return false;
+        };
+        let len = blk.text.len();
+        if range.start > range.end
+            || range.end > len
+            || !blk.text.text.is_char_boundary(range.start)
+            || !blk.text.text.is_char_boundary(range.end)
+        {
+            return false;
+        }
+        self.core.replace_in_block(bid, range, with);
+        self.bump();
+        true
+    }
+
+    /// 全文替换（字面量匹配，委托 `fdl_core::editor::find::replace_all`）。
+    pub fn replace_all(&mut self, query: &str, with: &str) -> usize {
+        if query.trim().is_empty() {
+            return 0;
+        }
+        let n = fdl_core::editor::find::replace_all(&mut self.core, query, with, false).unwrap_or(0);
+        if n > 0 {
+            self.bump();
+        }
+        n
     }
 
     pub fn backspace(&mut self) {
@@ -1271,6 +1375,10 @@ impl RichEditorSession {
             }
             SlashCommand::Table => {
                 self.insert_table(3, 3);
+                false
+            }
+            SlashCommand::Columns2 => {
+                self.insert_columns(2);
                 false
             }
             SlashCommand::Divider => {

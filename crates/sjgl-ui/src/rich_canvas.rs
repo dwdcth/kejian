@@ -18,7 +18,7 @@ use cpui::{
     Shortcut, Stroke, StrokeStyle, TextDirection, Theme, Ui,
 };
 use sjgl_notes::fdl_core::editor::core::{ordered_marker, ordered_number, Pos, TITLE};
-use sjgl_notes::fdl_core::model::{Block, BlockId, BlockKind, Marks, RichText, Table};
+use sjgl_notes::fdl_core::model::{Align, Block, BlockId, BlockKind, Marks, RichText, Table};
 use sjgl_notes::fdl_core::palette;
 use sjgl_notes::image_store::storage_rel_from_url;
 use sjgl_notes::rich_editor::slash_items;
@@ -61,6 +61,10 @@ pub enum CanvasAction {
         title: String,
     },
     OpenFindBar,
+    OpenFindReplaceBar,
+    NavBack,
+    NavForward,
+    ToggleFocusMode,
     CopyText {
         text: String,
     },
@@ -73,6 +77,7 @@ pub struct NoteCanvasState {
     pub note_id: Option<sjgl_core::Id>,
     pub format: sjgl_core::NoteFormat,
     pub dirty: bool,
+    pub read_only: bool,
     pub open_block_menu: Option<BlockId>,
     pub slash_selected_idx: usize,
     pub selected_image: Option<BlockId>,
@@ -89,6 +94,7 @@ pub struct NoteCanvasState {
     hovered_block: Option<BlockId>,
     hovered_image: Option<BlockId>,
     resizing_image: Option<ImageResizeDrag>,
+    dragging_block: Option<BlockDragState>,
     pointer_down: bool,
     dragging_selection: bool,
     focused: bool,
@@ -130,6 +136,14 @@ struct ImageResizeDrag {
     start_w: f32,
     avail_w: f32,
     changed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BlockDragState {
+    source_id: BlockId,
+    start_y: f32,
+    active: bool,
+    target: Option<(BlockId, bool, f32)>,
 }
 
 struct ImageHit {
@@ -321,6 +335,7 @@ struct BlockHit {
     gutter_rect: Rect,
     fold_rect: Option<Rect>,
     is_folded: bool,
+    is_empty_para: bool,
     plain_text: String,
     anchor_id: Option<String>,
     checkbox_rect: Option<Rect>,
@@ -386,6 +401,11 @@ enum DrawDecor {
         x: f32,
         y: f32,
         w: f32,
+    },
+    ColumnDivider {
+        x: f32,
+        y: f32,
+        h: f32,
     },
     TableBg {
         outer_rect: Rect,
@@ -519,6 +539,7 @@ impl NoteCanvasState {
             note_id,
             format,
             dirty: false,
+            read_only: false,
             open_block_menu: None,
             slash_selected_idx: 0,
             selected_image: None,
@@ -534,6 +555,7 @@ impl NoteCanvasState {
             hovered_block: None,
             hovered_image: None,
             resizing_image: None,
+            dragging_block: None,
             pointer_down: false,
             dragging_selection: false,
             focused: false,
@@ -582,6 +604,7 @@ impl NoteCanvasState {
         self.selected_image = None;
         self.hovered_image = None;
         self.resizing_image = None;
+        self.dragging_block = None;
         self.slash_dismissed_at = None;
         self.slash_scroll_top = 0;
         self.selection_anchor_rect = None;
@@ -737,6 +760,15 @@ impl NoteCanvasState {
             .iter()
             .find(|img| img.block_id == block_id)
             .map(|img| img.box_rect)
+    }
+
+    pub fn first_line_x_of(&self, block_id: BlockId) -> Option<f32> {
+        self.layout_cache
+            .as_ref()?
+            .lines
+            .iter()
+            .find(|l| l.block_id == block_id)
+            .map(|l| l.x)
     }
 
     pub fn image_right_handle_rect(&self, block_id: BlockId) -> Option<Rect> {
@@ -943,6 +975,37 @@ impl NoteCanvasState {
                     self.invalidate_layout();
                 }
                 self.resizing_image = Some(drag);
+            } else if let Some(mut drag) = self.dragging_block
+                && let Some((_px, py)) = local_ptr
+            {
+                if (py - drag.start_y).abs() > 5.0 {
+                    drag.active = true;
+                    self.open_block_menu = None;
+                }
+                if drag.active
+                    && let Some(layout) = &self.layout_cache
+                {
+                    let mut best: Option<(f32, BlockId, bool, f32)> = None;
+                    for b in &layout.blocks {
+                        if b.block_id == drag.source_id {
+                            continue;
+                        }
+                        let dist = if py < b.y {
+                            b.y - py
+                        } else if py > b.y + b.h {
+                            py - (b.y + b.h)
+                        } else {
+                            0.0
+                        };
+                        let after = py > b.y + b.h * 0.5;
+                        let line_y = if after { b.y + b.h + 2.0 } else { b.y - 2.0 };
+                        if best.is_none_or(|(bd, _, _, _)| dist < bd) {
+                            best = Some((dist, b.block_id, after, line_y));
+                        }
+                    }
+                    drag.target = best.map(|(_, tid, after, ly)| (tid, after, ly));
+                }
+                self.dragging_block = Some(drag);
             } else if self.dragging_selection
                 && let Some((px, py)) = local_ptr
                 && let Some(pos) = self.layout_cache.as_ref().and_then(|l| l.hit_pos(px, py))
@@ -950,6 +1013,25 @@ impl NoteCanvasState {
                 self.session.extend_selection_to(pos);
             }
         } else {
+            if let Some(drag) = self.dragging_block.take() {
+                if drag.active {
+                    if let Some((tid, after, _)) = drag.target
+                        && self.session.move_block_to(drag.source_id, tid, after)
+                    {
+                        self.dirty = true;
+                        self.desired_x = None;
+                        self.invalidate_layout();
+                        actions.push(CanvasAction::DocumentEdited);
+                    }
+                } else if self.open_block_menu == Some(drag.source_id) {
+                    self.open_block_menu = None;
+                } else {
+                    self.open_block_menu = Some(drag.source_id);
+                    actions.push(CanvasAction::OpenBlockMenu {
+                        block_id: drag.source_id,
+                    });
+                }
+            }
             if let Some(drag) = self.resizing_image.take()
                 && drag.changed
             {
@@ -972,7 +1054,8 @@ impl NoteCanvasState {
         }
 
         // 3. 右键打开块菜单
-        if resp.secondary_clicked()
+        if !self.read_only
+            && resp.secondary_clicked()
             && let Some((px, py)) = local_ptr
             && let Some(bid) = self
                 .layout_cache
@@ -984,15 +1067,19 @@ impl NoteCanvasState {
             actions.push(CanvasAction::OpenBlockMenu { block_id: bid });
         }
 
-        // 4. IME 输入、预编辑与图片粘贴
-        let ime_snapshot = ui.ime_on(resp).map(|ime| {
-            (
-                ime.text().to_string(),
-                ime.pasted(),
-                ime.preedit().to_string(),
-                ime.preedit_cursor().map(|r| (r.start, r.end)),
-            )
-        });
+        // 4. IME 输入、预编辑与图片粘贴（阅读模式下禁用变更）
+        let ime_snapshot = if self.read_only {
+            None
+        } else {
+            ui.ime_on(resp).map(|ime| {
+                (
+                    ime.text().to_string(),
+                    ime.pasted(),
+                    ime.preedit().to_string(),
+                    ime.preedit_cursor().map(|r| (r.start, r.end)),
+                )
+            })
+        };
         if let Some((text, pasted, preedit, preedit_cursor)) = ime_snapshot {
             if self.preedit != preedit || self.preedit_cursor != preedit_cursor {
                 self.preedit = preedit;
@@ -1160,6 +1247,10 @@ impl NoteCanvasState {
                         self.session.set_block_bg(bid, col);
                         true
                     }
+                    BlockMenuAction::SetAlign(bid, align) => {
+                        self.session.set_block_align(bid, align);
+                        true
+                    }
                     BlockMenuAction::SetCodeLang(bid, lang) => {
                         self.session.set_code_lang(bid, lang)
                     }
@@ -1221,7 +1312,8 @@ impl NoteCanvasState {
             }
         }
 
-        if let Some(layout) = &self.layout_cache
+        if !self.read_only
+            && let Some(layout) = &self.layout_cache
             && let Some(img) = layout.images.iter().rev().find(|im| {
                 im.corner_handle.contains(px, py)
                     || im.right_handle.contains(px, py)
@@ -1262,7 +1354,9 @@ impl NoteCanvasState {
             return;
         }
 
-        if let Some(bubble) = self.compute_selection_bubble(self.last_canvas_w) {
+        if !self.read_only
+            && let Some(bubble) = self.compute_selection_bubble(self.last_canvas_w)
+        {
             if let Some(btn) = bubble.buttons.iter().find(|b| b.rect.contains(px, py)) {
                 match btn.action {
                     BubbleAction::Bold => self.session.toggle_bold(),
@@ -1362,7 +1456,31 @@ impl NoteCanvasState {
                 actions.push(CanvasAction::OpenWikiLink { title });
             }
             HitAction::Gutter(block_id) => {
-                if self.open_block_menu == Some(block_id) {
+                if self.read_only {
+                    return;
+                }
+                let is_empty = self
+                    .layout_cache
+                    .as_ref()
+                    .and_then(|l| l.blocks.iter().find(|b| b.block_id == block_id))
+                    .is_some_and(|b| b.is_empty_para);
+                if is_empty {
+                    self.open_block_menu = None;
+                    self.session.set_caret(Pos::new(block_id, 0));
+                    self.session.insert_text("/");
+                    self.dirty = true;
+                    self.slash_selected_idx = 0;
+                    self.slash_scroll_top = 0;
+                    self.invalidate_layout();
+                    actions.push(CanvasAction::DocumentEdited);
+                } else if let Some((_, py)) = self.pointer_local {
+                    self.dragging_block = Some(BlockDragState {
+                        source_id: block_id,
+                        start_y: py,
+                        active: false,
+                        target: None,
+                    });
+                } else if self.open_block_menu == Some(block_id) {
                     self.open_block_menu = None;
                 } else {
                     self.open_block_menu = Some(block_id);
@@ -1370,6 +1488,9 @@ impl NoteCanvasState {
                 }
             }
             HitAction::Checkbox(block_id) => {
+                if self.read_only {
+                    return;
+                }
                 self.open_block_menu = None;
                 self.session.toggle_todo(block_id);
                 self.dirty = true;
@@ -1404,6 +1525,71 @@ impl NoteCanvasState {
 
         let alt_up = has_shortcut(&shortcuts, Shortcut::new(Key::Up).alt());
         let alt_down = has_shortcut(&shortcuts, Shortcut::new(Key::Down).alt());
+
+        // 阅读与编辑共用的导航/查找/专注/复制快捷键
+        if has_shortcut(&shortcuts, Shortcut::command('f')) {
+            actions.push(CanvasAction::OpenFindBar);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('[')) {
+            actions.push(CanvasAction::NavBack);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command(']')) {
+            actions.push(CanvasAction::NavForward);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('.')) {
+            actions.push(CanvasAction::ToggleFocusMode);
+        }
+        if self.read_only {
+            if ui.key_pressed_on(resp, Key::SelectAll) {
+                self.session.select_all();
+            }
+            if ui.key_pressed_on(resp, Key::Copy)
+                && let Some(text) = self.session.copy_selection()
+            {
+                ui.copy_text(text);
+            }
+            if ui.key_pressed_on(resp, Key::WordLeft) {
+                let ext = shift_held || has_shift_for(&shortcuts, Key::Left);
+                self.desired_x = None;
+                self.session.move_word_left(ext);
+            } else if ui.key_pressed_on(resp, Key::Left) {
+                let ext = shift_held || has_shift_for(&shortcuts, Key::Left);
+                self.desired_x = None;
+                self.session.move_caret_left(ext);
+            }
+            if ui.key_pressed_on(resp, Key::WordRight) {
+                let ext = shift_held || has_shift_for(&shortcuts, Key::Right);
+                self.desired_x = None;
+                self.session.move_word_right(ext);
+            } else if ui.key_pressed_on(resp, Key::Right) {
+                let ext = shift_held || has_shift_for(&shortcuts, Key::Right);
+                self.desired_x = None;
+                self.session.move_caret_right(ext);
+            }
+            if ui.key_pressed_on(resp, Key::Home) {
+                let ext = shift_held
+                    || has_shift_for(&shortcuts, Key::Home)
+                    || has_shift_for(&shortcuts, Key::Left);
+                self.desired_x = None;
+                self.session.move_home(ext);
+            }
+            if ui.key_pressed_on(resp, Key::End) {
+                let ext = shift_held
+                    || has_shift_for(&shortcuts, Key::End)
+                    || has_shift_for(&shortcuts, Key::Right);
+                self.desired_x = None;
+                self.session.move_end(ext);
+            }
+            if ui.key_pressed_on(resp, Key::Up) {
+                let ext = shift_held || has_shift_for(&shortcuts, Key::Up);
+                self.move_caret_vertical(-1, ext);
+            }
+            if ui.key_pressed_on(resp, Key::Down) {
+                let ext = shift_held || has_shift_for(&shortcuts, Key::Down);
+                self.move_caret_vertical(1, ext);
+            }
+            return;
+        }
 
         let mut consumed_up = false;
         let mut consumed_down = false;
@@ -1519,10 +1705,36 @@ impl NoteCanvasState {
             self.dirty = true;
             actions.push(CanvasAction::DocumentEdited);
         }
-        if has_shortcut(&shortcuts, Shortcut::command('s').shift()) {
+        if has_shortcut(&shortcuts, Shortcut::command('s').shift())
+            || has_shortcut(&shortcuts, Shortcut::command('x').shift())
+        {
             self.session.toggle_strike();
             self.dirty = true;
             actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('l').shift()) {
+            let cur = self.session.current_block_id();
+            self.session.set_block_align(cur, Align::Left);
+            self.dirty = true;
+            self.invalidate_layout();
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('e').shift()) {
+            let cur = self.session.current_block_id();
+            self.session.set_block_align(cur, Align::Center);
+            self.dirty = true;
+            self.invalidate_layout();
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('r').shift()) {
+            let cur = self.session.current_block_id();
+            self.session.set_block_align(cur, Align::Right);
+            self.dirty = true;
+            self.invalidate_layout();
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('h').shift()) {
+            actions.push(CanvasAction::OpenFindReplaceBar);
         }
         if has_shortcut(&shortcuts, Shortcut::command('e')) {
             self.session.toggle_code();
@@ -1554,9 +1766,6 @@ impl NoteCanvasState {
             self.session.duplicate_block(cur);
             self.dirty = true;
             actions.push(CanvasAction::DocumentEdited);
-        }
-        if has_shortcut(&shortcuts, Shortcut::command('f')) {
-            actions.push(CanvasAction::OpenFindBar);
         }
         if alt_up {
             let cur = self.session.current_block_id();
@@ -1607,10 +1816,27 @@ impl NoteCanvasState {
 
         // 结构与文本编辑键
         if !consumed_enter && ui.key_pressed_on(resp, Key::Enter) {
-            self.session.enter();
-            self.dirty = true;
-            self.desired_x = None;
-            actions.push(CanvasAction::DocumentEdited);
+            if command_held
+                && self.session.active_block_kind() == Some(RichBlockKind::Todo)
+            {
+                let cur = self.session.current_block_id();
+                self.session.toggle_todo(cur);
+                self.dirty = true;
+                self.invalidate_layout();
+                actions.push(CanvasAction::ToggleTodoChanged);
+                actions.push(CanvasAction::DocumentEdited);
+            } else if (shift_held || has_shift_for(&shortcuts, Key::Enter)) && !command_held {
+                self.session.soft_line_break();
+                self.dirty = true;
+                self.desired_x = None;
+                self.invalidate_layout();
+                actions.push(CanvasAction::DocumentEdited);
+            } else {
+                self.session.enter();
+                self.dirty = true;
+                self.desired_x = None;
+                actions.push(CanvasAction::DocumentEdited);
+            }
         }
         if ui.key_pressed_on(resp, Key::Backspace) {
             if let Some(img_id) = self.selected_image.take() {
@@ -1909,6 +2135,12 @@ impl NoteCanvasState {
                     }
                     DrawDecor::Divider { x, y, w } => {
                         frame.rect(Rect::new(ox + x, oy + y, *w, 1.0), theme.border);
+                    }
+                    DrawDecor::ColumnDivider { x, y, h } => {
+                        frame.rect(
+                            Rect::new(ox + x, oy + y, 1.0, *h),
+                            theme.border.alpha(if dark { 0.65 } else { 0.8 }),
+                        );
                     }
                     DrawDecor::PlaceholderCard { rect: pr, label } => {
                         let r = Rect::new(ox + pr.x, oy + pr.y, pr.w, pr.h);
@@ -2389,15 +2621,34 @@ impl NoteCanvasState {
                 };
                 let start_x = gr.x + (gr.w - 7.0) * 0.5;
                 let start_y = gr.y + (gr.h - 11.0) * 0.5;
-                for row in 0..3 {
-                    for col in 0..2 {
-                        frame.rounded(
-                            Rect::new(start_x + col as f32 * 4.5, start_y + row as f32 * 4.5, 2.3, 2.3),
-                            1.15,
-                            dot_color,
-                        );
+                if b.is_empty_para && !self.read_only {
+                    let cx = gr.x + gr.w * 0.5;
+                    let cy = gr.y + gr.h * 0.5;
+                    frame.rect(Rect::new(cx - 4.5, cy - 0.75, 9.0, 1.5), dot_color);
+                    frame.rect(Rect::new(cx - 0.75, cy - 4.5, 1.5, 9.0), dot_color);
+                } else {
+                    for row in 0..3 {
+                        for col in 0..2 {
+                            frame.rounded(
+                                Rect::new(start_x + col as f32 * 4.5, start_y + row as f32 * 4.5, 2.3, 2.3),
+                                1.15,
+                                dot_color,
+                            );
+                        }
                     }
                 }
+            }
+
+            // 7b. 块拖拽重排插入指示线
+            if let Some(drag) = self.dragging_block
+                && drag.active
+                && let Some((_, _, line_y)) = drag.target
+            {
+                let lx = ox + GUTTER_W;
+                let lw = (rect.w - GUTTER_W - PAD_RIGHT).max(60.0);
+                let ly = oy + line_y;
+                frame.rect(Rect::new(lx, ly - 1.0, lw, 2.0), theme.accent);
+                frame.rounded(Rect::new(lx - 3.0, ly - 3.0, 6.0, 6.0), 3.0, theme.accent);
             }
 
             // 8. 光标与中文 IME preedit 内联绘制
@@ -2618,6 +2869,7 @@ enum BlockMenuAction {
     Turn(BlockId, RichBlockKind),
     FoldToggle(BlockId),
     SetBg(BlockId, Option<&'static str>),
+    SetAlign(BlockId, Align),
     SetCodeLang(BlockId, &'static str),
     SetCallout(BlockId, &'static str),
     CopyBlockText(BlockId),
@@ -2689,6 +2941,7 @@ enum ImageToolbarAction {
     Pct(f32),
     Reset,
     Step(f32),
+    SetAlign(Align),
 }
 
 struct ImageToolbarButton {
@@ -2717,14 +2970,17 @@ impl NoteCanvasState {
             .iter()
             .find(|im| im.block_id == sid)?;
 
-        const DEFS: [(&str, f32, ImageToolbarAction); 7] = [
-            ("25%", 38.0, ImageToolbarAction::Pct(0.25)),
-            ("50%", 38.0, ImageToolbarAction::Pct(0.50)),
-            ("75%", 38.0, ImageToolbarAction::Pct(0.75)),
-            ("100%", 42.0, ImageToolbarAction::Pct(1.0)),
-            ("原始", 40.0, ImageToolbarAction::Reset),
-            ("−", 26.0, ImageToolbarAction::Step(-40.0)),
-            ("+", 26.0, ImageToolbarAction::Step(40.0)),
+        const DEFS: [(&str, f32, ImageToolbarAction); 10] = [
+            ("25%", 36.0, ImageToolbarAction::Pct(0.25)),
+            ("50%", 36.0, ImageToolbarAction::Pct(0.50)),
+            ("75%", 36.0, ImageToolbarAction::Pct(0.75)),
+            ("100%", 40.0, ImageToolbarAction::Pct(1.0)),
+            ("原始", 36.0, ImageToolbarAction::Reset),
+            ("−", 22.0, ImageToolbarAction::Step(-40.0)),
+            ("+", 22.0, ImageToolbarAction::Step(40.0)),
+            ("左", 24.0, ImageToolbarAction::SetAlign(Align::Left)),
+            ("中", 24.0, ImageToolbarAction::SetAlign(Align::Center)),
+            ("右", 24.0, ImageToolbarAction::SetAlign(Align::Right)),
         ];
         let gap = 3.0;
         let pad = 4.0;
@@ -2794,6 +3050,10 @@ impl NoteCanvasState {
                 let target = (cur + delta).clamp(MIN_IMG_WIDTH, max_w).round();
                 self.session.set_image_width(block_id, Some(target))
             }
+            ImageToolbarAction::SetAlign(align) => {
+                self.session.set_block_align(block_id, align);
+                true
+            }
         }
     }
 }
@@ -2848,6 +3108,7 @@ fn slash_cmd_icon(cmd: SlashCommand) -> &'static str {
         SlashCommand::Callout => "!",
         SlashCommand::Code => "</>",
         SlashCommand::Table => "田",
+        SlashCommand::Columns2 => "栏",
         SlashCommand::Divider => "—",
         SlashCommand::TimeEntry => "⏱",
         SlashCommand::Image => "图",
@@ -3066,12 +3327,14 @@ impl NoteCanvasState {
         let row_h = 26.0;
         let div_gap = 9.0;
         let extra_ctx_h = if is_code || is_callout { grid_h + 6.0 } else { 0.0 };
+        let align_row_h = grid_h + 2.0;
         let menu_h = pad * 2.0
             + grid_h * 2.0
             + 4.0
             + div_gap
             + swatch_h
             + 4.0
+            + align_row_h
             + extra_ctx_h
             + div_gap
             + row_h * 6.0
@@ -3138,6 +3401,27 @@ impl NoteCanvasState {
             });
         }
         cy += swatch_h + 4.0;
+
+        // 水平对齐快捷行
+        let aw = (menu_w - pad * 2.0 - 2.0 * 4.0) / 3.0;
+        for (i, (lbl, al)) in [
+            ("左对齐", Align::Left),
+            ("居中", Align::Center),
+            ("右对齐", Align::Right),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            buttons.push(BlockMenuButton {
+                rect: Rect::new(x + pad + i as f32 * (aw + 4.0), cy, aw, grid_h - 2.0),
+                label: lbl,
+                action: BlockMenuAction::SetAlign(bid, al),
+                is_grid: true,
+                is_danger: false,
+                swatch_bg: None,
+            });
+        }
+        cy += align_row_h;
 
         if is_code {
             const LANGS: [(&str, &str); 6] = [
@@ -3833,7 +4117,7 @@ impl<'a> LayoutCtx<'a> {
                 let base_font = Font::ui(font_size).weight(weight);
                 let h_gutter = Rect::new(4.0, y + (line_h - 22.0) * 0.5, 18.0, 22.0);
                 let h_fold = Rect::new(23.0, y + (line_h - 22.0) * 0.5, 14.0, 22.0);
-                let lines = wrap_rich_text(
+                let mut lines = wrap_rich_text(
                     frame,
                     blk.id,
                     &blk.text,
@@ -3847,6 +4131,7 @@ impl<'a> LayoutCtx<'a> {
                     muted,
                     false,
                 );
+                apply_lines_align(&mut lines, x, avail_w, blk.align);
                 let end_y = lines.last().map_or(y + line_h, |l| l.y + l.h);
                 self.lines.extend(lines);
                 y = end_y;
@@ -3866,6 +4151,7 @@ impl<'a> LayoutCtx<'a> {
                     gutter_rect: h_gutter,
                     fold_rect: Some(h_fold),
                     is_folded: blk.folded,
+                    is_empty_para: false,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -3889,7 +4175,7 @@ impl<'a> LayoutCtx<'a> {
                 } else {
                     let base_font = Font::ui(14.0);
                     let line_h = 22.0;
-                    let lines = wrap_rich_text(
+                    let mut lines = wrap_rich_text(
                         frame,
                         blk.id,
                         &blk.text,
@@ -3903,6 +4189,7 @@ impl<'a> LayoutCtx<'a> {
                         muted,
                         false,
                     );
+                    apply_lines_align(&mut lines, x, avail_w, blk.align);
                     y = lines.last().map_or(y + line_h, |l| l.y + l.h);
                     self.lines.extend(lines);
                 }
@@ -3913,6 +4200,7 @@ impl<'a> LayoutCtx<'a> {
                     gutter_rect,
                     fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
                     is_folded: blk.folded,
+                    is_empty_para: blk.text.is_empty() && blk.children.is_empty(),
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -3941,7 +4229,7 @@ impl<'a> LayoutCtx<'a> {
                     );
                     fallback_offset = blk.text.len();
                 } else {
-                    let lines = wrap_rich_text(
+                    let mut lines = wrap_rich_text(
                         frame,
                         blk.id,
                         &blk.text,
@@ -3955,6 +4243,7 @@ impl<'a> LayoutCtx<'a> {
                         muted,
                         false,
                     );
+                    apply_lines_align(&mut lines, x + marker_w, (avail_w - marker_w).max(60.0), blk.align);
                     y = lines.last().map_or(y + line_h, |l| l.y + l.h);
                     self.lines.extend(lines);
                 }
@@ -3965,6 +4254,7 @@ impl<'a> LayoutCtx<'a> {
                     gutter_rect,
                     fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
                     is_folded: blk.folded,
+                    is_empty_para: false,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -3987,7 +4277,7 @@ impl<'a> LayoutCtx<'a> {
                     text: marker,
                     font_size: 14.0,
                 });
-                let lines = wrap_rich_text(
+                let mut lines = wrap_rich_text(
                     frame,
                     blk.id,
                     &blk.text,
@@ -4001,6 +4291,7 @@ impl<'a> LayoutCtx<'a> {
                     muted,
                     false,
                 );
+                apply_lines_align(&mut lines, x + marker_w, (avail_w - marker_w).max(60.0), blk.align);
                 y = lines.last().map_or(y + line_h, |l| l.y + l.h);
                 self.lines.extend(lines);
                 self.blocks.push(BlockHit {
@@ -4010,6 +4301,7 @@ impl<'a> LayoutCtx<'a> {
                     gutter_rect,
                     fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
                     is_folded: blk.folded,
+                    is_empty_para: false,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -4044,7 +4336,7 @@ impl<'a> LayoutCtx<'a> {
                 };
                 let text_x = x + 26.0;
                 let text_w = (avail_w - 26.0 - right_reserve).max(60.0);
-                let lines = wrap_rich_text(
+                let mut lines = wrap_rich_text(
                     frame,
                     blk.id,
                     &blk.text,
@@ -4058,6 +4350,7 @@ impl<'a> LayoutCtx<'a> {
                     muted,
                     false,
                 );
+                apply_lines_align(&mut lines, text_x, text_w, blk.align);
                 y = lines.last().map_or(y + line_h, |l| l.y + l.h);
                 self.lines.extend(lines);
                 self.blocks.push(BlockHit {
@@ -4067,6 +4360,7 @@ impl<'a> LayoutCtx<'a> {
                     gutter_rect,
                     fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
                     is_folded: blk.folded,
+                    is_empty_para: false,
                     plain_text,
                     anchor_id,
                     checkbox_rect: Some(cb),
@@ -4091,6 +4385,7 @@ impl<'a> LayoutCtx<'a> {
                     gutter_rect,
                     fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
                     is_folded: blk.folded,
+                    is_empty_para: false,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -4099,7 +4394,7 @@ impl<'a> LayoutCtx<'a> {
                 });
                 y += pad_y;
                 if !blk.text.is_empty() || blk.children.is_empty() {
-                    let lines = wrap_rich_text(
+                    let mut lines = wrap_rich_text(
                         frame,
                         blk.id,
                         &blk.text,
@@ -4113,6 +4408,7 @@ impl<'a> LayoutCtx<'a> {
                         true,
                         false,
                     );
+                    apply_lines_align(&mut lines, inner_x, inner_w, blk.align);
                     y = lines.last().map_or(y + 22.0, |l| l.y + l.h);
                     self.lines.extend(lines);
                 }
@@ -4173,6 +4469,7 @@ impl<'a> LayoutCtx<'a> {
                     gutter_rect,
                     fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
                     is_folded: blk.folded,
+                    is_empty_para: false,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -4181,7 +4478,7 @@ impl<'a> LayoutCtx<'a> {
                 });
                 y += pad_y;
                 if !blk.text.is_empty() || blk.children.is_empty() {
-                    let lines = wrap_rich_text(
+                    let mut lines = wrap_rich_text(
                         frame,
                         blk.id,
                         &blk.text,
@@ -4195,6 +4492,7 @@ impl<'a> LayoutCtx<'a> {
                         muted,
                         false,
                     );
+                    apply_lines_align(&mut lines, inner_x, inner_w, blk.align);
                     y = lines.last().map_or(y + 22.0, |l| l.y + l.h);
                     self.lines.extend(lines);
                 }
@@ -4256,6 +4554,7 @@ impl<'a> LayoutCtx<'a> {
                         gutter_rect,
                         fold_rect: Some(c_fold),
                         is_folded: true,
+                        is_empty_para: false,
                         plain_text,
                         anchor_id,
                         checkbox_rect: None,
@@ -4297,6 +4596,7 @@ impl<'a> LayoutCtx<'a> {
                         gutter_rect,
                         fold_rect: Some(c_fold),
                         is_folded: false,
+                        is_empty_para: false,
                         plain_text,
                         anchor_id,
                         checkbox_rect: None,
@@ -4320,6 +4620,7 @@ impl<'a> LayoutCtx<'a> {
                     gutter_rect: Rect::new(4.0, start_y, 18.0, h),
                     fold_rect: None,
                     is_folded: false,
+                    is_empty_para: false,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -4336,6 +4637,7 @@ impl<'a> LayoutCtx<'a> {
                     gutter_rect,
                     fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
                     is_folded: blk.folded,
+                    is_empty_para: false,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -4370,13 +4672,23 @@ impl<'a> LayoutCtx<'a> {
                         tw = (tw * s).max(MIN_IMG_WIDTH);
                         th = max_h;
                     }
-                    let r = Rect::new(x, y + 2.0, tw, th);
+                    let img_x = match blk.align {
+                        Align::Center => x + (avail_w - tw).max(0.0) * 0.5,
+                        Align::Right => x + (avail_w - tw).max(0.0),
+                        Align::Left | Align::Justify => x,
+                    };
+                    let r = Rect::new(img_x, y + 2.0, tw, th);
                     (r, Some(r))
                 } else {
                     let pw = width
                         .unwrap_or_else(|| avail_w.min(460.0))
                         .clamp(120.0, avail_w.max(120.0));
-                    let ph = Rect::new(x, y + 2.0, pw, 72.0);
+                    let img_x = match blk.align {
+                        Align::Center => x + (avail_w - pw).max(0.0) * 0.5,
+                        Align::Right => x + (avail_w - pw).max(0.0),
+                        Align::Left | Align::Justify => x,
+                    };
+                    let ph = Rect::new(img_x, y + 2.0, pw, 72.0);
                     (ph, None)
                 };
                 let hh = 34.0_f32.min((box_rect.h - 8.0).max(16.0));
@@ -4396,9 +4708,9 @@ impl<'a> LayoutCtx<'a> {
                     let cm = frame.metrics(Font::ui(12.0));
                     let base = y + (18.0 - cm.ascent - cm.descent) * 0.5 + cm.ascent;
                     y += 18.0;
-                    (x + 2.0, base)
+                    (box_rect.x + 2.0, base)
                 } else {
-                    (x, y)
+                    (box_rect.x, y)
                 };
                 self.decors.push(DrawDecor::ImageItem {
                     box_rect,
@@ -4415,6 +4727,7 @@ impl<'a> LayoutCtx<'a> {
                     gutter_rect,
                     fold_rect: None,
                     is_folded: false,
+                    is_empty_para: false,
                     plain_text: caption.clone().unwrap_or_default(),
                     anchor_id,
                     checkbox_rect: None,
@@ -4422,7 +4735,72 @@ impl<'a> LayoutCtx<'a> {
                     fallback_offset: 0,
                 });
             }
-            BlockKind::Grid | BlockKind::Column { .. } => {
+            BlockKind::Grid => {
+                let cols: Vec<(usize, &Block, f32)> = blk
+                    .children
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| match c.kind {
+                        BlockKind::Column { ratio } => Some((i, c, ratio.max(0.1))),
+                        _ => None,
+                    })
+                    .collect();
+                if cols.len() >= 2 && avail_w >= 260.0 {
+                    let col_gap = 12.0;
+                    let inner_w = (avail_w - col_gap * (cols.len() - 1) as f32).max(120.0);
+                    let sum_r: f32 = cols.iter().map(|(_, _, r)| *r).sum();
+                    let col_top = y + 4.0;
+                    let mut cx = x;
+                    let mut max_y = col_top + 24.0;
+                    let mut div_xs = Vec::with_capacity(cols.len().saturating_sub(1));
+                    for (pos, (ci, col_blk, r)) in cols.into_iter().enumerate() {
+                        let cw = inner_w * (r / sum_r.max(0.1));
+                        let col_end = self.layout_block(
+                            frame,
+                            &blk.children,
+                            ci,
+                            col_blk,
+                            cx,
+                            cw.max(60.0),
+                            col_top,
+                            list_depth,
+                            muted,
+                        );
+                        max_y = max_y.max(col_end);
+                        if pos + 1 < blk.children.len() {
+                            div_xs.push(cx + cw + col_gap * 0.5);
+                        }
+                        cx += cw + col_gap;
+                    }
+                    let col_h = (max_y - col_top).max(24.0);
+                    for dx in div_xs {
+                        self.decors.push(DrawDecor::ColumnDivider {
+                            x: dx,
+                            y: col_top,
+                            h: col_h,
+                        });
+                    }
+                    return max_y + 4.0;
+                }
+                for (ci, child) in blk.children.iter().enumerate() {
+                    if ci > 0 {
+                        y += 4.0;
+                    }
+                    y = self.layout_block(
+                        frame,
+                        &blk.children,
+                        ci,
+                        child,
+                        x,
+                        avail_w,
+                        y,
+                        list_depth,
+                        muted,
+                    );
+                }
+                return y;
+            }
+            BlockKind::Column { .. } => {
                 for (ci, child) in blk.children.iter().enumerate() {
                     if ci > 0 {
                         y += 4.0;
@@ -4466,6 +4844,7 @@ impl<'a> LayoutCtx<'a> {
                     gutter_rect,
                     fold_rect: None,
                     is_folded: false,
+                    is_empty_para: false,
                     plain_text: label.to_string(),
                     anchor_id,
                     checkbox_rect: None,
@@ -4758,6 +5137,35 @@ impl<'a> LayoutCtx<'a> {
 // ── UTF-8 / CJK / ASCII 词级安全换行排版 ─────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
+/// 按水平对齐方式偏移整组视觉行（同步平移 `line.x`、`seg.x` 与逐字 `stops` 命中坐标）。
+fn apply_lines_align(lines: &mut [VisualLine], base_x: f32, avail_w: f32, align: Align) {
+    if matches!(align, Align::Left | Align::Justify) {
+        return;
+    }
+    for line in lines {
+        let line_w = line
+            .segments
+            .last()
+            .map_or(0.0, |s| (s.x + s.w + if s.code_pad { 3.0 } else { 0.0 }) - base_x);
+        let slack = (avail_w - line_w).max(0.0);
+        let dx = match align {
+            Align::Center => slack * 0.5,
+            Align::Right => slack,
+            Align::Left | Align::Justify => 0.0,
+        };
+        if dx <= 0.0 {
+            continue;
+        }
+        line.x += dx;
+        for seg in &mut line.segments {
+            seg.x += dx;
+            for (_, sx) in &mut seg.stops {
+                *sx += dx;
+            }
+        }
+    }
+}
+
 fn wrap_rich_text(
     frame: &mut Frame<'_>,
     block_id: BlockId,

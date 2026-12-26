@@ -687,12 +687,55 @@ pub fn sync_docxml_directives(
     }
     collect(&doc.blocks, &mut candidates);
 
+    struct SuppressBodySink<'a>(&'a mut dyn EntitySink);
+    impl EntitySink for SuppressBodySink<'_> {
+        fn create_task(
+            &mut self,
+            anchor: &AnchorId,
+            directive: &NoteDirective,
+        ) -> SjglResult<Id> {
+            self.0.create_task(anchor, directive)
+        }
+        fn update_task(
+            &mut self,
+            anchor: &AnchorId,
+            entity_id: Id,
+            directive: &NoteDirective,
+        ) -> SjglResult<()> {
+            self.0.update_task(anchor, entity_id, directive)
+        }
+        fn create_time_entry(
+            &mut self,
+            anchor: &AnchorId,
+            directive: &NoteDirective,
+        ) -> SjglResult<Id> {
+            self.0.create_time_entry(anchor, directive)
+        }
+        fn update_time_entry(
+            &mut self,
+            anchor: &AnchorId,
+            entity_id: Id,
+            directive: &NoteDirective,
+        ) -> SjglResult<()> {
+            self.0.update_time_entry(anchor, entity_id, directive)
+        }
+        fn line_removed(&mut self, anchor: &AnchorId, entity_id: Id) -> SjglResult<()> {
+            self.0.line_removed(anchor, entity_id)
+        }
+        fn write_note_body(&mut self, _body: &str) -> SjglResult<()> {
+            Ok(())
+        }
+    }
+
     let synth_md = candidates
         .iter()
         .map(|(_, _, _, line)| line.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let mut outcome = sync_note_directives(note_id, &synth_md, refs_in_db, syntax, sink)?;
+    let mut outcome = {
+        let mut suppressed = SuppressBodySink(&mut *sink);
+        sync_note_directives(note_id, &synth_md, refs_in_db, syntax, &mut suppressed)?
+    };
     let updated_lines: Vec<&str> = if synth_md.is_empty() {
         Vec::new()
     } else {
@@ -748,7 +791,9 @@ pub fn sync_docxml_directives(
     }
 
     outcome.new_body = if mutated {
-        fdl_core::docxml::serialize(&doc)
+        let final_xml = fdl_core::docxml::serialize(&doc);
+        sink.write_note_body(&final_xml)?;
+        final_xml
     } else {
         xml.to_string()
     };

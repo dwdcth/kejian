@@ -1291,14 +1291,15 @@ async fn web_note_create(
     } else {
         NoteVisibility::Private
     };
+    let title = f.title.trim().to_string();
     let created = NotesService::new(state.db.clone())
         .create_note(NewNote {
             organization_id: org.id,
             author_id: auth.user.id,
             visibility: vis,
-            title: f.title.trim().to_string(),
-            format: NoteFormat::Markdown,
-            body: String::new(),
+            title: title.clone(),
+            format: NoteFormat::Docxml,
+            body: sjgl_notes::engine::markdown_to_docxml("", &title),
             project_id: None,
             task_id: None,
             time_entry_id: None,

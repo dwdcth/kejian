@@ -591,3 +591,78 @@ async fn docxml_save_body_d13_and_entity_writeback_are_lossless() {
         diff.lines
     );
 }
+
+#[tokio::test]
+async fn docxml_markdown_interop_and_revision_restore_format() {
+    use sjgl_notes::{looks_like_docxml, parse_docxml};
+
+    let (_db, svc, org, alice, _bob) = setup().await;
+    let syntax = test_syntax();
+
+    // Create a legacy Markdown note first
+    let md_note = svc
+        .create_note(new_note(org, alice, "互转笔记", "# 旧版标题\n\n纯 Markdown 内容\n"))
+        .await
+        .unwrap();
+    assert_eq!(md_note.format_enum(), NoteFormat::Markdown);
+
+    // Upgrade it by saving DocxXML with a D13 task
+    let xml = sjgl_notes::engine::markdown_to_docxml(
+        "# 新版标题\n\n- [ ] 升级测试任务 +开发 20m\n",
+        "互转笔记",
+    );
+    let mut sink1 = MemSink::new();
+    let (upgraded, out1) = svc
+        .save_body(org, md_note.id, &xml, "升级 DocxXML", alice, None, &syntax, &mut sink1)
+        .await
+        .unwrap();
+    assert_eq!(upgraded.format_enum(), NoteFormat::Docxml);
+    assert_eq!(out1.created_tasks, 1);
+    assert!(looks_like_docxml(&upgraded.body));
+    // Verify SuppressBodySink prevented leaking synthetic Markdown to EntitySink::write_note_body
+    assert_eq!(sink1.bodies.len(), 1, "write_note_body should be called once with final XML");
+    assert!(
+        looks_like_docxml(&sink1.bodies[0]),
+        "EntitySink received non-DocxXML body: {}",
+        sink1.bodies[0]
+    );
+
+    // Saving plain Markdown onto a DocxXML note auto-converts cleanly to DocxXML
+    let mut sink2 = MemSink::new();
+    let (saved_md, _) = svc
+        .save_body(
+            org,
+            md_note.id,
+            "# Markdown 回写\n\n正文依然存为无损 XML\n",
+            "Markdown 写入",
+            alice,
+            None,
+            &syntax,
+            &mut sink2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved_md.format_enum(), NoteFormat::Docxml);
+    assert!(parse_docxml(&saved_md.body).is_ok());
+
+    // Malformed XML starting with <title> must still fail with BadRequest
+    let mut sink3 = MemSink::new();
+    let bad = svc
+        .save_body(org, md_note.id, "<title>broken", "坏 XML", alice, None, &syntax, &mut sink3)
+        .await
+        .unwrap_err();
+    assert!(matches!(bad, SjglError::BadRequest(_)));
+
+    // Restoring the initial Markdown revision flips note.format back to markdown
+    let revs = svc.list_revisions(org, md_note.id).await.unwrap();
+    let initial_rev = revs
+        .iter()
+        .find(|r| !looks_like_docxml(&r.body))
+        .expect("initial markdown revision");
+    let restored = svc
+        .restore_revision(org, md_note.id, initial_rev.id, alice)
+        .await
+        .unwrap();
+    assert_eq!(restored.format_enum(), NoteFormat::Markdown);
+    assert!(!looks_like_docxml(&restored.body));
+}

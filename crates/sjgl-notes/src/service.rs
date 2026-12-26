@@ -192,18 +192,22 @@ impl NotesService {
             Self::insert_revision(db, &note, author, note.body.clone(), summary).await?;
         }
 
-        let is_docxml =
-            note.format_enum() == NoteFormat::Docxml || engine::looks_like_docxml(new_body);
-        if is_docxml {
+        let input_is_xml = engine::looks_like_docxml(new_body);
+        let (normalized_body, is_docxml) = if input_is_xml {
             let _ = engine::parse_docxml(new_body)?;
-        }
+            (new_body.to_string(), true)
+        } else if note.format_enum() == NoteFormat::Docxml {
+            (engine::markdown_to_docxml(new_body, &note.title), true)
+        } else {
+            (new_body.to_string(), false)
+        };
 
         let outcome = if note.auto_extract_tasks {
             let refs_snapshot = Self::load_ref_rows(db, org).await?;
             let o = if is_docxml {
                 directives::sync_docxml_directives(
                     note_id,
-                    new_body,
+                    &normalized_body,
                     &refs_snapshot,
                     syntax,
                     sink,
@@ -211,7 +215,7 @@ impl NotesService {
             } else {
                 directives::sync_note_directives(
                     note_id,
-                    new_body,
+                    &normalized_body,
                     &refs_snapshot,
                     syntax,
                     sink,
@@ -230,7 +234,7 @@ impl NotesService {
             }
             o
         } else {
-            SyncOutcome { new_body: new_body.to_string(), ..Default::default() }
+            SyncOutcome { new_body: normalized_body.clone(), ..Default::default() }
         };
 
         let final_body = outcome.new_body.clone();
@@ -462,6 +466,14 @@ impl NotesService {
             Self::insert_revision(&tx, &note, author, note.body.clone(), "恢复前快照").await?;
         }
         let mut am: notes::ActiveModel = note.clone().into();
+        if note.format_enum() != NoteFormat::Folder {
+            am.format = Set(if engine::looks_like_docxml(&rev.body) {
+                "docxml"
+            } else {
+                "markdown"
+            }
+            .to_string());
+        }
         am.body = Set(rev.body.clone());
         am.body_plain = Set(engine::plain_text(&rev.body, &note.title));
         am.updated_at = Set(Some(now_naive()));

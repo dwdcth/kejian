@@ -164,6 +164,7 @@ async fn apply_note(
     };
     let format = match opt_str(p, "format").as_deref() {
         Some("docxml") => "docxml".to_string(),
+        Some("folder") => "folder".to_string(),
         _ => "markdown".to_string(),
     };
     match existing {
@@ -183,6 +184,9 @@ async fn apply_note(
             }
             if p.get("format").is_some() {
                 am.format = Set(format);
+            }
+            if p.get("parent_note_id").is_some() {
+                am.parent_note_id = Set(opt_uuid(p, "parent_note_id"));
             }
             if p.get("pinned").is_some() {
                 am.pinned = Set(opt_bool(p, "pinned").unwrap_or(false));

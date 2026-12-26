@@ -514,9 +514,18 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let radius_sm = t.radius_sm;
 
     let mut toggle_sidebar = false;
+    let mut go_back = false;
+    let mut go_forward = false;
+    let mut toggle_focus = false;
+    let mut toggle_read_only = false;
     let mut toggle_find = false;
     let mut close_find = false;
+    let mut toggle_replace = false;
+    let mut do_replace_one = false;
+    let mut do_replace_all = false;
     let mut step_find: i32 = 0;
+
+    app.note_canvas.read_only = app.note_read_only;
     let mut select_tab_id: Option<sjgl_core::Id> = None;
     let mut close_tab_id: Option<sjgl_core::Id> = None;
     let mut click_save = false;
@@ -583,6 +592,10 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let in_table = app.note_canvas.session.in_table();
     let canvas_dirty = app.note_canvas.dirty;
     let sidebar_open = app.notes_sidebar_open;
+    let can_back = app.can_nav_back();
+    let can_fwd = app.can_nav_forward();
+    let focus_mode = app.note_focus_mode;
+    let read_only = app.note_read_only;
     let doc_stats = app.note_canvas.session.stats();
     let open_tabs: Vec<(sjgl_core::Id, String)> = app
         .open_note_tabs
@@ -662,6 +675,26 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                         {
                             toggle_sidebar = true;
                         }
+                        if ui
+                            .button("←")
+                            .ghost()
+                            .small()
+                            .disabled(!can_back)
+                            .tooltip("后退到上一篇文档 (Cmd+[)")
+                            .clicked()
+                        {
+                            go_back = true;
+                        }
+                        if ui
+                            .button("→")
+                            .ghost()
+                            .small()
+                            .disabled(!can_fwd)
+                            .tooltip("前进到下一篇文档 (Cmd+])")
+                            .clicked()
+                        {
+                            go_forward = true;
+                        }
                         if let Some(ref crumb) = active_breadcrumb {
                             ui.text(crumb).text_sm().font_semibold().truncate();
                         } else {
@@ -669,6 +702,22 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                         }
                     });
                     ui.row().gap(4).items_center().children(|ui| {
+                        let focus_btn = ui.button("专注");
+                        if if focus_mode {
+                            focus_btn.primary().small().tooltip("退出专注模式 (Cmd+.)").clicked()
+                        } else {
+                            focus_btn.ghost().small().tooltip("专注写作 (Cmd+.)").clicked()
+                        } {
+                            toggle_focus = true;
+                        }
+                        let ro_btn = ui.button(if read_only { "编辑" } else { "阅读" });
+                        if if read_only {
+                            ro_btn.primary().small().tooltip("切回编辑模式").clicked()
+                        } else {
+                            ro_btn.ghost().small().tooltip("切换只读阅读模式").clicked()
+                        } {
+                            toggle_read_only = true;
+                        }
                         let wysiwyg_btn = ui.button("所见即所得");
                         if if editor_mode == NoteEditorMode::Wysiwyg {
                             wysiwyg_btn.primary().small().clicked()
@@ -874,10 +923,50 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                 if ui.button("↓").ghost().small().clicked() {
                                     step_find = 1;
                                 }
+                                if !read_only
+                                    && ui
+                                        .button("替换")
+                                        .ghost()
+                                        .small()
+                                        .tooltip("展开/收起替换栏 (Cmd+Shift+H)")
+                                        .clicked()
+                                {
+                                    toggle_replace = true;
+                                }
                                 if ui.button("×").ghost().small().clicked() {
                                     close_find = true;
                                 }
                             });
+                            if app.note_replace_open && !read_only {
+                                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                    let r_inp = ui
+                                        .text_input(&mut app.note_replace_query)
+                                        .placeholder("替换为…")
+                                        .small()
+                                        .w_fill();
+                                    if r_inp.submitted() {
+                                        do_replace_one = true;
+                                    }
+                                    if ui
+                                        .button("替换")
+                                        .outline()
+                                        .small()
+                                        .disabled(find_matches.is_empty())
+                                        .clicked()
+                                    {
+                                        do_replace_one = true;
+                                    }
+                                    if ui
+                                        .button("全部替换")
+                                        .primary()
+                                        .small()
+                                        .disabled(find_matches.is_empty())
+                                        .clicked()
+                                    {
+                                        do_replace_all = true;
+                                    }
+                                });
+                            }
                         }
 
                         if in_table {
@@ -951,7 +1040,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                             .text_size(11)
                             .muted()
                             .mono();
-                            ui.text("快捷：/ 命令 · [[ 双链 · Cmd+1/2/3/0 · Cmd+D · Cmd+F")
+                            ui.text("快捷：/ 命令 · [[ 双链 · ⌘Enter 待办 · ⌘F 查找 · ⌘. 专注")
                                 .text_size(11)
                                 .muted();
                         });
@@ -1196,7 +1285,9 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     });
 
     // 统一在闭包外延迟应用动作，避免双借用
-    if let Some(op) = toolbar_op {
+    if !app.note_read_only
+        && let Some(op) = toolbar_op
+    {
         let mut edited = true;
         match op {
             ToolbarOp::TurnBlock(kind) => app.note_canvas.session.turn_current_into(kind),
@@ -1261,6 +1352,19 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
             CanvasAction::OpenFindBar => {
                 app.note_find_open = true;
             }
+            CanvasAction::OpenFindReplaceBar => {
+                app.note_find_open = true;
+                app.note_replace_open = !app.note_read_only;
+            }
+            CanvasAction::NavBack => {
+                app.nav_back();
+            }
+            CanvasAction::NavForward => {
+                app.nav_forward();
+            }
+            CanvasAction::ToggleFocusMode => {
+                app.toggle_note_focus_mode();
+            }
             CanvasAction::CopyText { text } => {
                 app.copy_to_clipboard(&text, "已复制块文本");
             }
@@ -1271,12 +1375,64 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     if toggle_find {
         app.note_find_open = !app.note_find_open;
         if !app.note_find_open {
+            app.note_replace_open = false;
             app.note_canvas.set_find_highlight("", 0);
         }
     }
     if close_find {
         app.note_find_open = false;
+        app.note_replace_open = false;
         app.note_canvas.set_find_highlight("", 0);
+    }
+    if toggle_replace {
+        app.note_replace_open = !app.note_replace_open;
+    }
+    if do_replace_one && !app.note_read_only && !find_matches.is_empty() {
+        let idx = app.note_find_idx % find_matches.len();
+        let (bid, bs, be) = find_matches[idx];
+        if app
+            .note_canvas
+            .session
+            .replace_match(bid, bs..be, &app.note_replace_query)
+        {
+            app.note_canvas.dirty = true;
+            app.note_canvas.invalidate_layout();
+            app.note_body_draft = app.note_canvas.to_markdown();
+            app.source_split_dirty = false;
+        }
+    }
+    if do_replace_all && !app.note_read_only {
+        let count = app
+            .note_canvas
+            .session
+            .replace_all(&app.note_find_query, &app.note_replace_query);
+        if count > 0 {
+            app.note_canvas.dirty = true;
+            app.note_canvas.invalidate_layout();
+            app.note_body_draft = app.note_canvas.to_markdown();
+            app.source_split_dirty = false;
+            app.push_toast(
+                crate::bus::ToastTone::Success,
+                format!("已替换 {count} 处匹配"),
+            );
+        }
+    }
+    if go_back {
+        app.nav_back();
+    }
+    if go_forward {
+        app.nav_forward();
+    }
+    if toggle_focus {
+        app.toggle_note_focus_mode();
+    }
+    if toggle_read_only {
+        app.note_read_only = !app.note_read_only;
+        app.note_canvas.read_only = app.note_read_only;
+        if app.note_read_only {
+            app.note_replace_open = false;
+            app.note_canvas.dismiss_popovers();
+        }
     }
     if app.note_find_open {
         let len = find_matches.len();
