@@ -1,0 +1,638 @@
+//! `sjgl-cli`：无头服务端与运维命令行入口（不依赖 `sjgl-ui`，保持二进制精简）。
+//!
+//! 子命令：
+//! - `serve`：启动 `sjgl-server` HTTP + `/api/v1/*` + `/sync/*` + `/mcp` + `/events` + HTMX WebUI；
+//! - `mcp-stdio`：以本地 SQLite 启动 MCP JSON-RPC 2.0 stdio 服务（`tracing` 强制输出到 `stderr`，保证 `stdout` 纯净）；
+//! - `sync`：HTTP 增量同步（`push` / `pull` / `conflicts`）；
+//! - `import`：执行全部 13 种数据导入器（支持 `--dry-run`）；
+//! - `export`：导出 `solidtime-zip` / `csv` / `md-dir` / `proj`；
+//! - `sched`：自动排班预览与应用（保护 `schedule_pinned` 锁定块）；
+//! - `db-check`：校验迁移状态、`sqlite_version()` 与核心表行数。
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::Utc;
+use clap::{Parser, Subcommand, ValueEnum};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, Statement,
+};
+use sjgl_core::backend::SjglBackend;
+use sjgl_core::entities::{
+    fixed_events, member_leaves, members, sync_conflicts, sync_state, task_dependencies, tasks,
+    users,
+};
+use sjgl_core::storage::Storage;
+use sjgl_core::{ConflictStatus, DepType, Id, SjglError, SjglResult, TaskStatus};
+use sjgl_import::{export_detailed_csv, export_solidtime_zip, run_import_path, ImportKind, ImportOptions};
+use sjgl_notes::fs_sync::export_notes_to_dir;
+use sjgl_notes::service::NotesService;
+use sjgl_sched::{
+    export_proj, parse_dep_type, FixedEvent, LeaveInterval, MemberCapacity, SchedTask,
+    ScheduleRequest, ScheduleStore, Scheduler, TaskDep, TaskScheduleChange, WorkCalendar,
+};
+use sjgl_server::{serve, ServerState};
+use sjgl_sync::client::{
+    apply_pulled, build_push_request, HttpRequest, HttpResponse, HttpSyncClient, HttpTransport,
+    SyncClient,
+};
+use sjgl_sync::SyncEventBus;
+use uuid::Uuid;
+
+#[derive(Parser, Debug)]
+#[command(name = "sjgl-cli", version, about = "sjgl 命令行工具（无头 Server / MCP / 同步 / 导入导出 / 排班）")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// 启动 HTTP + HTMX WebUI + Sync + MCP 服务端
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        addr: SocketAddr,
+        #[arg(long)]
+        db: PathBuf,
+    },
+    /// 启动 MCP JSON-RPC 2.0 stdio 服务（日志输出至 stderr，stdout 保持纯净 JSON-RPC）
+    McpStdio {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        org: Id,
+        #[arg(long)]
+        user: Id,
+    },
+    /// 与远端 sjgl-server 执行增量双向同步
+    Sync {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        org: Id,
+        #[arg(long)]
+        remote: String,
+        #[arg(long)]
+        token: String,
+        #[command(subcommand)]
+        action: SyncAction,
+    },
+    /// 从文件或目录导入数据（支持全部 13 种导入格式）
+    Import {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        org: Id,
+        #[arg(long)]
+        user: Id,
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// 导出组织数据（solidtime-zip / csv / md-dir / proj）
+    Export {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        org: Id,
+        #[arg(long, value_enum)]
+        format: ExportFormat,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 自动排班求解（preview / apply）
+    Sched {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        org: Id,
+        #[command(subcommand)]
+        action: SchedAction,
+    },
+    /// 检查数据库迁移、SQLite 版本与核心表行数
+    DbCheck {
+        #[arg(long)]
+        db: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SyncAction {
+    /// 推送本地快照到远端（可选指定实体 UUID；缺省推送全部未同步变更快照）
+    Push {
+        #[arg(long)]
+        entity: Vec<Id>,
+    },
+    /// 从远端增量拉取变更并更新游标
+    Pull {
+        #[arg(long, default_value_t = 200)]
+        limit: u64,
+    },
+    /// 列出本地待裁决冲突
+    Conflicts,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum ExportFormat {
+    SolidtimeZip,
+    Csv,
+    MdDir,
+    Proj,
+}
+
+#[derive(Subcommand, Debug)]
+enum SchedAction {
+    /// 计算排班预览（纯计算，不改数据库）
+    Preview,
+    /// 应用排班预览到未锁定任务（保护 schedule_pinned）
+    Apply,
+}
+
+fn db_url(path: &Path) -> String {
+    if path.as_os_str() == ":memory:" {
+        "sqlite::memory:".to_string()
+    } else {
+        format!("sqlite://{}?mode=rwc", path.display())
+    }
+}
+
+async fn open_backend(path: &Path) -> SjglResult<SjglBackend> {
+    if path.as_os_str() != ":memory:"
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let device_id = format!("cli-{}", Uuid::new_v4().simple());
+    SjglBackend::connect(&db_url(path), &device_id).await
+}
+
+const MAX_SYNC_HTTP_BYTES: usize = 16 * 1024 * 1024;
+
+fn bounded_sync_http_client() -> SjglResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| SjglError::Internal(format!("构造 HTTP 客户端失败：{e}")))
+}
+
+fn build_http_transport(
+    client: reqwest::Client,
+) -> Box<HttpTransport<'static>> {
+    Box::new(move |req: HttpRequest| {
+        let c = client.clone();
+        Box::pin(async move {
+            let mut builder = if req.method == "POST" {
+                c.post(&req.url).body(req.body)
+            } else {
+                c.get(&req.url)
+            };
+            for (k, v) in req.headers {
+                builder = builder.header(k, v);
+            }
+            let mut resp = builder
+                .send()
+                .await
+                .map_err(|e| SjglError::Internal(format!("HTTP 请求失败：{e}")))?;
+            let status = resp.status().as_u16();
+            let mut body = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| SjglError::Internal(format!("读取响应体失败：{e}")))?
+            {
+                if body.len().saturating_add(chunk.len()) > MAX_SYNC_HTTP_BYTES {
+                    return Err(SjglError::Internal("同步响应体超过 16 MiB 上限".into()));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(HttpResponse { status, body })
+        })
+    })
+}
+
+fn parse_hhmm_minutes(s: &str) -> Option<u16> {
+    let (h, m) = s.split_once(':')?;
+    Some(h.trim().parse::<u16>().ok()? * 60 + m.trim().parse::<u16>().ok()?)
+}
+
+async fn load_schedule_request(db: &DatabaseConnection, org_id: Id) -> SjglResult<ScheduleRequest> {
+    let backend = SjglBackend::new(db.clone(), "cli-sched");
+    let org = backend.repos().find_organization(org_id).await?;
+    let mut req = ScheduleRequest::new(org_id, org.name);
+    req.calendar = WorkCalendar {
+        workdays_mask: org.workdays_mask as u8,
+        workday_start: parse_hhmm_minutes(&org.workday_start).unwrap_or(9 * 60),
+        workday_end: parse_hhmm_minutes(&org.workday_end).unwrap_or(18 * 60),
+    };
+    req.schedule_from = Utc::now().date_naive();
+    req.now = Utc::now().naive_utc();
+    req.horizon_days = 30;
+
+    let db_members = members::Entity::find()
+        .filter(members::Column::OrganizationId.eq(org_id))
+        .filter(members::Column::DeletedAt.is_null())
+        .all(db)
+        .await?;
+    for m in db_members {
+        let name = users::Entity::find_by_id(m.user_id)
+            .one(db)
+            .await?
+            .map(|u| u.name)
+            .unwrap_or_else(|| "成员".into());
+        req.members.push(MemberCapacity {
+            member_id: m.id,
+            name,
+            daily_capacity_minutes: org.default_daily_capacity_minutes,
+        });
+    }
+
+    let deps = task_dependencies::Entity::find()
+        .filter(task_dependencies::Column::OrganizationId.eq(org_id))
+        .filter(task_dependencies::Column::DeletedAt.is_null())
+        .all(db)
+        .await?;
+    let mut dep_map: BTreeMap<Id, Vec<TaskDep>> = BTreeMap::new();
+    for d in deps {
+        dep_map.entry(d.successor_id).or_default().push(TaskDep {
+            predecessor_id: d.predecessor_id,
+            dep_type: parse_dep_type(&d.dep_type).unwrap_or(DepType::Fs),
+            lag_minutes: d.lag_minutes,
+        });
+    }
+
+    let db_tasks = tasks::Entity::find()
+        .filter(tasks::Column::OrganizationId.eq(org_id))
+        .filter(tasks::Column::DeletedAt.is_null())
+        .all(db)
+        .await?;
+    for t in db_tasks {
+        let status = t.status_enum();
+        if matches!(status, TaskStatus::Done | TaskStatus::Dropped) {
+            continue;
+        }
+        req.tasks.push(SchedTask {
+            task_id: t.id,
+            title: t.name,
+            status,
+            estimate_minutes: t.estimate_minutes,
+            duration_minutes: t.estimate_minutes,
+            minutes_spent: (t.spent_time / 60) as i32,
+            priority: t.priority,
+            deadline: t.due_at.map(|d| d.date_naive()),
+            assignee: t.assignee_id,
+            deps: dep_map.remove(&t.id).unwrap_or_default(),
+            schedule_pinned: t.schedule_pinned,
+            scheduled_start: t.scheduled_start.map(|d| d.naive_utc()),
+            scheduled_end: t.scheduled_end.map(|d| d.naive_utc()),
+        });
+    }
+
+    for lv in member_leaves::Entity::find()
+        .filter(member_leaves::Column::OrganizationId.eq(org_id))
+        .filter(member_leaves::Column::DeletedAt.is_null())
+        .all(db)
+        .await?
+    {
+        req.leaves.push(LeaveInterval {
+            member_id: lv.member_id,
+            start: lv.start.naive_utc(),
+            end: lv.end.naive_utc(),
+            reason: lv.reason,
+        });
+    }
+
+    for fe in fixed_events::Entity::find()
+        .filter(fixed_events::Column::OrganizationId.eq(org_id))
+        .filter(fixed_events::Column::DeletedAt.is_null())
+        .all(db)
+        .await?
+    {
+        req.fixed_events.push(FixedEvent {
+            member_id: fe.member_id,
+            title: fe.title,
+            start: fe.start.naive_utc(),
+            end: fe.end.naive_utc(),
+        });
+    }
+    Ok(req)
+}
+
+struct SeaOrmScheduleStore {
+    db: DatabaseConnection,
+    device_id: String,
+}
+
+impl ScheduleStore for SeaOrmScheduleStore {
+    async fn load_request(&self, org_id: Id) -> SjglResult<ScheduleRequest> {
+        load_schedule_request(&self.db, org_id).await
+    }
+
+    async fn apply_changes(
+        &mut self,
+        org_id: Id,
+        changes: &[TaskScheduleChange],
+    ) -> SjglResult<()> {
+        for ch in changes {
+            if let Some(model) = tasks::Entity::find_by_id(ch.task_id)
+                .filter(tasks::Column::OrganizationId.eq(org_id))
+                .one(&self.db)
+                .await?
+            {
+                let mut am: tasks::ActiveModel = model.into();
+                am.scheduled_start = Set(ch.new_start.map(|d| d.and_utc()));
+                am.scheduled_end = Set(ch.new_end.map(|d| d.and_utc()));
+                am.updated_at = Set(Some(Utc::now().naive_utc()));
+                let _ = tasks::Entity::update(am).exec(&self.db).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn append_change_log(
+        &mut self,
+        org_id: Id,
+        changes: &[TaskScheduleChange],
+        summary: &str,
+    ) -> SjglResult<()> {
+        let backend = SjglBackend::new(self.db.clone(), &self.device_id);
+        let payload = serde_json::json!({
+            "summary": summary,
+            "changes_count": changes.len(),
+        });
+        let _ = backend
+            .repos()
+            .append_change_log(
+                org_id,
+                "schedule",
+                org_id,
+                "upsert",
+                0,
+                &self.device_id,
+                None,
+                Some(payload),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+async fn run_db_check(backend: &SjglBackend) -> SjglResult<()> {
+    let db = backend.db();
+    let backend_kind = db.get_database_backend();
+    let ver_stmt = Statement::from_string(backend_kind, "SELECT sqlite_version() AS ver");
+    let sqlite_ver = db
+        .query_one(ver_stmt)
+        .await?
+        .and_then(|row| row.try_get::<String>("", "ver").ok())
+        .unwrap_or_else(|| "unknown".into());
+
+    const TABLES: &[&str] = &[
+        "users",
+        "organizations",
+        "members",
+        "clients",
+        "projects",
+        "tasks",
+        "task_dependencies",
+        "time_entries",
+        "notes",
+        "note_revisions",
+        "note_entity_refs",
+        "change_log",
+        "sync_conflicts",
+        "ai_providers",
+        "ai_pending_actions",
+    ];
+
+    let mut counts = serde_json::Map::new();
+    for table in TABLES {
+        let stmt = Statement::from_string(
+            backend_kind,
+            format!("SELECT COUNT(*) AS cnt FROM {table}"),
+        );
+        let cnt = db
+            .query_one(stmt)
+            .await?
+            .and_then(|row| row.try_get::<i64>("", "cnt").ok())
+            .unwrap_or(-1);
+        counts.insert((*table).to_string(), serde_json::Value::from(cnt));
+    }
+
+    let report = serde_json::json!({
+        "ok": true,
+        "sqlite_version": sqlite_ver,
+        "tables": counts,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+async fn run(cli: Cli) -> SjglResult<()> {
+    match cli.command {
+        Commands::Serve { addr, db } => {
+            let backend = open_backend(&db).await?;
+            let bus = Arc::new(SyncEventBus::new());
+            let storage = Arc::new(Storage::default());
+            let state = ServerState::new(backend.db().clone(), bus, storage, backend.device_id());
+            tracing::info!(%addr, db = %db.display(), "启动 sjgl-server");
+            serve(state, addr).await?;
+        }
+        Commands::McpStdio { db, org, user } => {
+            let backend = open_backend(&db).await?;
+            let registry = sjgl_ai::ToolRegistry::with_default_tools()
+                .with_device_id(backend.device_id());
+            let mcp = sjgl_ai::McpServer::new(registry);
+            let ctx = sjgl_core::contracts::ToolContext {
+                organization_id: org,
+                user_id: user,
+                db: backend.db().clone(),
+            };
+            mcp.run_stdio(ctx).await?;
+        }
+        Commands::Sync {
+            db,
+            org,
+            remote,
+            token,
+            action,
+        } => {
+            let backend = open_backend(&db).await?;
+            let transport = build_http_transport(bounded_sync_http_client()?);
+            let client = HttpSyncClient::new(remote, token, transport.as_ref());
+            match action {
+                SyncAction::Push { entity } => {
+                    let req = build_push_request(
+                        backend.db(),
+                        org,
+                        backend.device_id(),
+                        None,
+                        &entity,
+                    )
+                    .await?;
+                    let outcomes = client.push(req).await?;
+                    println!("{}", serde_json::to_string_pretty(&outcomes)?);
+                }
+                SyncAction::Pull { limit } => {
+                    let cursor = sync_state::Entity::find_by_id(org)
+                        .one(backend.db())
+                        .await?
+                        .map(|s| s.last_pulled_seq)
+                        .unwrap_or(0);
+                    let resp = client.pull(org, cursor, limit, None).await?;
+                    let count = resp.changes.len();
+                    apply_pulled(backend.db(), org, &resp, true, backend.device_id()).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "pulled": count,
+                            "next_seq": resp.next_seq,
+                            "has_more": resp.has_more,
+                        }))?
+                    );
+                }
+                SyncAction::Conflicts => {
+                    let rows = sync_conflicts::Entity::find()
+                        .filter(sync_conflicts::Column::OrganizationId.eq(org))
+                        .filter(sync_conflicts::Column::Status.eq(ConflictStatus::Open.as_str()))
+                        .all(backend.db())
+                        .await?;
+                    let list: Vec<_> = rows
+                        .into_iter()
+                        .map(|c| {
+                            serde_json::json!({
+                                "id": c.id,
+                                "entity_type": c.entity_type,
+                                "entity_id": c.entity_id,
+                                "status": c.status,
+                                "conflict_fields": c.conflict_fields(),
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                }
+            }
+        }
+        Commands::Import {
+            db,
+            org,
+            user,
+            kind,
+            path,
+            dry_run,
+        } => {
+            let parsed_kind = ImportKind::parse(&kind).ok_or_else(|| {
+                let valid: Vec<_> = ImportKind::all().iter().map(|d| d.key).collect();
+                SjglError::BadRequest(format!("未知导入格式 {kind:?}，可选：{}", valid.join(", ")))
+            })?;
+            let backend = open_backend(&db).await?;
+            let opts = ImportOptions {
+                organization_id: org,
+                actor_user_id: user,
+                dry_run,
+            };
+            let summary = run_import_path(backend.db(), parsed_kind, &path, &opts).await?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Commands::Export {
+            db,
+            org,
+            format,
+            out,
+        } => {
+            let backend = open_backend(&db).await?;
+            match format {
+                ExportFormat::SolidtimeZip => {
+                    let bytes = export_solidtime_zip(backend.db(), org).await?;
+                    if let Some(p) = out.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::write(&out, bytes)?;
+                }
+                ExportFormat::Csv => {
+                    let csv = export_detailed_csv(backend.db(), org).await?;
+                    if let Some(p) = out.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::write(&out, csv)?;
+                }
+                ExportFormat::MdDir => {
+                    let svc = NotesService::new(backend.db().clone());
+                    let all = svc
+                        .list_notes(org, Uuid::nil(), true)
+                        .await?;
+                    let n = export_notes_to_dir(&all, &out)?;
+                    println!("{}", serde_json::json!({ "exported_notes": n, "out": out }));
+                    return Ok(());
+                }
+                ExportFormat::Proj => {
+                    let req = load_schedule_request(backend.db(), org).await?;
+                    let dsl = export_proj(&req);
+                    if let Some(p) = out.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::write(&out, dsl)?;
+                }
+            }
+            println!(
+                "{}",
+                serde_json::json!({ "ok": true, "out": out })
+            );
+        }
+        Commands::Sched { db, org, action } => {
+            let backend = open_backend(&db).await?;
+            let req = load_schedule_request(backend.db(), org).await?;
+            let preview = Scheduler::preview(&req)?;
+            match action {
+                SchedAction::Preview => {
+                    println!("{}", serde_json::to_string_pretty(&preview)?);
+                }
+                SchedAction::Apply => {
+                    let mut store = SeaOrmScheduleStore {
+                        db: backend.db().clone(),
+                        device_id: backend.device_id().to_string(),
+                    };
+                    let applied = Scheduler::apply(&mut store, org, &preview).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "applied": applied,
+                            "unscheduled": preview.unscheduled.len(),
+                            "diagnostics": preview.diagnostics.len(),
+                        }))?
+                    );
+                }
+            }
+        }
+        Commands::DbCheck { db } => {
+            let backend = open_backend(&db).await?;
+            run_db_check(&backend).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() {
+    // 日志强制输出 stderr，防止污染 mcp-stdio 的 JSON-RPC stdout。
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    if let Err(err) = run(cli).await {
+        eprintln!("sjgl-cli error: {err}");
+        std::process::exit(1);
+    }
+}

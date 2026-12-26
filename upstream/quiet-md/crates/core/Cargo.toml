@@ -1,0 +1,90 @@
+# The document engine: model, DocxXML, the editing core, the library on
+# disk, import and export. No GPUI, so it builds and tests on its own.
+#
+# sjgl trim (see patches/quiet-md/): cloud sync (remote), Git export/push and
+# the mirror (gix), the 数据表 sqlite file (rusqlite), Mermaid (pele-rs) and
+# e2ee are cut, so nothing here links a second SQLite or pulls a keychain,
+# an HTTP client or a websocket into the sjgl workspace.
+[package]
+name = "fdl_core"
+version = "0.2.16"
+edition = "2024"
+description = "The document engine behind Quiet.md: model, DocxXML, editing core, library"
+license = "MIT"
+readme = "../../README.md"
+authors = ["s1dashu"]
+
+[features]
+# sjgl trim: `mermaid` stays as a name the cfg'd code knows, with nothing
+# behind it (pele-rs is cut); `web-sqlite` likewise.
+default = []
+mermaid = []
+web-sqlite = []
+e2ee-fixtures = []
+# 数据表 `.sqlite` files, by rusqlite (bundled). OFF for sjgl: a second
+# libsqlite3-sys collides with sea-orm's sqlx-sqlite in one binary. The
+# module answers `available() == false` without it.
+table-file = ["dep:rusqlite"]
+
+[dependencies]
+anyhow = "1.0.104"
+base64 = "0.22"
+dirs = "7.0.0"
+quick-xml = "0.37"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+regex = "1.13"
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.13.3"
+unicode-width = "0.2.2"
+uuid = { version = "1.28.0", features = ["v4"] }
+rustc-hash = "2.1"
+web-time = { version = "1", features = ["serde"] }
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
+miniz_oxide = "0.9"
+sha1_smol = "1.0"
+# 拼音 for finding Chinese titles by their pinyin (`spell`): readings without tones only.
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
+# The store's digests (`store.rs`) and the CLI agent check (`control.rs`).
+sha2 = "0.10"
+
+# The zip export's deflate and CRC (`zip_export.rs`): pure Rust, no C.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+flate2 = "1.1"
+# Only behind `table-file`, which sjgl never turns on (single-SQLite rule).
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+
+# file_ids: a file's NTFS index (GetFileInformationByHandle), what an inode is elsewhere.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
+# Which agent runs the CLI: the processes above it (`provenance::ancestors`); whether an app runs (`control`).
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+uuid = { version = "1.28.0", features = ["v4", "js"] }
+js-sys = "0.3"
+getrandom = { version = "0.3", features = ["wasm_js"] }
+
+# The workspace lints upstream set at the root, kept so the trimmed crate
+# warns the same (the snapshot has no workspace above it).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }
+
+[lints.clippy]
+type_complexity = "allow"
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+large_enum_variant = "allow"
+field_reassign_with_default = "allow"
+wrong_self_convention = "allow"
+unusual_byte_groupings = "allow"
+disallowed_methods = "allow"
+
+# Words in Chinese and Japanese (editor::core::word_at), with ICU's Chinese–Japanese dictionary, as Android's
+# BreakIterator finds them; gpui carries the crate already, for line breaks. Not on the web.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+# A provider over icu_segmenter's compiled data without the Southeast Asian dictionaries (core.rs `CjDictionary`).
+icu_provider = { version = "2.4.0", default-features = false }

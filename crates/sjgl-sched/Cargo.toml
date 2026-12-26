@@ -1,0 +1,17 @@
+[package]
+name = "sjgl-sched"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "自动排班：封装 utf8proj（CPM/资源平衡/诊断码）、task_dependencies、工作日历/请假/容量、Slot Packer 时间块装箱、锁定块保护、预览 diff 与应用、.proj 导出"
+
+[dependencies]
+sjgl-core = { path = "../sjgl-core" }
+utf8proj-core.workspace = true
+utf8proj-solver.workspace = true
+serde.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

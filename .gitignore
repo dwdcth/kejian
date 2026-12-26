@@ -1,0 +1,18 @@
+/target/
+**/target/
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+/tmp/
+.DS_Store
+upstream/quiet-md/.git/
+upstream/utf8proj/.git/
+
+# upstream 快照完整性：上游样例资产不受忽略规则影响
+!upstream/**

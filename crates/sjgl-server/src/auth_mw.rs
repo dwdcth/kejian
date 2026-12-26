@@ -1,0 +1,296 @@
+//! 鉴权中间件与组织 RBAC 提取器。
+//!
+//! 支持两种凭证（严格禁止从 query 参数或请求体读取 `user_id` 鉴权）：
+//! 1. `Authorization: Bearer <token>`（查 `oauth_access_tokens`，未吊销、未过期）；
+//! 2. Cookie `sjgl_session=<id>`（查 `sessions` 表，30 天有效期）。
+//!
+//! 两种凭证均回库复查用户存在、非 placeholder 且已验证（`require_verified`）。
+
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, header};
+use chrono::Utc;
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sjgl_core::auth::{bearer_token, permissions_in_org, require_verified, user_by_token};
+use sjgl_core::entities::{members, organizations, sessions, users};
+use sjgl_core::permissions::require_permission;
+use sjgl_core::{SjglError, SjglResult};
+use uuid::Uuid;
+
+use crate::contracts::ServerState;
+use crate::error::ApiError;
+
+pub const SESSION_COOKIE_NAME: &str = "sjgl_session";
+const SESSION_TTL_SECS: i64 = 30 * 24 * 3600;
+
+/// 已认证调用者（唯一可信身份来源）。
+#[derive(Clone, Debug)]
+pub struct AuthUser {
+    pub user: users::Model,
+    pub token_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// 可选认证（供 `GET /`、`GET /web` 判断渲染登录页或工作台）。
+#[derive(Clone, Debug)]
+pub struct OptionalAuthUser(pub Option<AuthUser>);
+
+fn parse_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for raw in headers.get_all(header::COOKIE) {
+        let Ok(cookie_hdr) = raw.to_str() else {
+            continue;
+        };
+        for pair in cookie_hdr.split(';') {
+            let trimmed = pair.trim();
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == name
+            {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn user_from_session(
+    db: &DatabaseConnection,
+    session_id: &str,
+) -> SjglResult<Option<users::Model>> {
+    let row = sessions::Entity::find_by_id(session_id.to_string())
+        .one(db)
+        .await?;
+    let Some(sess) = row else {
+        return Ok(None);
+    };
+    let now_ts = Utc::now().timestamp();
+    if i64::from(sess.last_activity) + SESSION_TTL_SECS < now_ts {
+        let _ = sessions::Entity::delete_by_id(session_id.to_string())
+            .exec(db)
+            .await;
+        return Ok(None);
+    }
+    let Some(uid) = sess.user_id else {
+        return Ok(None);
+    };
+    Ok(users::Entity::find_by_id(uid)
+        .one(db)
+        .await?
+        .filter(|u| !u.is_placeholder))
+}
+
+pub(crate) async fn resolve_auth_from_headers(
+    db: &DatabaseConnection,
+    headers: &HeaderMap,
+) -> Result<Option<AuthUser>, ApiError> {
+    // 1. Bearer token 优先
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let token = bearer_token(auth_hdr).ok_or_else(ApiError::unauthorized)?;
+        let user = user_by_token(db, token)
+            .await?
+            .ok_or_else(ApiError::unauthorized)?;
+        require_verified(&user)?;
+        return Ok(Some(AuthUser {
+            user,
+            token_id: Some(token.to_string()),
+            session_id: None,
+        }));
+    }
+
+    // 2. Cookie session 回退
+    if let Some(sid) = parse_cookie_value(headers, SESSION_COOKIE_NAME)
+        && let Some(user) = user_from_session(db, &sid).await?
+    {
+        require_verified(&user)?;
+        return Ok(Some(AuthUser {
+            user,
+            token_id: None,
+            session_id: Some(sid),
+        }));
+    }
+
+    Ok(None)
+}
+
+impl FromRequestParts<ServerState> for AuthUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ServerState,
+    ) -> Result<Self, Self::Rejection> {
+        resolve_auth_from_headers(&state.db, &parts.headers)
+            .await?
+            .ok_or_else(ApiError::unauthorized)
+    }
+}
+
+impl FromRequestParts<ServerState> for OptionalAuthUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ServerState,
+    ) -> Result<Self, Self::Rejection> {
+        match resolve_auth_from_headers(&state.db, &parts.headers).await {
+            Ok(opt) => Ok(OptionalAuthUser(opt)),
+            Err(_) => Ok(OptionalAuthUser(None)),
+        }
+    }
+}
+
+/// 仅接受 Bearer Token 的提取器（`POST /mcp` 等机器接口专用）。
+#[derive(Clone, Debug)]
+pub struct BearerAuthUser(pub AuthUser);
+
+impl FromRequestParts<ServerState> for BearerAuthUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ServerState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth_hdr = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(ApiError::unauthorized)?;
+        let token = bearer_token(auth_hdr).ok_or_else(ApiError::unauthorized)?;
+        let user = user_by_token(&state.db, token)
+            .await?
+            .ok_or_else(ApiError::unauthorized)?;
+        require_verified(&user)?;
+        Ok(BearerAuthUser(AuthUser {
+            user,
+            token_id: Some(token.to_string()),
+            session_id: None,
+        }))
+    }
+}
+
+/// 创建数据库 Web 会话（`sessions` 表）。
+pub async fn create_db_session(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    headers: &HeaderMap,
+) -> SjglResult<String> {
+    let sid = format!("sess-{}", Uuid::new_v4().simple());
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.chars().take(250).collect::<String>());
+    let now_ts = Utc::now().timestamp() as i32;
+    let payload = serde_json::json!({
+        sjgl_core::session::USER_ID_KEY: user_id,
+    })
+    .to_string();
+    sessions::ActiveModel {
+        id: Set(sid.clone()),
+        user_id: Set(Some(user_id)),
+        ip_address: Set(None),
+        user_agent: Set(ua),
+        payload: Set(payload),
+        last_activity: Set(now_ts),
+    }
+    .insert(db)
+    .await?;
+    Ok(sid)
+}
+
+/// 删除数据库 Web 会话。
+pub async fn delete_db_session(db: &DatabaseConnection, session_id: &str) -> SjglResult<()> {
+    sessions::Entity::delete_by_id(session_id.to_string())
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// 构建 `Set-Cookie`（`HttpOnly; SameSite=Lax; Path=/`）。
+pub fn session_cookie_header(session_id: &str) -> Option<HeaderValue> {
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE_NAME}={session_id}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECS}"
+    ))
+    .ok()
+}
+
+/// 清除会话 Cookie。
+pub fn clear_session_cookie_header() -> HeaderValue {
+    HeaderValue::from_static("sjgl_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+}
+
+/// 校验用户是否为目标组织成员，返回其展开权限列表。
+pub async fn require_org_member(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    organization_id: Uuid,
+) -> SjglResult<Vec<String>> {
+    let perms = permissions_in_org(db, user_id, organization_id).await?;
+    if perms.is_empty() {
+        return Err(SjglError::Forbidden("not a member of organization".into()));
+    }
+    Ok(perms)
+}
+
+/// 校验用户在目标组织内具备指定 RBAC 权限。
+pub async fn require_org_perm(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    organization_id: Uuid,
+    permission: &str,
+) -> SjglResult<Vec<String>> {
+    let perms = permissions_in_org(db, user_id, organization_id).await?;
+    if perms.is_empty() {
+        return Err(SjglError::Forbidden("not a member of organization".into()));
+    }
+    require_permission(&perms, permission)?;
+    Ok(perms)
+}
+
+/// 查询用户在某组织中的 `members` 行。
+pub async fn find_user_member(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    organization_id: Uuid,
+) -> SjglResult<members::Model> {
+    members::Entity::find()
+        .filter(members::Column::UserId.eq(user_id))
+        .filter(members::Column::OrganizationId.eq(organization_id))
+        .filter(members::Column::DeletedAt.is_null())
+        .one(db)
+        .await?
+        .ok_or_else(|| SjglError::Forbidden("not a member of organization".into()))
+}
+
+/// 获取用户当前活跃组织（优先 `current_team_id`，且复核其仍为成员；否则取首个成员组织）。
+pub async fn active_org_for_user(
+    db: &DatabaseConnection,
+    user: &users::Model,
+) -> SjglResult<(members::Model, organizations::Model)> {
+    let memberships = sjgl_core::repository::Repositories { db }
+        .memberships_of_user(user.id)
+        .await?;
+    if let Some(cid) = user.current_team_id
+        && let Some(found) = memberships.iter().find(|(_, o)| o.id == cid).cloned()
+    {
+        return Ok(found);
+    }
+    memberships
+        .into_iter()
+        .next()
+        .ok_or_else(|| SjglError::NotFound("no organization for user".into()))
+}
+
+/// 判断用户可见的笔记（`visibility == 'org'` 或本人 `private`）。
+pub fn can_view_note(note: &sjgl_core::entities::notes::Model, user_id: Uuid) -> bool {
+    note.visibility == "org" || note.author_id == user_id
+}
+
+/// 判断用户是否可修改/删除笔记（`private` 仅作者；`org` 需组织成员权限）。
+pub fn can_edit_note(note: &sjgl_core::entities::notes::Model, user_id: Uuid) -> bool {
+    note.visibility == "org" || note.author_id == user_id
+}

@@ -1,0 +1,24 @@
+[package]
+name = "sjgl-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "sjgl CLI：serve / mcp-stdio / sync / import / export / sched / db-check"
+
+[dependencies]
+sjgl-core.workspace = true
+sjgl-sync.workspace = true
+sjgl-notes.workspace = true
+sjgl-sched.workspace = true
+sjgl-import.workspace = true
+sjgl-ai.workspace = true
+sjgl-server.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+sea-orm.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

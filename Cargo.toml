@@ -1,0 +1,105 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sjgl-core",
+    "crates/sjgl-sync",
+    "crates/sjgl-notes",
+    "crates/sjgl-sched",
+    "crates/sjgl-import",
+    "crates/sjgl-ai",
+    "crates/sjgl-server",
+    "crates/sjgl-ui",
+    "crates/sjgl-cli",
+]
+# upstream/ 持有固定提交的上游快照（crates/core 是已应用 patch 的 fdl_core），
+# 只作为 path 依赖被引用，永不进入 members。
+exclude = ["upstream"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+# 内部 crate 互引
+sjgl-core = { path = "crates/sjgl-core" }
+sjgl-sync = { path = "crates/sjgl-sync" }
+sjgl-notes = { path = "crates/sjgl-notes" }
+sjgl-sched = { path = "crates/sjgl-sched" }
+sjgl-import = { path = "crates/sjgl-import" }
+sjgl-ai = { path = "crates/sjgl-ai" }
+sjgl-server = { path = "crates/sjgl-server" }
+
+# 数据层：与 solidtime/rust 同源（axum 0.8 + sea-orm 1.1，SQLite/PostgreSQL 可切换）。
+sea-orm = { version = "1.1", features = [
+    "runtime-tokio",
+    "sqlx-sqlite",
+    "sqlx-postgres",
+    "macros",
+    "with-uuid",
+    "with-chrono",
+    "with-json",
+] }
+sea-orm-migration = { version = "1.1", features = [
+    "runtime-tokio",
+    "sqlx-sqlite",
+    "sqlx-postgres",
+] }
+
+# sjgl-core 业务依赖（M1；feature 门控的重依赖见 sjgl-core/Cargo.toml）
+chrono-tz = "0.10"
+argon2 = { version = "0.5", features = ["std"] }
+rand = "0.8"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+md5 = { version = "0.10", package = "md-5" }
+object_store = { version = "0.11", features = ["aws"] }
+lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls", "rustls-native-certs", "ring", "builder", "hostname", "smtp-transport"] }
+
+# 异步运行时与流
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+
+# Web 与 HTTP 客户端（rustls，零 OpenSSL）
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# 导入导出与通用工具
+csv = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+base64 = "0.22"
+regex = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# 桌面端 CPUI 0.4.3（纯 CPU 渲染，零 WebKitGTK/GTK 依赖）
+cpui = "0.4.3"
+cpui-desktop = "0.4.3"
+cpui-notify = "0.4.3"
+arboard = { version = "3", features = ["wayland-data-control"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# 序列化与基础（sjgl-core 冻结契约消费）
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+
+# 排班求解（sjgl-sched 消费；版本决策与 0.9.1 缺口绕开记录见 docs/UPSTREAM.md §2）
+utf8proj-core = "0.9.1"
+utf8proj-solver = "0.9.1"
+
+# 上游快照（patched fdl_core）：默认无 rusqlite/gix/keyring/ureq/tungstenite，
+# 数据表 .sqlite 支持在 `table-file` feature 后（sjgl 永不开启——单一 SQLite 红线）。
+fdl_core = { path = "upstream/quiet-md/crates/core", default-features = false }
+
+[profile.release]
+lto = "thin"

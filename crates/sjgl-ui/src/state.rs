@@ -1,0 +1,1356 @@
+//! 纯 UI 视图模型与可单测的纯逻辑（无 IO、无 DB 依赖，方便离屏 PNG 回归测试）。
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+use sjgl_core::{AnchorId, Id, RiskLevel, TaskStatus};
+use sjgl_sched::DiagnosticSeverity;
+use uuid::Uuid;
+
+/// 顶层 8 大工作台视图（D6：顶栏切换 + 纯两栏布局，无永久左侧边栏）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tab {
+    Timeline,
+    Tasks,
+    Schedule,
+    Notes,
+    Reports,
+    Ai,
+    SyncConflicts,
+    Settings,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 8] = [
+        Self::Timeline,
+        Self::Tasks,
+        Self::Schedule,
+        Self::Notes,
+        Self::Reports,
+        Self::Ai,
+        Self::SyncConflicts,
+        Self::Settings,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Timeline => "时间轴",
+            Self::Tasks => "任务与收件箱",
+            Self::Schedule => "项目排班",
+            Self::Notes => "笔记",
+            Self::Reports => "报表",
+            Self::Ai => "AI 助手",
+            Self::SyncConflicts => "同步与冲突",
+            Self::Settings => "团队与设置",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Timeline => "时间轴",
+            Self::Tasks => "任务",
+            Self::Schedule => "排班",
+            Self::Notes => "笔记",
+            Self::Reports => "报表",
+            Self::Ai => "AI",
+            Self::SyncConflicts => "同步",
+            Self::Settings => "设置",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineRange {
+    Day,
+    Week,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSubTab {
+    Team,
+    ImportExport,
+    PolicyAi,
+    AppearanceDesktop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    /// 实际工时块（实心）。
+    Actual,
+    /// 排班计划块（半透明 + 虚线描边感）。
+    Planned,
+    /// 固定日程/会议块（灰底阻塞槽位）。
+    Fixed,
+}
+
+#[derive(Debug, Clone)]
+pub struct TimelineBlock {
+    pub id: Id,
+    pub title: String,
+    pub project: String,
+    pub kind: BlockKind,
+    /// 0..=6（周视图中的列；日视图统一使用 0）。
+    pub day_idx: usize,
+    /// 相对于当日 00:00 的分钟数（如 9:00 = 540）。
+    pub start_min: i32,
+    pub end_min: i32,
+    pub lane: usize,
+    pub lane_count: usize,
+    pub color: u32,
+    pub running: bool,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunningTimerVm {
+    pub id: Id,
+    pub title: String,
+    pub project: String,
+    pub elapsed_secs: i64,
+    pub started_hhmm: String,
+    pub color: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct OrgVm {
+    pub id: Id,
+    pub name: String,
+    pub currency: String,
+    pub allow_multiple_running_timers: bool,
+    pub allow_overlapping_entries: bool,
+    pub default_daily_capacity_minutes: i32,
+    pub workday_start: String,
+    pub workday_end: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectVm {
+    pub id: Id,
+    pub name: String,
+    pub color: u32,
+    pub is_billable: bool,
+    pub task_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskVm {
+    pub id: Id,
+    pub title: String,
+    pub project_id: Option<Id>,
+    pub project_name: String,
+    pub status: TaskStatus,
+    pub priority: i32,
+    pub estimate_minutes: i32,
+    pub spent_minutes: i32,
+    pub due_label: Option<String>,
+    pub scheduled_label: Option<String>,
+    pub schedule_pinned: bool,
+    pub overdue: bool,
+    pub today: bool,
+    pub tags: Vec<String>,
+    pub deps: Vec<String>,
+    pub linked_notes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteVm {
+    pub id: Id,
+    pub title: String,
+    pub visibility: String,
+    pub body: String,
+    pub project_id: Option<Id>,
+    pub project_name: Option<String>,
+    pub task_id: Option<Id>,
+    pub pinned: bool,
+    pub archived: bool,
+    pub auto_extract_tasks: bool,
+    pub tags: Vec<String>,
+    pub updated_label: String,
+    pub outline: Vec<(u8, String)>,
+    pub backlinks: Vec<String>,
+    pub revisions: Vec<NoteRevisionVm>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteRevisionVm {
+    pub id: Id,
+    pub summary: String,
+    pub created_label: String,
+    pub body: String,
+}
+
+/// D13 笔记预览结构化行（隐藏行尾 `^t_<8hex>` / `^e_<8hex>` 锚点，
+/// 渲染任务开表 `▶` / 完成 `✓` 胶囊与 `@time` 工时胶囊）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotePreviewLine {
+    Heading { level: u8, text: String },
+    Task {
+        line_no: usize,
+        done: bool,
+        text: String,
+        anchor: Option<AnchorId>,
+        estimate: Option<String>,
+        project: Option<String>,
+    },
+    TimeEntry {
+        line_no: usize,
+        span_label: String,
+        text: String,
+        anchor: Option<AnchorId>,
+    },
+    Bullet(String),
+    Quote(String),
+    CodeFence(String),
+    Paragraph(String),
+    Blank,
+}
+
+/// 纯函数：将 Markdown 正文解析为预览结构行，**严格跳过围栏代码块内的指令解析**，
+/// 剥除任务/工时行尾的 `^t_<8hex>` / `^e_<8hex>` 锚点（预览区绝不裸露锚点）。
+pub fn parse_note_preview_lines(md: &str) -> Vec<NotePreviewLine> {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    let mut fence_marker: char = '`';
+    let mut fence_buf: Vec<String> = Vec::new();
+
+    for (line_no, raw) in md.lines().enumerate() {
+        let trimmed = raw.trim_start();
+        if let Some(ch) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+            let run = trimmed.chars().take_while(|&c| c == ch).count();
+            if run >= 3 {
+                if !in_fence {
+                    in_fence = true;
+                    fence_marker = ch;
+                    fence_buf.clear();
+                    continue;
+                } else if ch == fence_marker {
+                    in_fence = false;
+                    out.push(NotePreviewLine::CodeFence(fence_buf.join("\n")));
+                    fence_buf.clear();
+                    continue;
+                }
+            }
+        }
+        if in_fence {
+            fence_buf.push(raw.to_string());
+            continue;
+        }
+        if trimmed.is_empty() {
+            out.push(NotePreviewLine::Blank);
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            let level = trimmed.chars().take_while(|&c| c == '#').count().min(6) as u8;
+            let rest = trimmed[level as usize..].trim_start();
+            if !rest.is_empty() && trimmed.as_bytes().get(level as usize) == Some(&b' ') {
+                out.push(NotePreviewLine::Heading {
+                    level,
+                    text: rest.to_string(),
+                });
+                continue;
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("> ") {
+            out.push(NotePreviewLine::Quote(rest.to_string()));
+            continue;
+        }
+        let (clean, anchor) = strip_trailing_anchor(raw);
+        let ctrim = clean.trim_start();
+        if let Some(after_bullet) = ctrim.strip_prefix("- ").or_else(|| ctrim.strip_prefix("* ")) {
+            if let Some(task_body) = after_bullet.strip_prefix("[ ] ") {
+                let (title, est, proj) = extract_quick_pills(task_body);
+                out.push(NotePreviewLine::Task {
+                    line_no,
+                    done: false,
+                    text: title,
+                    anchor,
+                    estimate: est,
+                    project: proj,
+                });
+                continue;
+            }
+            if let Some(task_body) = after_bullet
+                .strip_prefix("[x] ")
+                .or_else(|| after_bullet.strip_prefix("[X] "))
+            {
+                let (title, est, proj) = extract_quick_pills(task_body);
+                out.push(NotePreviewLine::Task {
+                    line_no,
+                    done: true,
+                    text: title,
+                    anchor,
+                    estimate: est,
+                    project: proj,
+                });
+                continue;
+            }
+            if let Some(time_body) = after_bullet.strip_prefix("@time ") {
+                let mut parts = time_body.split_whitespace();
+                let first = parts.next().unwrap_or("");
+                let (span, rest_start) = if first.len() == 10 && first.as_bytes().get(4) == Some(&b'-') {
+                    let second = parts.next().unwrap_or("");
+                    (format!("{first} {second}"), 2)
+                } else {
+                    (first.to_string(), 1)
+                };
+                let rest: Vec<&str> = time_body.split_whitespace().skip(rest_start).collect();
+                out.push(NotePreviewLine::TimeEntry {
+                    line_no,
+                    span_label: span,
+                    text: rest.join(" "),
+                    anchor,
+                });
+                continue;
+            }
+            out.push(NotePreviewLine::Bullet(after_bullet.to_string()));
+            continue;
+        }
+        out.push(NotePreviewLine::Paragraph(clean.trim_end().to_string()));
+    }
+    if in_fence && !fence_buf.is_empty() {
+        out.push(NotePreviewLine::CodeFence(fence_buf.join("\n")));
+    }
+    out
+}
+
+/// 剥离行尾 `^t_<8hex>` / `^e_<8hex>` 锚点（要求前导空白边界）。
+pub fn strip_trailing_anchor(line: &str) -> (&str, Option<AnchorId>) {
+    let t = line.trim_end();
+    let b = t.as_bytes();
+    let n = b.len();
+    if n >= 11
+        && b[n - 11] == b'^'
+        && (b[n - 10] == b't' || b[n - 10] == b'e')
+        && b[n - 9] == b'_'
+        && b[n - 8..]
+            .iter()
+            .all(|&x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x))
+    {
+        let before = &t[..n - 11];
+        if before.chars().next_back().is_none_or(char::is_whitespace) {
+            return (before.trim_end(), Some(AnchorId(t[n - 11..].to_string())));
+        }
+    }
+    (line, None)
+}
+
+fn extract_quick_pills(body: &str) -> (String, Option<String>, Option<String>) {
+    let mut words = Vec::new();
+    let mut est = None;
+    let mut proj = None;
+    for tok in body.split_whitespace() {
+        if let Some(p) = tok.strip_prefix('+').or_else(|| tok.strip_prefix('＋')) {
+            if !p.is_empty() {
+                proj = Some(p.to_string());
+                continue;
+            }
+        }
+        if sjgl_core::short_syntax::parse_duration(tok).is_some() {
+            est = Some(tok.to_string());
+            continue;
+        }
+        words.push(tok);
+    }
+    (words.join(" "), est, proj)
+}
+
+#[derive(Debug, Clone)]
+pub struct GanttBarVm {
+    pub task_id: Id,
+    pub title: String,
+    pub assignee: String,
+    pub start_day: f32,
+    pub duration_days: f32,
+    pub preview_start_day: Option<f32>,
+    pub critical: bool,
+    pub pinned: bool,
+    pub progress_pct: u8,
+    pub deps: Vec<Id>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SchedDiagVm {
+    pub code: String,
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SchedChangeVm {
+    pub task_id: Id,
+    pub title: String,
+    pub old_span: String,
+    pub new_span: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduleVm {
+    pub horizon_days: usize,
+    pub bars: Vec<GanttBarVm>,
+    pub diagnostics: Vec<SchedDiagVm>,
+    pub preview_changes: Vec<SchedChangeVm>,
+    pub unscheduled: Vec<(String, String)>,
+    pub member_loads: Vec<(String, i32, i32)>, // (name, scheduled_min, capacity_min)
+}
+
+#[derive(Debug, Clone)]
+pub struct ReportRowVm {
+    pub key: String,
+    pub cumulative_secs: i64,
+    pub wall_clock_secs: i64,
+    pub cost_cents: i64,
+    pub entries: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiMessageVm {
+    pub id: Id,
+    pub role: String, // "user" | "assistant" | "tool"
+    pub content: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingActionVm {
+    pub id: Id,
+    pub tool_name: String,
+    pub risk: RiskLevel,
+    pub summary: String,
+    pub diff_preview: String,
+    pub args_json: Value,
+    pub checked: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderVm {
+    pub id: Id,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_hint: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolAllowVm {
+    pub name: String,
+    pub description: String,
+    pub risk: RiskLevel,
+    pub auto_allowed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConflictHunkVm {
+    pub base_lines: Vec<String>,
+    pub local_lines: Vec<String>,
+    pub remote_lines: Vec<String>,
+    pub conflicted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConflictFieldVm {
+    pub field: String,
+    pub kind: String,
+    pub base: String,
+    pub local: String,
+    pub remote: String,
+    pub pick_remote: bool,
+    pub hunks: Vec<ConflictHunkVm>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConflictVm {
+    pub id: Id,
+    pub entity_type: String,
+    pub entity_id: Id,
+    pub title: String,
+    pub status: String,
+    pub fields: Vec<ConflictFieldVm>,
+    pub merged_note_body: String,
+    pub is_note: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncStatusVm {
+    pub connected: bool,
+    pub remote_url: String,
+    pub device_id: String,
+    pub last_sync_at: String,
+    pub last_pulled_seq: i64,
+    pub last_pushed_seq: i64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemberVm {
+    pub id: Id,
+    pub name: String,
+    pub email: String,
+    pub role: String,
+    pub rate_cents: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiTokenVm {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+    pub last_used: String,
+}
+
+/// `Esc` 守卫纯函数：任一弹窗打开（或刚在本帧由弹窗消费）时严禁顺带隐藏/关闭主窗。
+pub fn should_escape_hide_window(modal_was_open: bool, modal_is_open: bool, esc_pressed: bool) -> bool {
+    esc_pressed && !modal_was_open && !modal_is_open
+}
+
+/// 报表 12 分组键（与 `solidtime` / `sjgl_core::aggregation` 对齐）。
+pub const REPORT_GROUP_KEYS: &[(&str, &str)] = &[
+    ("project", "项目"),
+    ("task", "任务"),
+    ("day", "按日"),
+    ("week", "按周"),
+    ("month", "按月"),
+    ("year", "按年"),
+    ("user", "成员"),
+    ("client", "客户"),
+    ("billable", "可计费"),
+    ("description", "描述"),
+    ("type", "类型"),
+    ("tag", "标签"),
+];
+
+/// 中英文混排真实感演示数据（用于离屏 PNG 视觉回归测试与未连接 DB 时的首帧展示）。
+pub struct WorkspaceSnapshot {
+    pub orgs: Vec<OrgVm>,
+    pub active_org_id: Id,
+    pub user_name: String,
+    pub projects: Vec<ProjectVm>,
+    pub timeline_blocks: Vec<TimelineBlock>,
+    pub running_timers: Vec<RunningTimerVm>,
+    pub tasks: Vec<TaskVm>,
+    pub notes: Vec<NoteVm>,
+    pub schedule: ScheduleVm,
+    pub report_rows: Vec<ReportRowVm>,
+    pub report_group_by: String,
+    pub ai_messages: Vec<AiMessageVm>,
+    pub ai_pending: Vec<PendingActionVm>,
+    pub providers: Vec<ProviderVm>,
+    pub tool_allows: Vec<ToolAllowVm>,
+    pub conflicts: Vec<ConflictVm>,
+    pub sync_status: SyncStatusVm,
+    pub members: Vec<MemberVm>,
+    pub api_tokens: Vec<ApiTokenVm>,
+    pub today_cumulative_secs: i64,
+    pub today_wall_clock_secs: i64,
+    pub today_estimate_mins: i32,
+    pub daily_capacity_mins: i32,
+    pub note_ref_counts: BTreeMap<Id, usize>,
+}
+
+impl WorkspaceSnapshot {
+    /// 构造逼真的中英文混排演示快照（零外部 IO，纯内存确定性 UUID）。
+    pub fn demo() -> Self {
+        let org1 = Uuid::from_u128(0x1001);
+        let org2 = Uuid::from_u128(0x1002);
+        let p_core = Uuid::from_u128(0x2001);
+        let p_sync = Uuid::from_u128(0x2002);
+        let p_docs = Uuid::from_u128(0x2003);
+
+        let t1 = Uuid::from_u128(0x3001);
+        let t2 = Uuid::from_u128(0x3002);
+        let t3 = Uuid::from_u128(0x3003);
+        let t4 = Uuid::from_u128(0x3004);
+        let t5 = Uuid::from_u128(0x3005);
+        let t6 = Uuid::from_u128(0x3006);
+
+        let n1 = Uuid::from_u128(0x4001);
+        let n2 = Uuid::from_u128(0x4002);
+        let n3 = Uuid::from_u128(0x4003);
+
+        let c1 = Uuid::from_u128(0x5001);
+        let c2 = Uuid::from_u128(0x5002);
+
+        let mut note_ref_counts = BTreeMap::new();
+        note_ref_counts.insert(n1, 3);
+        note_ref_counts.insert(n2, 1);
+
+        Self {
+            orgs: vec![
+                OrgVm {
+                    id: org1,
+                    name: "星桥研发团队 (Personal)".into(),
+                    currency: "CNY".into(),
+                    allow_multiple_running_timers: true,
+                    allow_overlapping_entries: true,
+                    default_daily_capacity_minutes: 480,
+                    workday_start: "09:00".into(),
+                    workday_end: "18:00".into(),
+                },
+                OrgVm {
+                    id: org2,
+                    name: "Acme Client Delivery".into(),
+                    currency: "USD".into(),
+                    allow_multiple_running_timers: false,
+                    allow_overlapping_entries: false,
+                    default_daily_capacity_minutes: 420,
+                    workday_start: "09:30".into(),
+                    workday_end: "17:30".into(),
+                },
+            ],
+            active_org_id: org1,
+            user_name: "林知远".into(),
+            projects: vec![
+                ProjectVm {
+                    id: p_core,
+                    name: "sjgl 桌面工作台".into(),
+                    color: 0x3B63D6,
+                    is_billable: true,
+                    task_count: 3,
+                },
+                ProjectVm {
+                    id: p_sync,
+                    name: "双向同步引擎 v1".into(),
+                    color: 0x0D9488,
+                    is_billable: true,
+                    task_count: 2,
+                },
+                ProjectVm {
+                    id: p_docs,
+                    name: "Quiet.md 迁移文档".into(),
+                    color: 0x7C3AED,
+                    is_billable: false,
+                    task_count: 1,
+                },
+            ],
+            timeline_blocks: vec![
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6001),
+                    title: "晨会 · Sprint 14 同步".into(),
+                    project: "固定日程".into(),
+                    kind: BlockKind::Fixed,
+                    day_idx: 0,
+                    start_min: 9 * 60,
+                    end_min: 9 * 60 + 30,
+                    lane: 0,
+                    lane_count: 1,
+                    color: 0x64748B,
+                    running: false,
+                    pinned: true,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6002),
+                    title: "实现 SlotPacker 15min 装箱".into(),
+                    project: "sjgl 桌面工作台".into(),
+                    kind: BlockKind::Actual,
+                    day_idx: 0,
+                    start_min: 9 * 60 + 45,
+                    end_min: 11 * 60 + 30,
+                    lane: 0,
+                    lane_count: 2,
+                    color: 0x3B63D6,
+                    running: false,
+                    pinned: false,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6003),
+                    title: "Code Review · PR #42 3-way merge".into(),
+                    project: "双向同步引擎 v1".into(),
+                    kind: BlockKind::Actual,
+                    day_idx: 0,
+                    start_min: 10 * 60 + 30,
+                    end_min: 11 * 60 + 45,
+                    lane: 1,
+                    lane_count: 2,
+                    color: 0x0D9488,
+                    running: false,
+                    pinned: false,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6004),
+                    title: "联调 CPUI 0.4.3 离屏截图".into(),
+                    project: "sjgl 桌面工作台".into(),
+                    kind: BlockKind::Actual,
+                    day_idx: 0,
+                    start_min: 13 * 60 + 30,
+                    end_min: 15 * 60 + 10,
+                    lane: 0,
+                    lane_count: 2,
+                    color: 0x3B63D6,
+                    running: true,
+                    pinned: false,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6005),
+                    title: "撰写 D13 锚点设计笔记".into(),
+                    project: "Quiet.md 迁移文档".into(),
+                    kind: BlockKind::Actual,
+                    day_idx: 0,
+                    start_min: 14 * 60,
+                    end_min: 15 * 60 + 10,
+                    lane: 1,
+                    lane_count: 2,
+                    color: 0x7C3AED,
+                    running: true,
+                    pinned: false,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6006),
+                    title: "自动排班冲突回归测试".into(),
+                    project: "sjgl 桌面工作台".into(),
+                    kind: BlockKind::Planned,
+                    day_idx: 0,
+                    start_min: 15 * 60 + 30,
+                    end_min: 17 * 60,
+                    lane: 0,
+                    lane_count: 1,
+                    color: 0xD97706,
+                    running: false,
+                    pinned: true,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6007),
+                    title: "客户验收周会 (UTC+8)".into(),
+                    project: "固定日程".into(),
+                    kind: BlockKind::Fixed,
+                    day_idx: 1,
+                    start_min: 10 * 60,
+                    end_min: 11 * 60,
+                    lane: 0,
+                    lane_count: 1,
+                    color: 0x64748B,
+                    running: false,
+                    pinned: true,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6008),
+                    title: "SiYuan .sy 资源包验证".into(),
+                    project: "Quiet.md 迁移文档".into(),
+                    kind: BlockKind::Planned,
+                    day_idx: 2,
+                    start_min: 13 * 60 + 30,
+                    end_min: 16 * 60,
+                    lane: 0,
+                    lane_count: 1,
+                    color: 0x7C3AED,
+                    running: false,
+                    pinned: false,
+                },
+            ],
+            running_timers: vec![
+                RunningTimerVm {
+                    id: Uuid::from_u128(0x6004),
+                    title: "联调 CPUI 0.4.3 离屏截图".into(),
+                    project: "sjgl 桌面工作台".into(),
+                    elapsed_secs: 6012,
+                    started_hhmm: "13:30".into(),
+                    color: 0x3B63D6,
+                },
+                RunningTimerVm {
+                    id: Uuid::from_u128(0x6005),
+                    title: "撰写 D13 锚点设计笔记".into(),
+                    project: "Quiet.md 迁移文档".into(),
+                    elapsed_secs: 4215,
+                    started_hhmm: "14:00".into(),
+                    color: 0x7C3AED,
+                },
+            ],
+            tasks: vec![
+                TaskVm {
+                    id: t1,
+                    title: "整理 Pagico3 旧库导入映射表".into(),
+                    project_id: None, // 收件箱
+                    project_name: "收件箱".into(),
+                    status: TaskStatus::Todo,
+                    priority: 700,
+                    estimate_minutes: 45,
+                    spent_minutes: 0,
+                    due_label: Some("今天".into()),
+                    scheduled_label: None,
+                    schedule_pinned: false,
+                    overdue: false,
+                    today: true,
+                    tags: vec!["import".into(), "inbox".into()],
+                    deps: vec![],
+                    linked_notes: vec!["M6 发布与验收清单".into()],
+                },
+                TaskVm {
+                    id: t2,
+                    title: "核对 Wayland Portal 桌面文件 APP_ID".into(),
+                    project_id: None, // 收件箱
+                    project_name: "收件箱".into(),
+                    status: TaskStatus::Todo,
+                    priority: 850,
+                    estimate_minutes: 30,
+                    spent_minutes: 0,
+                    due_label: Some("昨天（逾期）".into()),
+                    scheduled_label: None,
+                    schedule_pinned: false,
+                    overdue: true,
+                    today: true,
+                    tags: vec!["wayland".into()],
+                    deps: vec![],
+                    linked_notes: vec![],
+                },
+                TaskVm {
+                    id: t3,
+                    title: "完成 CPUI 两栏工作台与 8 视图打磨".into(),
+                    project_id: Some(p_core),
+                    project_name: "sjgl 桌面工作台".into(),
+                    status: TaskStatus::Doing,
+                    priority: 900,
+                    estimate_minutes: 180,
+                    spent_minutes: 125,
+                    due_label: Some("2026-12-28".into()),
+                    scheduled_label: Some("12/26 13:30–16:30".into()),
+                    schedule_pinned: true,
+                    overdue: false,
+                    today: true,
+                    tags: vec!["cpui".into(), "ui".into()],
+                    deps: vec!["SlotPacker 15min 装箱".into()],
+                    linked_notes: vec!["M6 发布与验收清单".into()],
+                },
+                TaskVm {
+                    id: t4,
+                    title: "补齐 utf8proj L001–L004 诊断透传".into(),
+                    project_id: Some(p_core),
+                    project_name: "sjgl 桌面工作台".into(),
+                    status: TaskStatus::Todo,
+                    priority: 750,
+                    estimate_minutes: 120,
+                    spent_minutes: 15,
+                    due_label: Some("2026-12-29".into()),
+                    scheduled_label: Some("12/27 09:30–11:30".into()),
+                    schedule_pinned: false,
+                    overdue: false,
+                    today: false,
+                    tags: vec!["sched".into()],
+                    deps: vec!["完成 CPUI 两栏工作台与 8 视图打磨".into()],
+                    linked_notes: vec![],
+                },
+                TaskVm {
+                    id: t5,
+                    title: "压测离线双端同步 conflict 裁决链路".into(),
+                    project_id: Some(p_sync),
+                    project_name: "双向同步引擎 v1".into(),
+                    status: TaskStatus::Todo,
+                    priority: 820,
+                    estimate_minutes: 150,
+                    spent_minutes: 40,
+                    due_label: Some("前天（逾期）".into()),
+                    scheduled_label: Some("12/26 15:30–17:00".into()),
+                    schedule_pinned: false,
+                    overdue: true,
+                    today: true,
+                    tags: vec!["sync".into(), "test".into()],
+                    deps: vec![],
+                    linked_notes: vec!["同步协议 3-way 合并记录".into()],
+                },
+                TaskVm {
+                    id: t6,
+                    title: "校验 SiYuan 导出 ZIP 图片路径重写".into(),
+                    project_id: Some(p_docs),
+                    project_name: "Quiet.md 迁移文档".into(),
+                    status: TaskStatus::Done,
+                    priority: 500,
+                    estimate_minutes: 60,
+                    spent_minutes: 55,
+                    due_label: Some("2026-12-25".into()),
+                    scheduled_label: None,
+                    schedule_pinned: false,
+                    overdue: false,
+                    today: false,
+                    tags: vec!["notes".into()],
+                    deps: vec![],
+                    linked_notes: vec!["Quiet.md patch 维护指南".into()],
+                },
+            ],
+            notes: vec![
+                NoteVm {
+                    id: n1,
+                    title: "M6 发布与验收清单".into(),
+                    visibility: "org".into(),
+                    body: "# M6 桌面端验收要点\n\n> 本笔记启用 D13 自动提取：保存时同步任务与工时，预览区隐藏行尾短锚点。\n\n- [ ] 导出 8 视图明暗 16 张离屏 PNG +sjgl 30m ^t_9a1b2c3d\n- [x] 验证 ldd 零 webkit / gtk / soup 依赖 +sjgl 15m ^t_4e5f6a7b\n- @time 13:30-15:00 联调 CPUI 0.4.3 渲染与弹窗守卫 ^e_1122aabb\n- [ ] 普通临时清单项（跳过提取） #nolink\n\n```rust\n// 围栏代码块内的示例行不会被 D13 提取\n// - [ ] fake task inside code fence\n```\n\n关联文档：[[同步协议 3-way 合并记录]] · [[Quiet.md patch 维护指南]]".into(),
+                    project_id: Some(p_core),
+                    project_name: Some("sjgl 桌面工作台".into()),
+                    task_id: Some(t3),
+                    pinned: true,
+                    archived: false,
+                    auto_extract_tasks: true,
+                    tags: vec!["M6".into(), "release".into()],
+                    updated_label: "10 分钟前".into(),
+                    outline: vec![(1, "M6 桌面端验收要点".into())],
+                    backlinks: vec!["同步协议 3-way 合并记录".into()],
+                    revisions: vec![
+                        NoteRevisionVm {
+                            id: Uuid::from_u128(0x4101),
+                            summary: "补齐 D13 锚点示例与 #nolink 说明".into(),
+                            created_label: "今天 14:40".into(),
+                            body: "# M6 桌面端验收要点\n- [ ] 导出 8 视图明暗 16 张离屏 PNG".into(),
+                        },
+                        NoteRevisionVm {
+                            id: Uuid::from_u128(0x4102),
+                            summary: "初始版本".into(),
+                            created_label: "昨天 19:15".into(),
+                            body: "# M6 验收草稿\n待补充...".into(),
+                        },
+                    ],
+                },
+                NoteVm {
+                    id: n2,
+                    title: "同步协议 3-way 合并记录".into(),
+                    visibility: "org".into(),
+                    body: "# 同步冲突裁决规范\n\n- 不同字段各自修改 → 自动合并（`Merged`）\n- 同一字段双边修改 → 持久化 `sync_conflicts` 等待人工裁决\n- 私密笔记（`private`）仅作者本人可拉取与裁决\n\n相关：[[M6 发布与验收清单]]".into(),
+                    project_id: Some(p_sync),
+                    project_name: Some("双向同步引擎 v1".into()),
+                    task_id: Some(t5),
+                    pinned: false,
+                    archived: false,
+                    auto_extract_tasks: true,
+                    tags: vec!["sync".into(), "spec".into()],
+                    updated_label: "1 小时前".into(),
+                    outline: vec![(1, "同步冲突裁决规范".into())],
+                    backlinks: vec!["M6 发布与验收清单".into()],
+                    revisions: vec![],
+                },
+                NoteVm {
+                    id: n3,
+                    title: "Quiet.md patch 维护指南".into(),
+                    visibility: "private".into(),
+                    body: "# 上游快照与零冲突红线\n\n严禁在同一二进制同时链接两套 `libsqlite3-sys`。\n所有补丁统一保留在 `patches/quiet-md/`。".into(),
+                    project_id: Some(p_docs),
+                    project_name: Some("Quiet.md 迁移文档".into()),
+                    task_id: None,
+                    pinned: false,
+                    archived: false,
+                    auto_extract_tasks: false,
+                    tags: vec!["upstream".into()],
+                    updated_label: "昨天".into(),
+                    outline: vec![(1, "上游快照与零冲突红线".into())],
+                    backlinks: vec!["M6 发布与验收清单".into()],
+                    revisions: vec![],
+                },
+            ],
+            schedule: ScheduleVm {
+                horizon_days: 14,
+                bars: vec![
+                    GanttBarVm {
+                        task_id: t3,
+                        title: "CPUI 两栏工作台".into(),
+                        assignee: "林知远".into(),
+                        start_day: 0.0,
+                        duration_days: 2.5,
+                        preview_start_day: None,
+                        critical: true,
+                        pinned: true,
+                        progress_pct: 69,
+                        deps: vec![],
+                    },
+                    GanttBarVm {
+                        task_id: t4,
+                        title: "L001–L004 诊断透传".into(),
+                        assignee: "林知远".into(),
+                        start_day: 2.5,
+                        duration_days: 1.8,
+                        preview_start_day: Some(3.0),
+                        critical: true,
+                        pinned: false,
+                        progress_pct: 12,
+                        deps: vec![t3],
+                    },
+                    GanttBarVm {
+                        task_id: t5,
+                        title: "双端同步 conflict 压测".into(),
+                        assignee: "陈启明".into(),
+                        start_day: 1.0,
+                        duration_days: 2.4,
+                        preview_start_day: Some(1.5),
+                        critical: false,
+                        pinned: false,
+                        progress_pct: 27,
+                        deps: vec![],
+                    },
+                    GanttBarVm {
+                        task_id: t1,
+                        title: "Pagico3 导入映射校验".into(),
+                        assignee: "周安琪".into(),
+                        start_day: 4.3,
+                        duration_days: 1.5,
+                        preview_start_day: Some(4.8),
+                        critical: true,
+                        pinned: false,
+                        progress_pct: 0,
+                        deps: vec![t4],
+                    },
+                ],
+                diagnostics: vec![
+                    SchedDiagVm {
+                        code: "L001".into(),
+                        severity: DiagnosticSeverity::Warning,
+                        message: "成员「林知远」在 12/26 14:00–15:10 存在并行分配（135% 容量）".into(),
+                    },
+                    SchedDiagVm {
+                        code: "L002".into(),
+                        severity: DiagnosticSeverity::Info,
+                        message: "已自动保护锁定任务「CPUI 两栏工作台」（schedule_pinned=true）".into(),
+                    },
+                    SchedDiagVm {
+                        code: "L003".into(),
+                        severity: DiagnosticSeverity::Hint,
+                        message: "关键路径共 3 个节点，总工期 5.8 工作日".into(),
+                    },
+                    SchedDiagVm {
+                        code: "L004".into(),
+                        severity: DiagnosticSeverity::Error,
+                        message: "任务「双端同步 conflict 压测」当前预计晚于原截止日期 1 天".into(),
+                    },
+                ],
+                preview_changes: vec![
+                    SchedChangeVm {
+                        task_id: t4,
+                        title: "L001–L004 诊断透传".into(),
+                        old_span: "12/27 09:30–11:30".into(),
+                        new_span: "12/28 13:00–15:00".into(),
+                    },
+                    SchedChangeVm {
+                        task_id: t5,
+                        title: "双端同步 conflict 压测".into(),
+                        old_span: "12/26 15:30–17:00".into(),
+                        new_span: "12/27 09:00–11:30".into(),
+                    },
+                ],
+                unscheduled: vec![("调研 iOS 原生通知角标".into(), "容量不足（超过 14 天视野）".into())],
+                member_loads: vec![
+                    ("林知远".into(), 540, 480),
+                    ("陈启明".into(), 390, 480),
+                    ("周安琪".into(), 270, 420),
+                ],
+            },
+            report_rows: vec![
+                ReportRowVm {
+                    key: "sjgl 桌面工作台".into(),
+                    cumulative_secs: 68_400,
+                    wall_clock_secs: 54_900,
+                    cost_cents: 1_520_000,
+                    entries: 18,
+                },
+                ReportRowVm {
+                    key: "双向同步引擎 v1".into(),
+                    cumulative_secs: 45_600,
+                    wall_clock_secs: 38_700,
+                    cost_cents: 1_012_000,
+                    entries: 12,
+                },
+                ReportRowVm {
+                    key: "Quiet.md 迁移文档".into(),
+                    cumulative_secs: 21_600,
+                    wall_clock_secs: 19_800,
+                    cost_cents: 0,
+                    entries: 7,
+                },
+                ReportRowVm {
+                    key: "收件箱 / 未归属".into(),
+                    cumulative_secs: 7_200,
+                    wall_clock_secs: 6_900,
+                    cost_cents: 140_000,
+                    entries: 4,
+                },
+            ],
+            report_group_by: "project".into(),
+            ai_messages: vec![
+                AiMessageVm {
+                    id: Uuid::from_u128(0x7001),
+                    role: "user".into(),
+                    content: "帮我把今天的会议纪要拆成任务，顺便把「L001–L004 诊断透传」重新排到下周一上午。".into(),
+                    timestamp: "14:32".into(),
+                },
+                AiMessageVm {
+                    id: Uuid::from_u128(0x7002),
+                    role: "tool".into(),
+                    content: "已调用只读工具：list_tasks(org=星桥研发) · preview_schedule(horizon=14d)".into(),
+                    timestamp: "14:32".into(),
+                },
+                AiMessageVm {
+                    id: Uuid::from_u128(0x7003),
+                    role: "assistant".into(),
+                    content: "已为你生成 2 项待确认变更预览卡片：\n1. 新建任务「验证 Win/macOS 交叉编译 Icon 嵌入」（低风险写入，若加入白名单可免确认直写）；\n2. 应用排班变更（高风险写入，涉及 2 个任务时间移动，恒需人工勾选确认）。\n\n确认无误后请在右侧卡片或确认弹窗中点击「确认执行」。".into(),
+                    timestamp: "14:33".into(),
+                },
+            ],
+            ai_pending: vec![
+                PendingActionVm {
+                    id: Uuid::from_u128(0x7101),
+                    tool_name: "create_task".into(),
+                    risk: RiskLevel::WriteLow,
+                    summary: "在「sjgl 桌面工作台」新建任务：验证 Win/macOS 图标嵌入".into(),
+                    diff_preview: "+ title: \"验证 Win/macOS 图标嵌入\"\n+ estimate: 45m\n+ priority: 600".into(),
+                    args_json: serde_json::json!({
+                        "title": "验证 Win/macOS 图标嵌入",
+                        "project": "sjgl 桌面工作台",
+                        "estimate_minutes": 45
+                    }),
+                    checked: true,
+                    status: "pending".into(),
+                },
+                PendingActionVm {
+                    id: Uuid::from_u128(0x7102),
+                    tool_name: "apply_schedule".into(),
+                    risk: RiskLevel::WriteHigh,
+                    summary: "应用排班预览（移动 2 个未锁定任务，保护 1 个锁定块）".into(),
+                    diff_preview: "~ L001–L004 诊断透传: 12/27 09:30 -> 12/28 13:00\n~ 双端同步 conflict 压测: 12/26 15:30 -> 12/27 09:00".into(),
+                    args_json: serde_json::json!({
+                        "changes_count": 2,
+                        "keep_pinned": true
+                    }),
+                    checked: true,
+                    status: "pending".into(),
+                },
+            ],
+            providers: vec![
+                ProviderVm {
+                    id: Uuid::from_u128(0x8001),
+                    name: "DeepSeek / OpenAI 兼容网关".into(),
+                    base_url: "https://api.deepseek.com/v1".into(),
+                    model: "deepseek-chat".into(),
+                    api_key_hint: Some("sk-••••9f2a".into()),
+                    enabled: true,
+                },
+                ProviderVm {
+                    id: Uuid::from_u128(0x8002),
+                    name: "本地 Ollama (离线)".into(),
+                    base_url: "http://127.0.0.1:11434/v1".into(),
+                    model: "qwen2.5-coder:14b".into(),
+                    api_key_hint: None,
+                    enabled: false,
+                },
+            ],
+            tool_allows: vec![
+                ToolAllowVm {
+                    name: "start_timer".into(),
+                    description: "为任务或笔记启动计时器".into(),
+                    risk: RiskLevel::WriteLow,
+                    auto_allowed: true,
+                },
+                ToolAllowVm {
+                    name: "create_task".into(),
+                    description: "创建待办任务（收件箱或指定项目）".into(),
+                    risk: RiskLevel::WriteLow,
+                    auto_allowed: false,
+                },
+                ToolAllowVm {
+                    name: "create_note".into(),
+                    description: "新建笔记文档".into(),
+                    risk: RiskLevel::WriteLow,
+                    auto_allowed: true,
+                },
+                ToolAllowVm {
+                    name: "apply_schedule".into(),
+                    description: "应用自动排班计划变更".into(),
+                    risk: RiskLevel::WriteHigh,
+                    auto_allowed: false,
+                },
+                ToolAllowVm {
+                    name: "resolve_conflict".into(),
+                    description: "裁决同步冲突记录".into(),
+                    risk: RiskLevel::WriteHigh,
+                    auto_allowed: false,
+                },
+            ],
+            conflicts: vec![
+                ConflictVm {
+                    id: c1,
+                    entity_type: "note".into(),
+                    entity_id: n1,
+                    title: "笔记：M6 发布与验收清单".into(),
+                    status: "open".into(),
+                    is_note: true,
+                    merged_note_body: "# M6 桌面端验收要点\n- [ ] 导出 8 视图明暗 16 张离屏 PNG ^t_9a1b2c3d\n- [x] 验证 ldd 零 webkit/gtk 依赖（双端已合并）\n- [ ] 完成 Linux Wayland 热键实测".into(),
+                    fields: vec![
+                        ConflictFieldVm {
+                            field: "title".into(),
+                            kind: "value".into(),
+                            base: "M6 发布清单".into(),
+                            local: "M6 发布与验收清单".into(),
+                            remote: "M6 桌面端验收清单".into(),
+                            pick_remote: false,
+                            hunks: vec![],
+                        },
+                        ConflictFieldVm {
+                            field: "body".into(),
+                            kind: "text".into(),
+                            base: "- [ ] 验证 ldd 零 webkit 依赖".into(),
+                            local: "- [x] 验证 ldd 零 webkit/gtk/soup 依赖".into(),
+                            remote: "- [ ] 验证 ldd 依赖与 Wayland 热键".into(),
+                            pick_remote: false,
+                            hunks: vec![ConflictHunkVm {
+                                base_lines: vec!["- [ ] 验证 ldd 零 webkit 依赖".into()],
+                                local_lines: vec!["- [x] 验证 ldd 零 webkit/gtk/soup 依赖".into()],
+                                remote_lines: vec!["- [ ] 验证 ldd 依赖与 Wayland 热键".into()],
+                                conflicted: true,
+                            }],
+                        },
+                    ],
+                },
+                ConflictVm {
+                    id: c2,
+                    entity_type: "task".into(),
+                    entity_id: t5,
+                    title: "任务：压测离线双端同步 conflict 裁决链路".into(),
+                    status: "open".into(),
+                    is_note: false,
+                    merged_note_body: String::new(),
+                    fields: vec![
+                        ConflictFieldVm {
+                            field: "estimate_minutes".into(),
+                            kind: "value".into(),
+                            base: "120".into(),
+                            local: "150".into(),
+                            remote: "180".into(),
+                            pick_remote: true,
+                            hunks: vec![],
+                        },
+                        ConflictFieldVm {
+                            field: "priority".into(),
+                            kind: "value".into(),
+                            base: "700".into(),
+                            local: "820".into(),
+                            remote: "900".into(),
+                            pick_remote: false,
+                            hunks: vec![],
+                        },
+                    ],
+                },
+            ],
+            sync_status: SyncStatusVm {
+                connected: true,
+                remote_url: "https://sync.sjgl.local:8787".into(),
+                device_id: "linux-workstation-01".into(),
+                last_sync_at: "2026-12-26 14:48:12".into(),
+                last_pulled_seq: 1284,
+                last_pushed_seq: 1281,
+                last_error: None,
+            },
+            members: vec![
+                MemberVm {
+                    id: Uuid::from_u128(0x9001),
+                    name: "林知远".into(),
+                    email: "lin@sjgl.local".into(),
+                    role: "Owner".into(),
+                    rate_cents: Some(25000),
+                },
+                MemberVm {
+                    id: Uuid::from_u128(0x9002),
+                    name: "陈启明".into(),
+                    email: "chen@sjgl.local".into(),
+                    role: "Admin".into(),
+                    rate_cents: Some(22000),
+                },
+                MemberVm {
+                    id: Uuid::from_u128(0x9003),
+                    name: "周安琪".into(),
+                    email: "zhou@sjgl.local".into(),
+                    role: "Employee".into(),
+                    rate_cents: Some(18000),
+                },
+            ],
+            api_tokens: vec![
+                ApiTokenVm {
+                    id: "tok_mcp_8f12".into(),
+                    name: "MCP Claude Desktop (stdio/http)".into(),
+                    created_at: "2026-12-20".into(),
+                    last_used: "5 分钟前".into(),
+                },
+                ApiTokenVm {
+                    id: "tok_cli_3d09".into(),
+                    name: "CI Sync Token".into(),
+                    created_at: "2026-12-12".into(),
+                    last_used: "昨天".into(),
+                },
+            ],
+            today_cumulative_secs: 21_480, // 5h 58m
+            today_wall_clock_secs: 16_920, // 4h 42m
+            today_estimate_mins: 540,      // 超出 480m 容量 -> 触发超载告警！
+            daily_capacity_mins: 480,
+            note_ref_counts,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d13_preview_hides_anchors_and_skips_fences() {
+        let md = "\
+# 标题
+- [ ] 完成文档 +sjgl 30m ^t_0123abcd
+- [x] 已完成 ^t_deadbeef
+- @time 09:00-10:30 评审会 ^e_aabbccdd
+- [ ] 正文foo^t_0123abcd
+```rust
+- [ ] 代码块里的假任务 ^t_99999999
+- @time 11:00-12:00 假工时 ^e_88888888
+```
+";
+        let lines = parse_note_preview_lines(md);
+        assert!(matches!(lines[0], NotePreviewLine::Heading { level: 1, .. }));
+        match &lines[1] {
+            NotePreviewLine::Task {
+                done,
+                text,
+                anchor,
+                estimate,
+                project,
+                ..
+            } => {
+                assert!(!done);
+                assert_eq!(text, "完成文档");
+                assert_eq!(anchor.as_ref().map(|a| a.0.as_str()), Some("^t_0123abcd"));
+                assert_eq!(estimate.as_deref(), Some("30m"));
+                assert_eq!(project.as_deref(), Some("sjgl"));
+            }
+            other => panic!("expected task line, got {other:?}"),
+        }
+        match &lines[2] {
+            NotePreviewLine::Task { done, text, anchor, .. } => {
+                assert!(*done);
+                assert_eq!(text, "已完成");
+                assert!(anchor.is_some());
+            }
+            other => panic!("expected done task, got {other:?}"),
+        }
+        match &lines[3] {
+            NotePreviewLine::TimeEntry {
+                span_label,
+                text,
+                anchor,
+                ..
+            } => {
+                assert_eq!(span_label, "09:00-10:30");
+                assert_eq!(text, "评审会");
+                assert_eq!(anchor.as_ref().map(|a| a.0.as_str()), Some("^e_aabbccdd"));
+            }
+            other => panic!("expected time entry, got {other:?}"),
+        }
+        // 正文无前导空白的 ^t_ 不应被剥除
+        match &lines[4] {
+            NotePreviewLine::Task { text, anchor, .. } => {
+                assert_eq!(text, "正文foo^t_0123abcd");
+                assert!(anchor.is_none());
+            }
+            other => panic!("expected unanchored task, got {other:?}"),
+        }
+        // 围栏内保持 CodeFence 原样
+        assert!(matches!(lines[5], NotePreviewLine::CodeFence(_)));
+    }
+
+    #[test]
+    fn escape_guard_blocks_hide_when_any_modal_open() {
+        assert!(!should_escape_hide_window(true, false, true));
+        assert!(!should_escape_hide_window(false, true, true));
+        assert!(!should_escape_hide_window(true, true, true));
+        assert!(should_escape_hide_window(false, false, true));
+        assert!(!should_escape_hide_window(false, false, false));
+    }
+}

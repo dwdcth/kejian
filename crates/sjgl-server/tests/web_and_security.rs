@@ -1,0 +1,1032 @@
+//! `sjgl-server` 集成与安全回归测试套件。
+//!
+//! 全部使用 `sqlite::memory:` 与 `std::env::temp_dir()` 隔离目录，绝不触碰真实 `~`。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use futures_util::StreamExt;
+use sea_orm::DatabaseConnection;
+use serde_json::{Value, json};
+use sjgl_core::db_enums::Role;
+use sjgl_core::entities::{organizations, users};
+use sjgl_core::repository::{LocalizationDefaults, Repositories};
+use sjgl_core::storage::{Storage, StorageDisk};
+use sjgl_core::{ChangeRecord, PushRequest, SyncEvent, SyncOp, TaskStatus};
+use sjgl_sync::{NewChange, SyncEventBus};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use sjgl_server::{ServerState, build_router};
+
+struct TestApp {
+    state: ServerState,
+    storage_dir: PathBuf,
+}
+
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.storage_dir);
+    }
+}
+
+async fn setup_app() -> TestApp {
+    let db: DatabaseConnection = sjgl_core::backend::SjglBackend::connect_memory()
+        .await
+        .expect("connect memory db")
+        .db()
+        .clone();
+
+    let storage_dir = std::env::temp_dir().join(format!("sjgl-srv-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(storage_dir.join("public")).unwrap();
+    std::fs::create_dir_all(storage_dir.join("private")).unwrap();
+    let storage = Arc::new(Storage {
+        local_disk: StorageDisk::Local {
+            root: storage_dir.clone(),
+        },
+        public_disk: StorageDisk::Local {
+            root: storage_dir.join("public"),
+        },
+        private_disk: StorageDisk::Local {
+            root: storage_dir.join("private"),
+        },
+    });
+    let bus = Arc::new(SyncEventBus::new());
+    let state = ServerState::new(db, bus, storage, "test-server");
+    TestApp { state, storage_dir }
+}
+
+async fn create_user_with_token(
+    db: &DatabaseConnection,
+    name: &str,
+    email: &str,
+) -> (users::Model, organizations::Model, String) {
+    let repos = Repositories { db };
+    let user = repos
+        .register_user(name, email, "secret123", "UTC", "monday", true)
+        .await
+        .expect("register user");
+    let token = repos.issue_token(&user, "test-token").await.expect("issue token");
+    let org_id = user.current_team_id.expect("personal org");
+    let org = repos.find_organization(org_id).await.expect("find org");
+    (user, org, token)
+}
+
+async fn body_text(resp: axum::response::Response) -> String {
+    let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body");
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[tokio::test]
+async fn accept_content_negotiation_and_vary_header() {
+    let app_ctx = setup_app().await;
+    let app = build_router(app_ctx.state.clone());
+
+    // 1. 浏览器 Accept: text/html → HTML + Vary: Accept
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(
+                    header::ACCEPT,
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get(header::VARY).unwrap(), "Accept");
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/html"), "ct={ct}");
+
+    // 2. ?format=json 强制 JSON + Vary: Accept
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/?format=json")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get(header::VARY).unwrap(), "Accept");
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("application/json"), "ct={ct}");
+
+    // 3. curl Accept: */* 与 q 值偏好 JSON → JSON
+    for accept in ["*/*", "application/json, text/html;q=0.5", "text/html;q=0"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::ACCEPT, accept)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.headers().get(header::VARY).unwrap(), "Accept");
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(ct.starts_with("application/json"), "accept={accept}, ct={ct}");
+    }
+
+    // 4. /api 恒 JSON，/web 恒 HTML
+    let resp_api = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        resp_api
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/json")
+    );
+
+    let resp_web = app
+        .oneshot(
+            Request::builder()
+                .uri("/web")
+                .header(header::ACCEPT, "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        resp_web
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+}
+
+#[tokio::test]
+async fn xss_escaped_and_d13_anchor_hidden_with_pills() {
+    let app_ctx = setup_app().await;
+    let (user, org, token) =
+        create_user_with_token(&app_ctx.state.db, "Alice", "alice@example.com").await;
+
+    let backend = sjgl_core::backend::SjglBackend::new(app_ctx.state.db.clone(), "test-srv");
+    let _ = backend
+        .create_task(
+            org.id,
+            "<script>alert(1)</script><img onerror=alert(2) src=x>",
+            None,
+            None,
+            Some(30),
+            TaskStatus::Todo,
+            0,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let svc = sjgl_notes::NotesService::new(app_ctx.state.db.clone());
+    let note = svc
+        .create_note(sjgl_notes::NewNote {
+            organization_id: org.id,
+            author_id: user.id,
+            visibility: sjgl_core::NoteVisibility::Org,
+            title: "XSS <script>bad()</script>".into(),
+            format: sjgl_core::NoteFormat::Markdown,
+            body: "# 标题\n\n<script>alert(9)</script>\n\n[click](javascript:alert(3))\n\n- [ ] 写单测 30m ^t_abcd1234\n- @time 09:00-10:00 评审 ^e_11223344".into(),
+            project_id: None,
+            task_id: None,
+            time_entry_id: None,
+            parent_note_id: None,
+            tags: Vec::new(),
+            auto_extract_tasks: true,
+            device_id: Some("test-srv".into()),
+        })
+        .await
+        .unwrap();
+
+    let app = build_router(app_ctx.state.clone());
+
+    // 任务页面：XSS 原文被转义，不得出现未转义 <script>
+    let tasks_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/web/tasks")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tasks_resp.status(), StatusCode::OK);
+    let tasks_html = body_text(tasks_resp).await;
+    assert!(!tasks_html.contains("<script>alert(1)</script>"));
+    assert!(tasks_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!tasks_html.contains("<img onerror="));
+
+    // 笔记预览：白名单安全检查 + D13 锚点隐藏 + 胶囊渲染
+    let preview = sjgl_server::views::notes::render_safe_note_preview(&note.body, &note.title);
+    sjgl_notes::sanitize::assert_no_active_payload(preview.as_str()).expect("safe preview html");
+    assert!(!preview.as_str().contains("^t_abcd1234"));
+    assert!(!preview.as_str().contains("^e_11223344"));
+    assert!(!preview.as_str().to_ascii_lowercase().contains("href=\"javascript:"));
+    assert!(!preview.as_str().to_ascii_lowercase().contains("href='javascript:"));
+    assert!(!preview.as_str().to_ascii_lowercase().contains("<script"));
+
+    let notes_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/web/notes?selected={}", note.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes_resp.status(), StatusCode::OK);
+    let notes_html = body_text(notes_resp).await;
+    assert!(!notes_html.contains("<script>bad()</script>"));
+    assert!(notes_html.contains("▶ 为当前笔记开表"));
+    assert!(notes_html.contains("@time 1h"));
+    assert!(notes_html.contains("d13-controls"));
+}
+
+#[tokio::test]
+async fn zero_external_cdn_urls_in_embedded_assets_and_html() {
+    let app_ctx = setup_app().await;
+    let (_, _, token) =
+        create_user_with_token(&app_ctx.state.db, "Bob", "bob@example.com").await;
+
+    let app = build_router(app_ctx.state.clone());
+    let login_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/web").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let login_html = body_text(login_resp).await;
+
+    let ws_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/web/timeline")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ws_html = body_text(ws_resp).await;
+
+    // 仅允许 SVG xmlns 命名空间 http://www.w3.org/2000/svg
+    let check_no_external_urls = |label: &str, text: &str| {
+        let cleaned = text.replace("http://www.w3.org/2000/svg", "");
+        assert!(
+            !cleaned.contains("https://") && !cleaned.contains("http://"),
+            "{label} contains external URL"
+        );
+    };
+
+    check_no_external_urls("app.css", sjgl_server::web::APP_CSS);
+    check_no_external_urls("app.js", sjgl_server::web::APP_JS);
+    check_no_external_urls("favicon.svg", sjgl_server::web::FAVICON_SVG);
+    check_no_external_urls("login_html", &login_html);
+    check_no_external_urls("workspace_html", &ws_html);
+}
+
+#[tokio::test]
+async fn sync_pull_ignores_forged_user_id_and_requires_auth() {
+    let app_ctx = setup_app().await;
+    let (alice, org, alice_token) =
+        create_user_with_token(&app_ctx.state.db, "Alice", "alice2@example.com").await;
+    let (bob, _, bob_token) =
+        create_user_with_token(&app_ctx.state.db, "Bob", "bob2@example.com").await;
+    Repositories { db: &app_ctx.state.db }
+        .add_member(&bob, org.id, Role::Employee)
+        .await
+        .unwrap();
+
+    // Alice 写入一条私密笔记变更
+    let private_payload = json!({
+        "title": "Alice Secret",
+        "body": "top-secret-body",
+        "visibility": "private",
+        "author_id": alice.id,
+    });
+    let _ = sjgl_sync::change_log::append_change(
+        &app_ctx.state.db,
+        None,
+        NewChange {
+            organization_id: org.id,
+            entity_type: "note",
+            entity_id: Uuid::new_v4(),
+            op: SyncOp::Upsert,
+            version: 1,
+            device_id: "alice-dev",
+            actor_user_id: Some(alice.id),
+            payload: &private_payload,
+        },
+    )
+    .await
+    .unwrap();
+
+    let app = build_router(app_ctx.state.clone());
+
+    // 未认证 → 401（即使带 ?user_id=<alice>）
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/sync/pull?org_id={}&since_seq=0&user_id={}",
+                    org.id, alice.id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Bob 伪造 ?user_id=<alice> → 仍不能拉取 Alice 私密笔记
+    let bob_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/sync/pull?org_id={}&since_seq=0&user_id={}",
+                    org.id, alice.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_resp.status(), StatusCode::OK);
+    let bob_body = body_text(bob_resp).await;
+    assert!(!bob_body.contains("top-secret-body"));
+
+    // Alice 自己可拉取
+    let alice_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/sync/pull?org_id={}&since_seq=0", org.id))
+                .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_resp.status(), StatusCode::OK);
+    let alice_body = body_text(alice_resp).await;
+    assert!(alice_body.contains("top-secret-body"));
+}
+
+#[tokio::test]
+async fn cross_org_conflict_resolve_is_rejected() {
+    let app_ctx = setup_app().await;
+    let (_, org_a, _tok_a) =
+        create_user_with_token(&app_ctx.state.db, "UserA", "a@example.com").await;
+    let (_, org_b, tok_b) =
+        create_user_with_token(&app_ctx.state.db, "UserB", "b@example.com").await;
+    assert_ne!(org_a.id, org_b.id);
+
+    let conflict = sjgl_sync::record_conflict(
+        &app_ctx.state.db,
+        org_a.id,
+        "task",
+        Uuid::new_v4(),
+        Some(&json!({"name": "base"})),
+        &json!({"name": "local"}),
+        &json!({"name": "remote"}),
+        vec!["name".into()],
+    )
+    .await
+    .unwrap();
+
+    let app = build_router(app_ctx.state.clone());
+
+    // UserB 未显式传 org_id（默认用自己的 org_b）→ 404 NotFound
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/sync/conflicts/{}/resolve", conflict.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_b}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"kind":"keep_local"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::NOT_FOUND);
+
+    // UserB 显式伪造 org_a → 403 Forbidden
+    let r2 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/sync/conflicts/{}/resolve", conflict.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_b}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"organization_id": org_a.id, "kind": "keep_local"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn storage_rejects_traversal_and_symlinks() {
+    let app_ctx = setup_app().await;
+    let (_, _, token) =
+        create_user_with_token(&app_ctx.state.db, "Sec", "sec@example.com").await;
+
+    // 正常文件可读
+    std::fs::write(app_ctx.storage_dir.join("ok.txt"), b"hello-safe").unwrap();
+
+    // Unix 符号链接（活链接 + 悬空链接）
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(
+            "/etc/hostname",
+            app_ctx.storage_dir.join("live-link.txt"),
+        );
+        let _ = std::os::unix::fs::symlink(
+            "/tmp/definitely-missing-sjgl-target",
+            app_ctx.storage_dir.join("dangling-link.txt"),
+        );
+    }
+
+    let app = build_router(app_ctx.state.clone());
+
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/storage/local/ok.txt")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(body_text(ok_resp).await, "hello-safe");
+
+    // 路径穿越被拒
+    let trav = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/storage/local/../../etc/passwd")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(!trav.status().is_success());
+
+    // 符号链接与悬空符号链接均返回 403
+    #[cfg(unix)]
+    for name in ["live-link.txt", "dangling-link.txt"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/storage/local/{name}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "name={name}");
+    }
+}
+
+#[tokio::test]
+async fn import_body_limit_allows_over_2mib() {
+    let app_ctx = setup_app().await;
+    let (_, org, token) =
+        create_user_with_token(&app_ctx.state.db, "Imp", "imp@example.com").await;
+
+    let app = build_router(app_ctx.state.clone());
+    // 2.5 MiB 请求体：若未放宽默认 2 MiB 限制会返回 413 PAYLOAD_TOO_LARGE
+    let big_body = vec![b'a'; 2 * 1024 * 1024 + 512 * 1024];
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/import?organization_id={}&kind=generic_projects&dry_run=true",
+                    org.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .body(Body::from(big_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        resp.status(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "DefaultBodyLimit must allow >2 MiB"
+    );
+}
+
+#[tokio::test]
+async fn sse_streams_authorized_org_events_only() {
+    let app_ctx = setup_app().await;
+    let (_, org_a, tok_a) =
+        create_user_with_token(&app_ctx.state.db, "SseA", "ssea@example.com").await;
+    let (_, org_b, _) =
+        create_user_with_token(&app_ctx.state.db, "SseB", "sseb@example.com").await;
+
+    let app = build_router(app_ctx.state.clone());
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/events")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let bus = app_ctx.state.bus.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // 先广播未授权 org_b（必须被过滤）
+        bus.publish(SyncEvent {
+            organization_id: org_b.id,
+            seq: 99,
+            entity_type: "task".into(),
+            entity_id: Uuid::new_v4(),
+            op: SyncOp::Upsert,
+        });
+        // 再广播授权 org_a（必须送达）
+        bus.publish(SyncEvent {
+            organization_id: org_a.id,
+            seq: 100,
+            entity_type: "note".into(),
+            entity_id: Uuid::new_v4(),
+            op: SyncOp::Upsert,
+        });
+    });
+
+    let mut stream = resp.into_body().into_data_stream();
+    let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("sse timeout")
+        .expect("sse stream ended")
+        .expect("sse chunk err");
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(text.contains(&org_a.id.to_string()), "chunk={text}");
+    assert!(!text.contains(&org_b.id.to_string()), "leaked org_b: {text}");
+}
+
+#[tokio::test]
+async fn mcp_http_contract_and_rbac() {
+    let app_ctx = setup_app().await;
+    let (user_a, org_a, tok_a) =
+        create_user_with_token(&app_ctx.state.db, "McpA", "mcpa@example.com").await;
+    let org_b = Repositories { db: &app_ctx.state.db }
+        .create_organization("Other", &user_a, false, None, &LocalizationDefaults::default())
+        .await
+        .unwrap();
+    let _ = org_b;
+    let (_, org_foreign, _) =
+        create_user_with_token(&app_ctx.state.db, "Foreign", "foreign@example.com").await;
+
+    let app = build_router(app_ctx.state.clone());
+
+    // 1. 无 Bearer token → 401
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. tools/list 成功
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: Value = serde_json::from_str(&body_text(list_resp).await).unwrap();
+    assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 23);
+
+    // 3. WriteHigh 工具 delete_task 被拦截成 pending_confirmation（先建真实任务）
+    let task_a = sjgl_core::backend::SjglBackend::new(app_ctx.state.db.clone(), "srv-test")
+        .create_task(org_a.id, "ToDelete", None, None, None, TaskStatus::Todo, 0, None, None)
+        .await
+        .unwrap();
+    let call_high = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "delete_task",
+                            "arguments": {
+                                "organization_id": org_a.id,
+                                "task_id": task_a.id,
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let high_json: Value = serde_json::from_str(&body_text(call_high).await).unwrap();
+    assert_eq!(high_json["result"]["isError"], false, "unexpected: {high_json}");
+    assert_eq!(
+        high_json["result"]["structuredContent"]["status"],
+        "pending_confirmation",
+        "unexpected: {high_json}"
+    );
+
+    // 4. 跨组织调用被 RBAC 拒绝
+    let call_cross = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "list_tasks",
+                            "arguments": { "organization_id": org_foreign.id }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cross_json: Value = serde_json::from_str(&body_text(call_cross).await).unwrap();
+    assert!(cross_json.get("error").is_some(), "expected RBAC error: {cross_json}");
+
+    // 5. PushRequest type import sanity check
+    let _req = PushRequest {
+        device_id: "d".into(),
+        organization_id: org_a.id,
+        changes: vec![ChangeRecord {
+            seq: 0,
+            organization_id: org_a.id,
+            entity_type: "task".into(),
+            entity_id: Uuid::new_v4(),
+            op: SyncOp::Upsert,
+            version: 0,
+            changed_at: chrono::Utc::now(),
+            device_id: "d".into(),
+            actor_user_id: Some(user_a.id),
+            payload_json: json!({"name": "t"}),
+        }],
+    };
+}
+
+#[tokio::test]
+async fn api_token_never_echoed_and_revoked_by_id() {
+    let app_ctx = setup_app().await;
+    let (_, _, seed_tok) =
+        create_user_with_token(&app_ctx.state.db, "Alice", "tok-alice@example.com").await;
+    let app = build_router(app_ctx.state.clone());
+
+    // 1. 签发 PAT，响应返回独立 id 与一次性 access_token
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/tokens")
+                .header(header::AUTHORIZATION, format!("Bearer {seed_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "ci-bot" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let created: Value = serde_json::from_str(&body_text(create_resp).await).unwrap();
+    let token_id = created["id"].as_str().expect("token id").to_string();
+    let raw_token = created["access_token"].as_str().expect("access_token").to_string();
+    assert_ne!(token_id, raw_token);
+
+    // 2. 新令牌可正常鉴权
+    let me_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/tokens")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me_ok.status(), StatusCode::OK);
+    let list_body = body_text(me_ok).await;
+    assert!(!list_body.contains(&raw_token), "list leaked raw token: {list_body}");
+    assert!(list_body.contains(&token_id));
+
+    // 3. Web 设置页也不得回显明文令牌或把明文放进吊销 URL
+    let settings_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/web/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {seed_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settings_resp.status(), StatusCode::OK);
+    let settings_html = body_text(settings_resp).await;
+    assert!(!settings_html.contains(&raw_token), "settings leaked raw token");
+    assert!(settings_html.contains(&format!("/web/tokens/{token_id}/revoke")));
+
+    // 4. token_id 绝不能当作 Bearer 凭证使用
+    let id_as_bearer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/tokens")
+                .header(header::AUTHORIZATION, format!("Bearer {token_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(id_as_bearer.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. 按公开 id 吊销后，原令牌立即返回 401
+    let revoke_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/auth/tokens/{token_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {seed_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+
+    let after_revoke = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/tokens")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sync_and_web_timer_enforce_own_rbac() {
+    let app_ctx = setup_app().await;
+    let repos = Repositories {
+        db: &app_ctx.state.db,
+    };
+    let (alice, org, tok_alice) =
+        create_user_with_token(&app_ctx.state.db, "Alice", "own-alice@example.com").await;
+    let bob = repos
+        .register_user("Bob", "own-bob@example.com", "secret123", "UTC", "monday", true)
+        .await
+        .unwrap();
+    let _bob_member = repos
+        .add_member(&bob, org.id, Role::Employee)
+        .await
+        .unwrap();
+    // 让 Bob 的 active org 指向 Alice 所在组织（验证同组织 Employee 隔离）
+    {
+        use sea_orm::{ActiveModelTrait, Set};
+        let mut am: users::ActiveModel = bob.clone().into();
+        am = am.reset_all();
+        am.current_team_id = Set(Some(org.id));
+        am.update(&app_ctx.state.db).await.unwrap();
+    }
+    let tok_bob = repos.issue_token(&bob, "bob-tok").await.unwrap();
+    let app = build_router(app_ctx.state.clone());
+
+    // 1. Alice 通过 sync push 创建自己的 time_entry
+    let entry_id = Uuid::new_v4();
+    let push_alice = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/push")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_alice}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&PushRequest {
+                        device_id: "alice-dev".into(),
+                        organization_id: org.id,
+                        changes: vec![ChangeRecord {
+                            seq: 0,
+                            organization_id: org.id,
+                            entity_type: "time_entry".into(),
+                            entity_id: entry_id,
+                            op: SyncOp::Upsert,
+                            version: 0,
+                            changed_at: chrono::Utc::now(),
+                            device_id: "alice-dev".into(),
+                            actor_user_id: Some(alice.id),
+                            payload_json: json!({
+                                "description": "Alice secret work",
+                                "user_id": alice.id,
+                                "start": chrono::Utc::now().to_rfc3339(),
+                                "billable": true
+                            }),
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(push_alice.status(), StatusCode::OK);
+    let push_a_json: Value = serde_json::from_str(&body_text(push_alice).await).unwrap();
+    assert_eq!(push_a_json["outcomes"][0]["result"]["kind"], "applied", "{push_a_json}");
+
+    // 2. Bob（Employee）尝试篡改或删除 Alice 的 time_entry → 必须 Rejected
+    for op in [SyncOp::Upsert, SyncOp::Delete] {
+        let push_bob = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync/push")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok_bob}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&PushRequest {
+                            device_id: "bob-dev".into(),
+                            organization_id: org.id,
+                            changes: vec![ChangeRecord {
+                                seq: 0,
+                                organization_id: org.id,
+                                entity_type: "time_entry".into(),
+                                entity_id: entry_id,
+                                op,
+                                version: 1,
+                                changed_at: chrono::Utc::now(),
+                                device_id: "bob-dev".into(),
+                                actor_user_id: Some(bob.id),
+                                payload_json: json!({
+                                    "description": "Tampered by Bob",
+                                    "user_id": alice.id
+                                }),
+                            }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(push_bob.status(), StatusCode::OK);
+        let j: Value = serde_json::from_str(&body_text(push_bob).await).unwrap();
+        assert_eq!(
+            j["outcomes"][0]["result"]["kind"],
+            "rejected",
+            "expected rejected for op={op:?}, got {j}"
+        );
+    }
+
+    // 3. Bob（无 time-entries:view:all）pull 不得看到 Alice 的 time_entry
+    let pull_bob = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/sync/pull?organization_id={}&since_seq=0", org.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_bob}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pull_bob.status(), StatusCode::OK);
+    let pull_j: Value = serde_json::from_str(&body_text(pull_bob).await).unwrap();
+    let changes = pull_j["changes"].as_array().expect("changes array");
+    assert!(
+        changes.iter().all(|c| c["entity_id"].as_str() != Some(&entry_id.to_string())),
+        "employee pull leaked another member's time_entry: {pull_j}"
+    );
+
+    // 4. Bob 通过 POST /web/timers/{id}/stop 停止 Alice 运行中计时器 → 403
+    let backend = sjgl_core::backend::SjglBackend::new(app_ctx.state.db.clone(), "srv");
+    let alice_member = repos
+        .memberships_of_user(alice.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(_, o)| o.id == org.id)
+        .expect("alice membership")
+        .0;
+    let running = backend
+        .start_timer(org.id, alice.id, alice_member.id, None, None, "Alice running", chrono::Utc::now(), vec![])
+        .await
+        .unwrap();
+    let stop_bob = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/web/timers/{}/stop", running.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_bob}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_bob.status(), StatusCode::FORBIDDEN);
+}

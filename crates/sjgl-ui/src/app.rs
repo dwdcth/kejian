@@ -1,0 +1,1283 @@
+//! `SjglApp` 主壳层：CPUI 0.4.3 纯两栏工作台（D6）。
+//!
+//! 生命周期与平台红线：
+//! - 默认原生标题栏 `decorations(true)`，严禁自绘 macOS 右侧 `[−][□][×]`；
+//! - `APP_ID = "io.sjgl.desktop"` 在 `Options::app_id`、`Tray`、`GlobalShortcuts`、`SingleInstance` 严格一致；
+//! - Close-to-tray 严禁调用 `hide_window()`：在 `close_requested` 返回 `true` 关闭 `Window::MAIN` 保持驻留，
+//!   由托盘 / 热键 / 二开实例置 `reopen_main = true` 重开并聚焦；
+//! - `UiBus`、`Tray`、`GlobalShortcuts`、`Notifications`、`SingleInstance` 均在 `App::update` 懒初始化并 `.wake_with(app.waker())`；
+//! - `ui.file_dialog_result(...)` 在 `App::ui` 顶层每帧无条件轮询；
+//! - 绘制弹窗前记录 `modal_was_open`，任一弹窗打开时禁止 `Esc` 触发关闭/隐藏主窗。
+
+use std::sync::mpsc;
+
+use cpui::{
+    App, AppControl, Appearance, FileDialog, IconName, Key, Options, Sizing, Style,
+    ToastPosition, Tone, Ui, Window,
+};
+use cpui_desktop::{Acquired, Event as ShortcutEvent, SingleInstance, Tray, TrayEvent};
+
+use crate::bus::{AppMsg, ExportKind, ToastTone, UiBus, WorkerCmd};
+use crate::config::{self, UiSettings};
+use crate::hotkey::HotkeyManager;
+use crate::notify::Notifier;
+use crate::state::{
+    should_escape_hide_window, NoteVm, SettingsSubTab, Tab, TaskVm, TimelineRange,
+    WorkspaceSnapshot,
+};
+use crate::theme::{brand_logo, build_theme, divider_h, divider_v};
+use crate::views;
+use crate::worker;
+
+const DEFAULT_WIN: (f32, f32) = (1280.0, 800.0);
+const MIN_WIN: (f32, f32) = (980.0, 640.0);
+
+pub struct SjglApp {
+    // ── 平台与异步总线 ──
+    tx_msg: mpsc::Sender<AppMsg>,
+    rx_msg: mpsc::Receiver<AppMsg>,
+    bus: Option<UiBus>,
+    worker_tx: Option<mpsc::Sender<WorkerCmd>>,
+    instance: Option<SingleInstance>,
+    tray: Option<Tray>,
+    tray_tried: bool,
+    pub hotkeys: Option<HotkeyManager>,
+    notifier: Option<Notifier>,
+    headless_demo: bool,
+
+    // ── 窗口驻留状态机 ──
+    pub should_quit: bool,
+    reopen_main: bool,
+    reopen_token: Option<String>,
+    close_requested_by_esc: bool,
+
+    // ── 配置与导航 ──
+    pub settings: UiSettings,
+    pub active_tab: Tab,
+    pub right_panel_open: bool,
+    pub timeline_range: TimelineRange,
+    pub settings_sub_tab: SettingsSubTab,
+
+    // ── 视图业务快照与局部编辑草稿 ──
+    pub snap: WorkspaceSnapshot,
+    pub quick_capture_draft: String,
+    pub new_task_draft: String,
+    pub note_search: String,
+    pub note_body_draft: String,
+    pub ai_input_draft: String,
+    pub selected_task_id: Option<sjgl_core::Id>,
+    pub selected_note_id: Option<sjgl_core::Id>,
+    pub selected_conflict_id: Option<sjgl_core::Id>,
+    pub selected_report_idx: Option<usize>,
+
+    // ── 导入导出与提供商草稿 ──
+    pub import_kind_key: String,
+    pub import_dry_run: bool,
+    pub last_import_summary: Option<sjgl_import::ImportSummary>,
+    pending_export_kind: Option<ExportKind>,
+    pub provider_name_draft: String,
+    pub provider_url_draft: String,
+    pub provider_model_draft: String,
+    pub provider_key_draft: String,
+
+    // ── 一次性弹窗触发器与 Toast 队列 ──
+    pub show_conflict_modal: bool,
+    pub show_ai_confirm_modal: bool,
+    pub show_help_modal: bool,
+    pending_toasts: Vec<(ToastTone, String)>,
+}
+
+impl SjglApp {
+    /// 桌面运行构造器（启动后在 `App::update` 懒初始化工作线程与系统集成）。
+    pub fn new(settings: UiSettings, instance: Option<SingleInstance>) -> Self {
+        let (tx_msg, rx_msg) = mpsc::channel();
+        let snap = WorkspaceSnapshot::demo();
+        let first_note_id = snap.notes.first().map(|n| n.id);
+        let first_note_body = snap
+            .notes
+            .first()
+            .map(|n| n.body.clone())
+            .unwrap_or_default();
+        let first_task_id = snap.tasks.first().map(|t| t.id);
+        let first_conflict_id = snap.conflicts.first().map(|c| c.id);
+
+        Self {
+            tx_msg,
+            rx_msg,
+            bus: None,
+            worker_tx: None,
+            instance,
+            tray: None,
+            tray_tried: false,
+            hotkeys: None,
+            notifier: None,
+            headless_demo: false,
+
+            should_quit: false,
+            reopen_main: false,
+            reopen_token: None,
+            close_requested_by_esc: false,
+
+            settings,
+            active_tab: Tab::Timeline,
+            right_panel_open: true,
+            timeline_range: TimelineRange::Day,
+            settings_sub_tab: SettingsSubTab::ImportExport,
+
+            snap,
+            quick_capture_draft: String::new(),
+            new_task_draft: String::new(),
+            note_search: String::new(),
+            note_body_draft: first_note_body,
+            ai_input_draft: String::new(),
+            selected_task_id: first_task_id,
+            selected_note_id: first_note_id,
+            selected_conflict_id: first_conflict_id,
+            selected_report_idx: Some(0),
+
+            import_kind_key: "pagico3".into(),
+            import_dry_run: true,
+            last_import_summary: None,
+            pending_export_kind: None,
+            provider_name_draft: String::new(),
+            provider_url_draft: String::new(),
+            provider_model_draft: String::new(),
+            provider_key_draft: String::new(),
+
+            show_conflict_modal: false,
+            show_ai_confirm_modal: false,
+            show_help_modal: false,
+            pending_toasts: Vec::new(),
+        }
+    }
+
+    /// 离屏视觉回归测试专用构造器（零 IO、零托盘、零 DB）。
+    pub fn for_demo(tab: Tab, dark: bool) -> Self {
+        let mut settings = UiSettings::default();
+        settings.dark_mode = dark;
+        let mut app = Self::new(settings, None);
+        app.headless_demo = true;
+        app.active_tab = tab;
+        app
+    }
+
+    /// 供 `main.rs` 构造主窗口选项（严格保持原生 `decorations(true)`）。
+    pub fn main_window_options(&self) -> Options {
+        let w = self.settings.window_w.clamp(MIN_WIN.0, 2560.0);
+        let h = self.settings.window_h.clamp(MIN_WIN.1, 1600.0);
+        let appearance = if self.settings.dark_mode {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        };
+        Options::new("sjgl · 时间追踪 / 自动排班 / 笔记")
+            .app_id(crate::APP_ID)
+            .size(w.max(DEFAULT_WIN.0 * 0.75), h.max(DEFAULT_WIN.1 * 0.75))
+            .min_size(MIN_WIN.0, MIN_WIN.1)
+            .decorations(true)
+            .appearance(appearance)
+            .themes(
+                build_theme(false, self.settings.accent_seed, self.settings.compact),
+                build_theme(true, self.settings.accent_seed, self.settings.compact),
+            )
+            .icon(crate::icon::window_bitmap(self.settings.accent_seed))
+    }
+
+    /// 测试或启动时尝试获取单实例锁。
+    pub fn acquire_single_instance() -> Option<SingleInstance> {
+        match SingleInstance::acquire(crate::APP_ID) {
+            Ok(Acquired::Held(inst)) => Some(inst),
+            Ok(Acquired::Forwarded) => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "单实例检测不可用，继续运行");
+                None
+            }
+        }
+    }
+
+    pub fn active_org(&self) -> Option<&crate::state::OrgVm> {
+        self.snap
+            .orgs
+            .iter()
+            .find(|o| o.id == self.snap.active_org_id)
+            .or_else(|| self.snap.orgs.first())
+    }
+
+    pub fn push_toast(&mut self, tone: ToastTone, text: impl Into<String>) {
+        self.pending_toasts.push((tone, text.into()));
+    }
+
+    pub fn persist_settings(&mut self) {
+        if self.headless_demo {
+            return;
+        }
+        let path = UiSettings::default_path();
+        if let Err(e) = self.settings.save_to(&path) {
+            self.push_toast(ToastTone::Danger, e);
+        }
+    }
+
+    fn send_cmd(&mut self, cmd: WorkerCmd) {
+        if let Some(ref tx) = self.worker_tx {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    pub fn switch_org(&mut self, org_id: sjgl_core::Id) {
+        self.snap.active_org_id = org_id;
+        self.settings.active_org_id = Some(org_id);
+        self.persist_settings();
+        self.send_cmd(WorkerCmd::SwitchOrg(org_id));
+    }
+
+    pub fn submit_quick_capture(&mut self, raw: &str) {
+        let text = raw.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::QuickCapture(text));
+        } else {
+            self.push_toast(ToastTone::Success, format!("演示模式已录入：{text}"));
+        }
+    }
+
+    pub fn create_inbox_task(&mut self, title: &str) {
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateTask {
+                title: title.to_string(),
+                project_id: None,
+                estimate_minutes: None,
+            });
+        } else {
+            self.snap.tasks.insert(
+                0,
+                TaskVm {
+                    id: uuid::Uuid::new_v4(),
+                    title: title.to_string(),
+                    project_id: None,
+                    project_name: "收件箱".into(),
+                    status: sjgl_core::TaskStatus::Todo,
+                    priority: 500,
+                    estimate_minutes: 30,
+                    spent_minutes: 0,
+                    due_label: None,
+                    scheduled_label: None,
+                    schedule_pinned: false,
+                    overdue: false,
+                    today: true,
+                    tags: vec![],
+                    deps: vec![],
+                    linked_notes: vec![],
+                },
+            );
+            self.push_toast(ToastTone::Success, format!("已添加到收件箱：{title}"));
+        }
+    }
+
+    pub fn set_task_status(&mut self, task_id: sjgl_core::Id, status: sjgl_core::TaskStatus) {
+        if let Some(tk) = self.snap.tasks.iter_mut().find(|t| t.id == task_id) {
+            tk.status = status;
+            if status == sjgl_core::TaskStatus::Done || status == sjgl_core::TaskStatus::Dropped {
+                tk.overdue = false;
+            }
+        }
+        self.send_cmd(WorkerCmd::SetTaskStatus { task_id, status });
+    }
+
+    pub fn reschedule_task_tomorrow(&mut self, task_id: sjgl_core::Id) {
+        if let Some(tk) = self.snap.tasks.iter_mut().find(|t| t.id == task_id) {
+            tk.overdue = false;
+            tk.due_label = Some("明天".into());
+        }
+        self.send_cmd(WorkerCmd::RescheduleTaskTomorrow { task_id });
+        if self.worker_tx.is_none() {
+            self.push_toast(ToastTone::Info, "已将逾期任务改期至明天");
+        }
+    }
+
+    pub fn toggle_task_pin(&mut self, task_id: sjgl_core::Id) {
+        let mut next_label = None;
+        if let Some(tk) = self.snap.tasks.iter_mut().find(|t| t.id == task_id) {
+            tk.schedule_pinned = !tk.schedule_pinned;
+            next_label = Some(if tk.schedule_pinned { "锁定" } else { "解锁" });
+        }
+        self.send_cmd(WorkerCmd::ToggleTaskPin { task_id });
+        if self.worker_tx.is_none()
+            && let Some(state) = next_label
+        {
+            self.push_toast(ToastTone::Info, format!("任务排班已{state}"));
+        }
+    }
+
+    pub fn start_quick_timer(&mut self, title: &str) {
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::StartTimer {
+                title: title.to_string(),
+                project_id: None,
+                task_id: None,
+            });
+        } else {
+            self.snap.running_timers.push(crate::state::RunningTimerVm {
+                id: uuid::Uuid::new_v4(),
+                title: title.to_string(),
+                project: "当前工作区".into(),
+                elapsed_secs: 0,
+                started_hhmm: "15:10".into(),
+                color: self.settings.accent_seed,
+            });
+            self.push_toast(ToastTone::Success, format!("计时已开始：{title}"));
+        }
+    }
+
+    pub fn start_task_timer(&mut self, tk: &TaskVm) {
+        self.send_cmd(WorkerCmd::StartTimer {
+            title: tk.title.clone(),
+            project_id: tk.project_id,
+            task_id: Some(tk.id),
+        });
+        if self.worker_tx.is_none() {
+            self.start_quick_timer(&tk.title);
+        }
+    }
+
+    pub fn start_note_timer(&mut self, note: &NoteVm) {
+        let title = format!("笔记：{}", note.title);
+        self.send_cmd(WorkerCmd::StartTimer {
+            title: title.clone(),
+            project_id: note.project_id,
+            task_id: note.task_id,
+        });
+        if self.worker_tx.is_none() {
+            self.start_quick_timer(&title);
+        }
+    }
+
+    pub fn stop_timer(&mut self, entry_id: sjgl_core::Id) {
+        self.snap.running_timers.retain(|t| t.id != entry_id);
+        self.send_cmd(WorkerCmd::StopTimer(entry_id));
+    }
+
+    pub fn stop_all_timers(&mut self) {
+        self.snap.running_timers.clear();
+        self.send_cmd(WorkerCmd::StopAllTimers);
+        self.push_toast(ToastTone::Info, "已停止全部运行中计时器");
+    }
+
+    pub fn select_note(&mut self, note_id: sjgl_core::Id) {
+        self.selected_note_id = Some(note_id);
+        if let Some(n) = self.snap.notes.iter().find(|x| x.id == note_id) {
+            self.note_body_draft = n.body.clone();
+        }
+    }
+
+    pub fn create_quick_note(&mut self) {
+        let title = format!("新笔记 {}", self.snap.notes.len() + 1);
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateNote {
+                title,
+                project_id: None,
+            });
+        } else {
+            let id = uuid::Uuid::new_v4();
+            let body = format!("# {title}\n\n- [ ] 待办任务 +项目 30m\n");
+            self.snap.notes.insert(
+                0,
+                NoteVm {
+                    id,
+                    title,
+                    visibility: "org".into(),
+                    body: body.clone(),
+                    project_id: None,
+                    project_name: None,
+                    task_id: None,
+                    pinned: false,
+                    archived: false,
+                    auto_extract_tasks: true,
+                    tags: vec![],
+                    updated_label: "刚刚".into(),
+                    outline: vec![],
+                    backlinks: vec![],
+                    revisions: vec![],
+                },
+            );
+            self.selected_note_id = Some(id);
+            self.note_body_draft = body;
+        }
+    }
+
+    pub fn save_active_note(&mut self) {
+        let Some(note_id) = self.selected_note_id else {
+            return;
+        };
+        let auto_extract = self
+            .snap
+            .notes
+            .iter()
+            .find(|n| n.id == note_id)
+            .map(|n| n.auto_extract_tasks)
+            .unwrap_or(true);
+        let body = self.note_body_draft.clone();
+        if let Some(n) = self.snap.notes.iter_mut().find(|n| n.id == note_id) {
+            n.body = body.clone();
+            n.updated_label = "刚刚".into();
+        }
+        self.send_cmd(WorkerCmd::SaveNote {
+            note_id,
+            body,
+            auto_extract,
+        });
+        if self.worker_tx.is_none() {
+            self.push_toast(ToastTone::Success, "笔记已保存（D13 锚点演示同步完成）");
+        }
+    }
+
+    pub fn set_note_auto_extract(&mut self, note_id: sjgl_core::Id, enabled: bool) {
+        if let Some(n) = self.snap.notes.iter_mut().find(|n| n.id == note_id) {
+            n.auto_extract_tasks = enabled;
+        }
+        self.send_cmd(WorkerCmd::SetNoteAutoExtract { note_id, enabled });
+        if self.worker_tx.is_none() {
+            self.push_toast(
+                ToastTone::Info,
+                if enabled {
+                    "已开启本笔记 D13 自动提取"
+                } else {
+                    "已关闭本笔记 D13 自动提取"
+                },
+            );
+        }
+    }
+
+    pub fn toggle_draft_task_line(&mut self, line_no: usize, done: bool) {
+        let mut lines: Vec<String> = self.note_body_draft.lines().map(str::to_string).collect();
+        if let Some(line) = lines.get_mut(line_no) {
+            if done {
+                *line = line.replacen("[ ]", "[x]", 1);
+            } else {
+                *line = line.replacen("[x]", "[ ]", 1).replacen("[X]", "[ ]", 1);
+            }
+            self.note_body_draft = lines.join("\n");
+        }
+    }
+
+    pub fn preview_schedule(&mut self) {
+        self.send_cmd(WorkerCmd::PreviewSchedule);
+        if self.worker_tx.is_none() {
+            self.push_toast(ToastTone::Info, "排班预览已刷新（保留锁定块）");
+        }
+    }
+
+    pub fn apply_schedule(&mut self) {
+        self.send_cmd(WorkerCmd::ApplySchedule);
+        if self.worker_tx.is_none() {
+            self.push_toast(ToastTone::Success, "排班预览已应用");
+        }
+    }
+
+    pub fn sync_now(&mut self) {
+        self.persist_settings();
+        let url = self.settings.remote_url.clone();
+        let tok = self.settings.remote_token.clone();
+        self.send_cmd(WorkerCmd::SyncNow {
+            remote_url: url,
+            token: tok,
+        });
+        if self.worker_tx.is_none() {
+            self.push_toast(ToastTone::Info, "演示模式：无后台同步连接");
+        }
+    }
+
+    pub fn resolve_conflict(&mut self, conflict_id: sjgl_core::Id, resolution: sjgl_core::Resolution) {
+        self.snap.conflicts.retain(|c| c.id != conflict_id);
+        if self.selected_conflict_id == Some(conflict_id) {
+            self.selected_conflict_id = self.snap.conflicts.first().map(|c| c.id);
+        }
+        self.send_cmd(WorkerCmd::ResolveConflict {
+            conflict_id,
+            resolution,
+        });
+        self.refresh_tray();
+    }
+
+    pub fn request_export_dialog(&mut self, kind: ExportKind) {
+        self.pending_export_kind = Some(kind);
+    }
+
+    pub fn start_import(&mut self) {
+        let Some(kind) = sjgl_import::ImportKind::parse(&self.import_kind_key) else {
+            self.push_toast(ToastTone::Danger, "未知的导入格式");
+            return;
+        };
+        let path_str = self.settings.import_source_path.trim().to_string();
+        if path_str.is_empty() {
+            self.push_toast(ToastTone::Warning, "请先选择导入文件或目录");
+            return;
+        }
+        self.send_cmd(WorkerCmd::RunImport {
+            kind,
+            path: std::path::PathBuf::from(path_str),
+            dry_run: self.import_dry_run,
+        });
+    }
+
+    pub fn update_timer_policy(&mut self, allow_multi: bool, allow_overlap: bool) {
+        if let Some(org) = self
+            .snap
+            .orgs
+            .iter_mut()
+            .find(|o| o.id == self.snap.active_org_id)
+        {
+            org.allow_multiple_running_timers = allow_multi;
+            org.allow_overlapping_entries = allow_overlap;
+        }
+        self.send_cmd(WorkerCmd::UpdateTimerPolicy {
+            allow_multiple: allow_multi,
+            allow_overlapping: allow_overlap,
+        });
+    }
+
+    pub fn save_tool_allowlist(&mut self) {
+        let allowed_tools: Vec<String> = self
+            .snap
+            .tool_allows
+            .iter()
+            .filter(|t| t.auto_allowed && t.risk == sjgl_core::RiskLevel::WriteLow)
+            .map(|t| t.name.clone())
+            .collect();
+        self.send_cmd(WorkerCmd::SaveToolAllowlist { allowed_tools });
+    }
+
+    pub fn send_ai_prompt(&mut self, prompt: &str) {
+        self.snap.ai_messages.push(crate::state::AiMessageVm {
+            id: uuid::Uuid::new_v4(),
+            role: "user".into(),
+            content: prompt.to_string(),
+            timestamp: "刚刚".into(),
+        });
+        let allow: Vec<String> = self
+            .snap
+            .tool_allows
+            .iter()
+            .filter(|t| t.auto_allowed && t.risk == sjgl_core::RiskLevel::WriteLow)
+            .map(|t| t.name.clone())
+            .collect();
+        self.send_cmd(WorkerCmd::SendAiMessage {
+            prompt: prompt.to_string(),
+            auto_allow_tools: allow,
+        });
+    }
+
+    pub fn confirm_selected_ai_actions(&mut self) {
+        let mut approved = Vec::new();
+        let mut rejected = Vec::new();
+        for a in &self.snap.ai_pending {
+            if a.checked {
+                approved.push(a.id);
+            } else {
+                rejected.push(a.id);
+            }
+        }
+        let n = approved.len();
+        self.snap.ai_pending.clear();
+        self.send_cmd(WorkerCmd::DecideAiActions {
+            approved_ids: approved,
+            rejected_ids: rejected,
+        });
+        self.push_toast(ToastTone::Success, format!("已提交执行 {n} 项 AI 变更"));
+    }
+
+    pub fn reject_all_ai_actions(&mut self) {
+        let rejected: Vec<_> = self.snap.ai_pending.iter().map(|a| a.id).collect();
+        self.snap.ai_pending.clear();
+        self.send_cmd(WorkerCmd::DecideAiActions {
+            approved_ids: vec![],
+            rejected_ids: rejected,
+        });
+        self.push_toast(ToastTone::Info, "已拒绝全部待确认 AI 写操作");
+    }
+
+    pub fn save_new_provider(&mut self) {
+        let name = self.provider_name_draft.trim().to_string();
+        let base_url = self.provider_url_draft.trim().to_string();
+        let model = self.provider_model_draft.trim().to_string();
+        if name.is_empty() || base_url.is_empty() || model.is_empty() {
+            self.push_toast(ToastTone::Warning, "请完整填写名称、Base URL 与模型名");
+            return;
+        }
+        let api_key = (!self.provider_key_draft.trim().is_empty())
+            .then(|| self.provider_key_draft.trim().to_string());
+        self.provider_name_draft.clear();
+        self.provider_url_draft.clear();
+        self.provider_model_draft.clear();
+        self.provider_key_draft.clear();
+        self.send_cmd(WorkerCmd::SaveProvider {
+            name,
+            base_url,
+            model,
+            api_key,
+            enabled: true,
+        });
+    }
+
+    pub fn apply_hotkey_setting(&mut self) {
+        if let Err(e) = crate::hotkey::validate(&self.settings.hotkey) {
+            self.push_toast(ToastTone::Danger, e);
+            return;
+        }
+        if let Some(ref mut mgr) = self.hotkeys {
+            mgr.rebind(&self.settings.hotkey);
+        }
+        self.refresh_tray();
+        self.push_toast(ToastTone::Success, format!("已更新全局热键：{}", self.settings.hotkey));
+    }
+
+    pub fn copy_to_clipboard(&mut self, text: &str, ok_msg: &str) {
+        match worker::copy_text(text) {
+            Ok(()) => self.push_toast(ToastTone::Success, ok_msg),
+            Err(e) => self.push_toast(ToastTone::Danger, e),
+        }
+    }
+
+    fn refresh_tray(&self) {
+        if let Some(ref tray) = self.tray {
+            crate::tray::refresh(
+                tray,
+                &self.settings.hotkey,
+                self.snap.running_timers.len(),
+                self.snap.conflicts.len(),
+            );
+        }
+    }
+
+    fn poll_file_dialogs_unconditionally(&mut self, ui: &mut Ui<'_>) {
+        // 若其他视图触发了导出请求，在本帧弹出对应原生文件对话框
+        if let Some(kind) = self.pending_export_kind.take() {
+            match kind {
+                ExportKind::SolidtimeZip => ui.show_file_dialog(
+                    "save_export_zip",
+                    FileDialog::save_file()
+                        .title("导出 Solidtime 兼容 ZIP")
+                        .file_name("sjgl-export.zip"),
+                ),
+                ExportKind::Csv => ui.show_file_dialog(
+                    "save_export_csv",
+                    FileDialog::save_file()
+                        .title("导出工时明细 CSV")
+                        .file_name("sjgl-time-entries.csv"),
+                ),
+                ExportKind::MdDir => ui.show_file_dialog(
+                    "pick_export_md_dir",
+                    FileDialog::open_folder().title("选择 Markdown 导出目录"),
+                ),
+                ExportKind::Proj => ui.show_file_dialog(
+                    "save_export_proj",
+                    FileDialog::save_file()
+                        .title("导出排班 .proj 文件")
+                        .file_name("sjgl-schedule.proj"),
+                ),
+            }
+        }
+
+        // 每帧顶层无条件轮询全部 FileDialog 结果（绝不嵌套在 if button 中！）
+        if let Some(paths) = ui.file_dialog_result("pick_import_file")
+            && let Some(p) = paths.first()
+        {
+            self.settings.import_source_path = p.to_string_lossy().into_owned();
+            self.settings.import_source_autofilled = true;
+            self.persist_settings();
+        }
+        if let Some(paths) = ui.file_dialog_result("pick_import_dir")
+            && let Some(p) = paths.first()
+        {
+            self.settings.import_source_path = p.to_string_lossy().into_owned();
+            self.settings.import_source_autofilled = true;
+            self.persist_settings();
+        }
+        if let Some(paths) = ui.file_dialog_result("save_export_zip")
+            && let Some(p) = paths.first().cloned()
+        {
+            self.send_cmd(WorkerCmd::RunExport {
+                kind: ExportKind::SolidtimeZip,
+                out_path: p,
+            });
+        }
+        if let Some(paths) = ui.file_dialog_result("save_export_csv")
+            && let Some(p) = paths.first().cloned()
+        {
+            self.send_cmd(WorkerCmd::RunExport {
+                kind: ExportKind::Csv,
+                out_path: p,
+            });
+        }
+        if let Some(paths) = ui.file_dialog_result("pick_export_md_dir")
+            && let Some(p) = paths.first().cloned()
+        {
+            self.send_cmd(WorkerCmd::RunExport {
+                kind: ExportKind::MdDir,
+                out_path: p,
+            });
+        }
+        if let Some(paths) = ui.file_dialog_result("save_export_proj")
+            && let Some(p) = paths.first().cloned()
+        {
+            self.send_cmd(WorkerCmd::RunExport {
+                kind: ExportKind::Proj,
+                out_path: p,
+            });
+        }
+    }
+
+    fn drain_toasts(&mut self, ui: &mut Ui<'_>) {
+        let toasts: Vec<_> = self.pending_toasts.drain(..).collect();
+        for (tone, text) in toasts {
+            match tone {
+                ToastTone::Info => {
+                    ui.toast(text);
+                }
+                ToastTone::Success => {
+                    ui.toast(text).success();
+                }
+                ToastTone::Warning => {
+                    ui.toast(text).warning();
+                }
+                ToastTone::Danger => {
+                    ui.toast(text).danger();
+                }
+            }
+        }
+    }
+
+    /// 渲染顶部紧凑 Header（D6：无左侧边栏；组织切换 + 8 Tab + Quick Capture + 运行中计时胶囊 + 冲突徽章 + 折叠右栏）。
+    fn render_header(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let surface = t.surface;
+        let border = t.border;
+        let accent = t.accent;
+        let danger = t.danger;
+        let success = t.success;
+
+        let org_opts: Vec<(sjgl_core::Id, String)> = self
+            .snap
+            .orgs
+            .iter()
+            .map(|o| (o.id, o.name.clone()))
+            .collect();
+        let mut org_sel = self.snap.active_org_id;
+        let mut switch_org_to = None;
+        let mut submitted_quick = false;
+        let mut stop_all = false;
+        let mut toggle_theme = false;
+        let mut jump_conflicts = false;
+
+        ui.column().w_fill().bg(surface).children(|ui| {
+            // 第一行：品牌 + 组织切换 + 快速录入 + 运行中计时胶囊 + 冲突徽章 + 主题/帮助/右栏开关
+            ui.row()
+                .w_fill()
+                .px(14)
+                .py(8)
+                .gap(8)
+                .items_center()
+                .justify_between()
+                .children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        brand_logo(ui, 26.0);
+                        ui.text("sjgl").text_size(16).font_bold();
+                        if !org_opts.is_empty()
+                            && ui.select(&mut org_sel, &org_opts).small().w(188).changed()
+                        {
+                            switch_org_to = Some(org_sel);
+                        }
+                    });
+
+                    // 全局自然语言快速录入框
+                    ui.row().w(Sizing::FILL).gap(6).items_center().children(|ui| {
+                        let resp = ui
+                            .text_input(&mut self.quick_capture_draft)
+                            .placeholder("快速录入：+项目 #tag 30m @今天 !周五 / @time 09:00-10:30 …")
+                            .icon(IconName::Zap)
+                            .small()
+                            .w_fill();
+                        if resp.submitted() {
+                            submitted_quick = true;
+                        }
+                        if ui
+                            .button("")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Help)
+                            .icon_only()
+                            .tooltip("Short Syntax 速查")
+                            .clicked()
+                        {
+                            self.show_help_modal = true;
+                        }
+                    });
+
+                    // 右侧状态胶囊组
+                    ui.row().gap(6).items_center().children(|ui| {
+                        let running_n = self.snap.running_timers.len();
+                        if running_n > 0 {
+                            if ui
+                                .button(format!("{running_n} ⏱ 停止"))
+                                .danger()
+                                .small()
+                                .tooltip("停止全部运行中计时器")
+                                .clicked()
+                            {
+                                stop_all = true;
+                            }
+                        } else {
+                            ui.badge("0 ⏱").tone(Tone::Neutral);
+                        }
+
+                        let conflict_n = self.snap.conflicts.len();
+                        if conflict_n > 0 {
+                            if ui
+                                .button(format!("⚠ {conflict_n} 冲突"))
+                                .outline()
+                                .small()
+                                .tooltip("跳转同步与冲突裁决器")
+                                .clicked()
+                            {
+                                jump_conflicts = true;
+                            }
+                            let _ = danger;
+                        } else {
+                            ui.badge("已同步").tone(Tone::Success);
+                            let _ = success;
+                        }
+
+                        if ui
+                            .button("")
+                            .ghost()
+                            .small()
+                            .icon(if self.settings.dark_mode {
+                                IconName::Sun
+                            } else {
+                                IconName::Moon
+                            })
+                            .icon_only()
+                            .tooltip("切换明/暗主题")
+                            .clicked()
+                        {
+                            toggle_theme = true;
+                        }
+                        if ui
+                            .button("")
+                            .ghost()
+                            .small()
+                            .icon(if self.right_panel_open {
+                                IconName::PanelRight
+                            } else {
+                                IconName::PanelRightCollapsed
+                            })
+                            .icon_only()
+                            .tooltip("折叠/展开右侧上下文面板")
+                            .clicked()
+                        {
+                            self.right_panel_open = !self.right_panel_open;
+                        }
+                    });
+                });
+
+            divider_h(ui, border.alpha(0.6));
+
+            // 第二行：8 模块顶栏 Tab 条（每项包 ui.key）
+            ui.row()
+                .w_fill()
+                .px(14)
+                .py(5)
+                .gap(4)
+                .items_center()
+                .children(|ui| {
+                    for tab in Tab::ALL {
+                        let sel = self.active_tab == tab;
+                        ui.key(tab.label(), |ui| {
+                            let badge = match tab {
+                                Tab::SyncConflicts if !self.snap.conflicts.is_empty() => {
+                                    format!(" ({})", self.snap.conflicts.len())
+                                }
+                                Tab::Ai if !self.snap.ai_pending.is_empty() => {
+                                    format!(" ({})", self.snap.ai_pending.len())
+                                }
+                                Tab::Tasks => {
+                                    let inbox_n = self
+                                        .snap
+                                        .tasks
+                                        .iter()
+                                        .filter(|x| {
+                                            x.project_id.is_none()
+                                                && x.status != sjgl_core::TaskStatus::Done
+                                        })
+                                        .count();
+                                    if inbox_n > 0 {
+                                        format!(" ({inbox_n})")
+                                    } else {
+                                        String::new()
+                                    }
+                                }
+                                _ => String::new(),
+                            };
+                            let text = format!("{}{badge}", tab.label());
+                            let btn = ui.button(text);
+                            let clicked = if sel {
+                                btn.primary().small().clicked()
+                            } else {
+                                btn.ghost().small().clicked()
+                            };
+                            if clicked {
+                                self.active_tab = tab;
+                            }
+                        });
+                    }
+                    ui.spacer();
+                    ui.text(&self.snap.user_name).text_sm().muted();
+                    let _ = accent;
+                });
+
+            divider_h(ui, border);
+        });
+
+        if let Some(oid) = switch_org_to {
+            self.switch_org(oid);
+        }
+        if submitted_quick {
+            let raw = std::mem::take(&mut self.quick_capture_draft);
+            self.submit_quick_capture(&raw);
+        }
+        if stop_all {
+            self.stop_all_timers();
+        }
+        if jump_conflicts {
+            self.active_tab = Tab::SyncConflicts;
+        }
+        if toggle_theme {
+            self.settings.dark_mode = !self.settings.dark_mode;
+            self.persist_settings();
+        }
+    }
+
+    fn handle_app_msg(&mut self, msg: AppMsg) {
+        match msg {
+            AppMsg::SnapshotLoaded(snap) => {
+                let prev_note = self.selected_note_id;
+                let prev_task = self.selected_task_id;
+                let prev_conflict = self.selected_conflict_id;
+                self.snap = *snap;
+                // 应用一次性自动回填守卫（若 DB 有远端 URL 则首次填入）
+                if !self.snap.sync_status.remote_url.is_empty() {
+                    let mut dummy_auto = !self.settings.remote_url.is_empty();
+                    config::apply_autofill_guard(
+                        &mut self.settings.remote_url,
+                        &mut dummy_auto,
+                        &self.snap.sync_status.remote_url,
+                    );
+                }
+                if prev_note.is_none_or(|id| !self.snap.notes.iter().any(|n| n.id == id))
+                    && let Some(first) = self.snap.notes.first()
+                {
+                    self.selected_note_id = Some(first.id);
+                    self.note_body_draft = first.body.clone();
+                }
+                if prev_task.is_none_or(|id| !self.snap.tasks.iter().any(|t| t.id == id)) {
+                    self.selected_task_id = self.snap.tasks.first().map(|t| t.id);
+                }
+                if prev_conflict.is_none_or(|id| !self.snap.conflicts.iter().any(|c| c.id == id)) {
+                    self.selected_conflict_id = self.snap.conflicts.first().map(|c| c.id);
+                }
+                self.refresh_tray();
+            }
+            AppMsg::Toast { tone, text } => self.push_toast(tone, text),
+            AppMsg::ImportFinished(summary) => {
+                let msg = format!(
+                    "导入 [{}] 完成：项目 +{} 任务 +{} 工时 +{} 笔记 +{} 跳过 {}",
+                    summary.kind,
+                    summary.projects_created,
+                    summary.tasks_created,
+                    summary.time_entries_created,
+                    summary.notes_created,
+                    summary.skipped_existing
+                );
+                self.last_import_summary = Some(summary);
+                self.push_toast(ToastTone::Success, msg);
+            }
+            AppMsg::ExportFinished { path, summary } => {
+                self.push_toast(ToastTone::Success, format!("{summary} → {path}"));
+            }
+            AppMsg::SyncFinished { message, ok } => {
+                self.push_toast(
+                    if ok { ToastTone::Success } else { ToastTone::Danger },
+                    message.clone(),
+                );
+                if let Some(ref n) = self.notifier {
+                    n.send("sync", "sjgl 同步结果", &message);
+                }
+            }
+            AppMsg::ConflictResolved(_id) => {
+                self.refresh_tray();
+            }
+            AppMsg::NoteSaved {
+                note_id,
+                new_body,
+                created_count,
+            } => {
+                if self.selected_note_id == Some(note_id) {
+                    self.note_body_draft = new_body;
+                }
+                self.push_toast(
+                    ToastTone::Success,
+                    format!("笔记已保存（D13 新同步 {created_count} 项实体）"),
+                );
+            }
+            AppMsg::AiReply { text } => {
+                self.snap.ai_messages.push(crate::state::AiMessageVm {
+                    id: uuid::Uuid::new_v4(),
+                    role: "assistant".into(),
+                    content: text,
+                    timestamp: "刚刚".into(),
+                });
+            }
+            AppMsg::Error(err) => {
+                self.push_toast(ToastTone::Danger, err);
+            }
+        }
+    }
+}
+
+impl App for SjglApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        // 每帧同步明暗主题与紧凑密度
+        let theme = build_theme(
+            self.settings.dark_mode,
+            self.settings.accent_seed,
+            self.settings.compact,
+        );
+        ui.set_theme(theme);
+        ui.set_toast_position(ToastPosition::BottomRight);
+
+        // 无条件轮询原生文件对话框回调（红线：严禁嵌套在按钮 if 分支内！）
+        self.poll_file_dialogs_unconditionally(ui);
+
+        // 排空后台推送的 Toast 队列
+        self.drain_toasts(ui);
+
+        // 绘制弹窗前捕获是否有弹窗打开，防止 Esc 顺带隐藏主窗！
+        let modal_was_open = views::modals::any_open(ui);
+
+        let t = ui.theme();
+        let bg = t.background;
+        let surface = t.surface;
+        let border = t.border;
+
+        // 纯两栏式工作台壳层（D6：顶栏 + 左主工作区 + 右侧可折叠上下文面板，无永久左侧边栏）
+        ui.column().fill().bg(bg).children(|ui| {
+            self.render_header(ui);
+
+            ui.row().fill().children(|ui| {
+                // 主工作区
+                ui.scroll().fill().children(|ui| {
+                    ui.column().w_fill().p(16).gap(12).children(|ui| match self.active_tab {
+                        Tab::Timeline => views::timeline::render_main(self, ui),
+                        Tab::Tasks => views::tasks::render_main(self, ui),
+                        Tab::Schedule => views::schedule::render_main(self, ui),
+                        Tab::Notes => views::notes::render_main(self, ui),
+                        Tab::Reports => views::reports::render_main(self, ui),
+                        Tab::Ai => views::ai::render_main(self, ui),
+                        Tab::SyncConflicts => views::sync_conflicts::render_main(self, ui),
+                        Tab::Settings => views::settings::render_main(self, ui),
+                    });
+                });
+
+                // 右侧可折叠上下文面板
+                if self.right_panel_open {
+                    divider_v(ui, border);
+                    ui.container(Style::column().w(332).h_fill().bg(surface))
+                        .children(|ui| {
+                            ui.scroll().fill().children(|ui| {
+                                ui.column().w_fill().p(14).gap(10).children(|ui| {
+                                    match self.active_tab {
+                                        Tab::Timeline => views::timeline::render_right(self, ui),
+                                        Tab::Tasks => views::tasks::render_right(self, ui),
+                                        Tab::Schedule => views::schedule::render_right(self, ui),
+                                        Tab::Notes => views::notes::render_right(self, ui),
+                                        Tab::Reports => views::reports::render_right(self, ui),
+                                        Tab::Ai => views::ai::render_right(self, ui),
+                                        Tab::SyncConflicts => {
+                                            views::sync_conflicts::render_right(self, ui)
+                                        }
+                                        Tab::Settings => views::settings::render_right(self, ui),
+                                    }
+                                });
+                            });
+                        });
+                }
+            });
+        });
+
+        // 统一收口渲染全部模态框
+        views::modals::render_all(self, ui);
+
+        // Esc 守卫：仅当弹窗在绘制前后均未打开时，才允许 Esc 触发关闭主窗至托盘
+        let modal_is_open = views::modals::any_open(ui);
+        let esc_pressed = ui.key_pressed(Key::Escape);
+        if should_escape_hide_window(modal_was_open, modal_is_open, esc_pressed)
+            && !self.headless_demo
+            && self.settings.close_to_tray
+            && self.tray.is_some()
+        {
+            self.close_requested_by_esc = true;
+            ui.waker().wake();
+        }
+    }
+
+    fn close_requested(&mut self, window: Window) -> bool {
+        if window == Window::MAIN && self.settings.close_to_tray && !self.should_quit {
+            // Wayland 安全 close-to-tray：严禁 hide_window()，直接允许关闭 Window::MAIN 驻留托盘
+            return true;
+        }
+        if window == Window::MAIN {
+            self.should_quit = true;
+        }
+        true
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if self.headless_demo {
+            return;
+        }
+
+        let waker = app.waker();
+
+        // 懒初始化 UiBus + 后台 Tokio 工作线程
+        if self.bus.is_none() {
+            let bus = UiBus::new(self.tx_msg.clone(), waker.clone());
+            let worker_tx = worker::spawn_worker(bus.clone());
+            let _ = worker_tx.send(WorkerCmd::ConnectAndLoad {
+                database_url: self.settings.database_url(),
+                active_org_id: self.settings.active_org_id,
+            });
+            self.bus = Some(bus);
+            self.worker_tx = Some(worker_tx);
+        }
+
+        // 懒初始化 SingleInstance 唤醒
+        if let Some(ref inst) = self.instance {
+            inst.wake_with(waker.clone());
+            let acts: Vec<_> = inst.activations().collect();
+            if let Some(last) = acts.last() {
+                self.reopen_main = true;
+                self.reopen_token = last.activation_token().map(str::to_owned);
+            }
+        }
+
+        // 懒初始化系统托盘
+        if !self.tray_tried {
+            self.tray_tried = true;
+            if let Ok(tray) = crate::tray::create(
+                waker.clone(),
+                self.settings.accent_seed,
+                &self.settings.hotkey,
+                self.snap.running_timers.len(),
+                self.snap.conflicts.len(),
+            ) {
+                self.tray = Some(tray);
+            }
+        }
+
+        // 懒初始化全局热键
+        if self.hotkeys.is_none() {
+            self.hotkeys = Some(HotkeyManager::init(waker.clone(), &self.settings.hotkey));
+        }
+
+        // 懒初始化原生桌面通知
+        if self.notifier.is_none() {
+            self.notifier = Some(Notifier::init(waker, self.settings.notify_enabled));
+        }
+
+        // 消费后台消息
+        while let Ok(msg) = self.rx_msg.try_recv() {
+            self.handle_app_msg(msg);
+        }
+
+        // 消费托盘事件
+        let tray_events: Vec<TrayEvent> = self
+            .tray
+            .iter()
+            .flat_map(Tray::events)
+            .collect();
+        for ev in tray_events {
+            match ev {
+                TrayEvent::Clicked => {
+                    self.reopen_main = true;
+                }
+                TrayEvent::Menu(id) => match id.as_str() {
+                    crate::tray::ID_SHOW => {
+                        self.reopen_main = true;
+                    }
+                    crate::tray::ID_QUICK_CAPTURE => {
+                        self.reopen_main = true;
+                        self.active_tab = Tab::Tasks;
+                    }
+                    crate::tray::ID_STOP_ALL => self.stop_all_timers(),
+                    crate::tray::ID_SYNC_NOW => self.sync_now(),
+                    crate::tray::ID_CONFLICTS => {
+                        self.reopen_main = true;
+                        self.active_tab = Tab::SyncConflicts;
+                    }
+                    crate::tray::ID_QUIT => self.should_quit = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        // 消费全局热键事件
+        let hk_events = self
+            .hotkeys
+            .as_mut()
+            .map(HotkeyManager::poll_events)
+            .unwrap_or_default();
+        for ev in hk_events {
+            if matches!(ev, ShortcutEvent::Pressed(_)) {
+                self.reopen_main = true;
+                self.active_tab = Tab::Timeline;
+            }
+        }
+
+        // 消费通知点击事件
+        if let Some(ref n) = self.notifier {
+            for _key in n.drain_clicked() {
+                self.reopen_main = true;
+                self.active_tab = Tab::SyncConflicts;
+            }
+        }
+
+        // Esc 触发关闭主窗（托盘驻留模式，严禁 hide_window()；按需通过 reopen_main 重开）
+        if std::mem::take(&mut self.close_requested_by_esc) {
+            self.reopen_main = false;
+            if app.windows().contains(&Window::MAIN) {
+                app.close_window(Window::MAIN);
+            }
+        }
+
+        // 重开并聚焦主窗（Wayland 传递 activation token）
+        if std::mem::take(&mut self.reopen_main) {
+            let token = self.reopen_token.take();
+            if !app.windows().contains(&Window::MAIN) {
+                app.open_window(Window::MAIN, self.main_window_options());
+            }
+            app.focus_window_with_token(Window::MAIN, token.as_deref());
+        }
+
+        // 仅在显式退出，或无窗口且未驻留托盘时退出进程
+        let no_windows = app.windows().is_empty();
+        let tray_active = self.settings.close_to_tray && self.tray.is_some();
+        if self.should_quit || (no_windows && !tray_active) {
+            if let Some(tx) = self.worker_tx.take() {
+                let _ = tx.send(WorkerCmd::Shutdown);
+            }
+            app.quit();
+        }
+    }
+}

@@ -1,0 +1,90 @@
+//! `sjgl-import`：保留 solidtime 10 个导入器 + 新增 `pagico3` v3 SQLite /
+//! `quiet.md` 库 / `SiYuan` 笔记本导入器（dry-run 与幂等去重）。
+
+pub mod contracts;
+pub mod pagico3;
+pub mod quiet_md;
+pub mod siyuan;
+pub mod solidtime;
+mod util;
+pub mod zip_safe;
+
+use std::path::Path;
+
+use sea_orm::DatabaseConnection;
+use sjgl_core::{SjglError, SjglResult};
+
+pub use contracts::{ImportDescriptor, ImportKind, ImportOptions, ImportSummary};
+
+/// 从内存字节执行导入（适用于 HTTP 上传 CSV/ZIP）。
+pub async fn run_import_bytes(
+    db: &DatabaseConnection,
+    kind: ImportKind,
+    bytes: &[u8],
+    opts: &ImportOptions,
+) -> SjglResult<ImportSummary> {
+    match kind {
+        ImportKind::Solidtime
+        | ImportKind::TogglTimeEntries
+        | ImportKind::TogglDataImporter
+        | ImportKind::ClockifyTimeEntries
+        | ImportKind::ClockifyProjects
+        | ImportKind::HarvestProjects
+        | ImportKind::HarvestTimeEntries
+        | ImportKind::HarvestClients
+        | ImportKind::GenericProjects
+        | ImportKind::GenericTimeEntries => solidtime::import_bytes(db, kind, bytes, opts).await,
+        ImportKind::Pagico3 => pagico3::import_bytes(db, bytes, opts).await,
+        ImportKind::QuietMd => quiet_md::import_bytes(db, bytes, opts).await,
+        ImportKind::Siyuan => siyuan::import_bytes(db, bytes, opts).await,
+    }
+}
+
+/// 从本地文件或目录执行导入（适用于 CLI / 桌面端）。
+pub async fn run_import_path(
+    db: &DatabaseConnection,
+    kind: ImportKind,
+    path: &Path,
+    opts: &ImportOptions,
+) -> SjglResult<ImportSummary> {
+    match kind {
+        ImportKind::Solidtime
+        | ImportKind::TogglTimeEntries
+        | ImportKind::TogglDataImporter
+        | ImportKind::ClockifyTimeEntries
+        | ImportKind::ClockifyProjects
+        | ImportKind::HarvestProjects
+        | ImportKind::HarvestTimeEntries
+        | ImportKind::HarvestClients
+        | ImportKind::GenericProjects
+        | ImportKind::GenericTimeEntries => {
+            if !path.is_file() {
+                return Err(SjglError::BadRequest(format!(
+                    "导入路径不是文件：{}",
+                    path.display()
+                )));
+            }
+            let bytes = std::fs::read(path)?;
+            solidtime::import_bytes(db, kind, &bytes, opts).await
+        }
+        ImportKind::Pagico3 => pagico3::import_path(db, path, opts).await,
+        ImportKind::QuietMd => quiet_md::import_path(db, path, opts).await,
+        ImportKind::Siyuan => siyuan::import_path(db, path, opts).await,
+    }
+}
+
+/// 导出 Solidtime 兼容 ZIP（9 个实体 CSV + `meta.json`，共 10 个文件）。
+pub async fn export_solidtime_zip(
+    db: &DatabaseConnection,
+    organization_id: sjgl_core::Id,
+) -> SjglResult<Vec<u8>> {
+    solidtime::export_solidtime_zip(db, organization_id).await
+}
+
+/// 导出工时明细 CSV。
+pub async fn export_detailed_csv(
+    db: &DatabaseConnection,
+    organization_id: sjgl_core::Id,
+) -> SjglResult<String> {
+    solidtime::export_detailed_csv(db, organization_id).await
+}
