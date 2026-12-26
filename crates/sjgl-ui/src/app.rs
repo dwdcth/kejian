@@ -37,7 +37,7 @@ pub struct SjglApp {
     tx_msg: mpsc::Sender<AppMsg>,
     rx_msg: mpsc::Receiver<AppMsg>,
     bus: Option<UiBus>,
-    worker_tx: Option<mpsc::Sender<WorkerCmd>>,
+    worker_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkerCmd>>,
     instance: Option<SingleInstance>,
     tray: Option<Tray>,
     tray_tried: bool,

@@ -1591,9 +1591,23 @@ async fn tasks_update(
         am.assignee_id = Set(Some(a));
     }
     if let Some(p) = body.parent_id {
-        let repos = Repositories { db: &state.db };
         if p == id || repos.task_find_in_org(p, org_id).await?.is_none() {
             return Err(ApiError::bad_request("invalid parent_id in organization"));
+        }
+        let mut cur = Some(p);
+        let mut hops = 0usize;
+        while let Some(aid) = cur {
+            if hops >= 256 {
+                return Err(ApiError::bad_request("parent_id hierarchy too deep"));
+            }
+            if aid == id {
+                return Err(ApiError::bad_request("parent_id cycle detected"));
+            }
+            cur = repos
+                .task_find_in_org(aid, org_id)
+                .await?
+                .and_then(|t| t.parent_id);
+            hops += 1;
         }
         am.parent_id = Set(Some(p));
     }
@@ -3335,6 +3349,31 @@ async fn settings_update(
     if !matches!(body.scope.as_str(), "local" | "synced") {
         return Err(ApiError::bad_request("scope must be local or synced"));
     }
+    let key = body.key.trim();
+    if key.is_empty()
+        || key.len() > 128
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ApiError::bad_request("invalid setting key"));
+    }
+    if key == "ai.auto_allow_tools" {
+        let names: Vec<String> = serde_json::from_value(body.value.clone()).map_err(|_| {
+            ApiError::bad_request("ai.auto_allow_tools must be a JSON array of tool names")
+        })?;
+        let registry = sjgl_ai::ToolRegistry::with_default_tools();
+        for name in &names {
+            match registry.get(name) {
+                Some(tool) if tool.risk() == sjgl_core::RiskLevel::WriteLow => {}
+                _ => {
+                    return Err(ApiError::bad_request(format!(
+                        "ai.auto_allow_tools only permits existing WriteLow tools (rejected: {name})"
+                    )));
+                }
+            }
+        }
+    }
     let org_id = match body.organization_id {
         Some(oid) => oid,
         None => active_org_for_user(&state.db, &auth.user).await?.1.id,
@@ -3342,7 +3381,7 @@ async fn settings_update(
     require_org_perm(&state.db, auth.user.id, org_id, "organizations:update").await?;
     let now = Utc::now().naive_utc();
     let existing = settings::Entity::find()
-        .filter(settings::Column::Key.eq(body.key.trim()))
+        .filter(settings::Column::Key.eq(key))
         .filter(settings::Column::Scope.eq(&body.scope))
         .filter(settings::Column::OrganizationId.eq(org_id))
         .filter(settings::Column::DeletedAt.is_null())
@@ -3360,7 +3399,7 @@ async fn settings_update(
         None => {
             settings::ActiveModel {
                 id: Set(Uuid::new_v4()),
-                key: Set(body.key.trim().to_string()),
+                key: Set(key.to_string()),
                 scope: Set(body.scope),
                 organization_id: Set(Some(org_id)),
                 value_json: Set(body.value),

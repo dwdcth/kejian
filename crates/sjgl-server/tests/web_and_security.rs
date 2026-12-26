@@ -1288,3 +1288,123 @@ async fn rest_fk_validation_and_2fa_reauth() {
         .unwrap();
     assert_eq!(disable_ok.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn settings_allowlist_rejects_write_high_and_task_parent_cycle_rejected() {
+    let app_ctx = setup_app().await;
+    let (_, org, tok) =
+        create_user_with_token(&app_ctx.state.db, "GuardUser", "guard@example.com").await;
+    let backend = sjgl_core::backend::SjglBackend::new(app_ctx.state.db.clone(), "srv");
+    let task_a = backend
+        .create_task(org.id, "Parent A", None, None, Some(30), TaskStatus::Todo, 0, None, None)
+        .await
+        .unwrap();
+    let task_b = backend
+        .create_task(org.id, "Child B", None, None, Some(30), TaskStatus::Todo, 0, None, None)
+        .await
+        .unwrap();
+    let app = build_router(app_ctx.state.clone());
+
+    // 1. ai.auto_allow_tools 拒绝 WriteHigh 与不存在工具，拒绝非法 setting key
+    let long_key = "a".repeat(129);
+    for bad_key in ["", "bad key!", long_key.as_str()] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/settings")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "organization_id": org.id,
+                            "key": bad_key,
+                            "scope": "synced",
+                            "value": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "key={bad_key:?}");
+    }
+
+    let bad_allow = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "organization_id": org.id,
+                        "key": "ai.auto_allow_tools",
+                        "scope": "synced",
+                        "value": ["start_timer", "update_task"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_allow.status(), StatusCode::BAD_REQUEST);
+
+    let ok_allow = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "organization_id": org.id,
+                        "key": "ai.auto_allow_tools",
+                        "scope": "synced",
+                        "value": ["start_timer"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_allow.status(), StatusCode::OK);
+
+    // 2. tasks_update 拒绝 parent_id 形成环（B -> A，再设 A -> B → 400）
+    let set_b_parent = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/organizations/{}/tasks/{}", org.id, task_b.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "parent_id": task_a.id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_b_parent.status(), StatusCode::OK);
+
+    let cycle_resp = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/organizations/{}/tasks/{}", org.id, task_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "parent_id": task_b.id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cycle_resp.status(), StatusCode::BAD_REQUEST);
+}

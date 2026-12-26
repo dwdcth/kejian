@@ -1793,3 +1793,94 @@ async fn merge_resolution_cannot_overwrite_immutable_identity_fields() {
 fn stranger_id() -> Uuid {
     Uuid::new_v4()
 }
+
+#[tokio::test]
+async fn delete_conflict_rejects_merge_and_emits_delete_diff_field() {
+    let server = mem_db().await;
+    let bus = Arc::new(SyncEventBus::new());
+    let server_client = LoopbackClient::new(server.clone(), bus);
+    let org = Uuid::new_v4();
+    let user = Uuid::new_v4();
+    let task_id = Uuid::new_v4();
+
+    push_via_loopback(
+        &server_client,
+        req(
+            org,
+            DEV_B,
+            vec![make_change(
+                org,
+                "task",
+                task_id,
+                SyncOp::Upsert,
+                0,
+                json!({"title": "t", "status": "todo"}),
+                user,
+                DEV_B,
+            )],
+        ),
+    )
+    .await;
+    push_via_loopback(
+        &server_client,
+        req(
+            org,
+            DEV_B,
+            vec![make_change(
+                org,
+                "task",
+                task_id,
+                SyncOp::Upsert,
+                1,
+                json!({"title": "t", "status": "done"}),
+                user,
+                DEV_B,
+            )],
+        ),
+    )
+    .await;
+    let del_conflict = push_via_loopback(
+        &server_client,
+        req(
+            org,
+            DEV_A,
+            vec![make_change(
+                org,
+                "task",
+                task_id,
+                SyncOp::Delete,
+                1,
+                json!({}),
+                user,
+                DEV_A,
+            )],
+        ),
+    )
+    .await
+    .remove(0);
+    let payload = expect_conflict(&del_conflict).clone();
+
+    let diff = diff_for_ui(&server, payload.id).await.unwrap();
+    let first = diff.fields.first().expect("delete diff field should be prepended");
+    assert_eq!(first.field, "(delete)");
+    assert_eq!(first.kind, "delete");
+
+    let mut fields = Map::new();
+    fields.insert("status".into(), json!("merged"));
+    let err = resolve_conflict_scoped(
+        &server,
+        None,
+        payload.id,
+        org,
+        Resolution::Merge {
+            fields,
+            note_body: None,
+        },
+        Some(user),
+        DEV_A,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, SjglError::BadRequest(_)), "{err:?}");
+}

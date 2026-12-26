@@ -31,7 +31,10 @@ use crate::util::deterministic_id;
 use crate::zip_safe::{self, MAX_SINGLE_ENTRY_BYTES};
 
 static SY_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\(\(([A-Za-z0-9-]+)(?:\s+(?:"([^"\n]*)"|'([^'\n]*)'))?\)\)"#).unwrap()
+    Regex::new(
+        r#"\(\((?:(\d{14}-[a-z0-9]{7})(?:\s+(?:"([^"\n]*)"|'([^'\n]*)'))?|([A-Za-z0-9-]+)\s+(?:"([^"\n]*)"|'([^'\n]*)'))\)\)"#,
+    )
+    .unwrap()
 });
 
 struct RawSyDoc {
@@ -81,6 +84,22 @@ pub async fn import_path(
     }
     if path.is_file() {
         let bytes = read_bounded_file(path, MAX_SINGLE_ENTRY_BYTES)?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        if matches!(ext.as_deref(), Some("sy" | "md")) {
+            let mut summary = ImportSummary::new(ImportKind::Siyuan, opts.dry_run);
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            let key = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "note.md".to_string());
+            files.insert(key, bytes);
+            let prepared = build_notes_from_files(&files, opts.organization_id, &mut summary);
+            persist_notes(db, prepared, opts, &mut summary).await?;
+            return Ok(summary);
+        }
         return import_bytes(db, &bytes, opts).await;
     }
     if !path.is_dir() {
@@ -549,10 +568,15 @@ pub fn convert_markdown_refs_and_ial(text: &str, id_titles: &HashMap<String, Str
         let rewritten = rewrite_outside_code_spans(body, |segment| {
             SY_REF_RE
                 .replace_all(segment, |caps: &regex::Captures| {
-                    let target_id = caps.get(1).map_or("", |m| m.as_str());
+                    let target_id = caps
+                        .get(1)
+                        .or_else(|| caps.get(4))
+                        .map_or("", |m| m.as_str());
                     let anchor = caps
                         .get(2)
                         .or_else(|| caps.get(3))
+                        .or_else(|| caps.get(5))
+                        .or_else(|| caps.get(6))
                         .map(|m| m.as_str())
                         .filter(|s| !s.is_empty());
                     let label = anchor

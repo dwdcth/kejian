@@ -79,6 +79,7 @@ pub enum WorkerCmd {
         remote_url: String,
         token: String,
     },
+    RefreshSnapshot,
     ConfigureAutoSync {
         remote_url: String,
         token: String,

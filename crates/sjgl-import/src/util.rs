@@ -36,9 +36,18 @@ pub struct TempFileGuard {
 
 impl TempFileGuard {
     pub fn write_unique(prefix: &str, ext: &str, bytes: &[u8]) -> SjglResult<Self> {
+        use std::io::Write;
         let file_name = format!("{prefix}-{}.{ext}", Uuid::new_v4().simple());
         let path = std::env::temp_dir().join(file_name);
-        std::fs::write(&path, bytes)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
+        file.write_all(bytes)?;
         Ok(Self { path })
     }
 

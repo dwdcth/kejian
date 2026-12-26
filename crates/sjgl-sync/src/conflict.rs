@@ -306,6 +306,12 @@ async fn resolve_conflict_inner(
         Resolution::KeepLocal => (local_json, ConflictStatus::ResolvedLocal),
         Resolution::KeepRemote => (remote_json, ConflictStatus::ResolvedRemote),
         Resolution::Merge { fields, note_body } => {
+            if conflict_fields_of(&m).iter().any(|f| f == merge::DELETE_FIELD) {
+                let _ = txn.rollback().await;
+                return Err(SjglError::BadRequest(
+                    "删除冲突不支持字段合并，请选择保留本地或采用远端".into(),
+                ));
+            }
             let (mut merged, _remaining) =
                 merge::merge_payloads(&base, &local_json, &remote_json);
             if let Some(obj) = merged.as_object_mut() {
@@ -490,13 +496,28 @@ where
         });
     }
 
+    let conflict_fields = conflict_fields_of(&m);
+    if conflict_fields.iter().any(|f| f == merge::DELETE_FIELD) {
+        fields.insert(
+            0,
+            UiFieldDiff {
+                field: merge::DELETE_FIELD.to_owned(),
+                kind: "delete".to_owned(),
+                base,
+                local,
+                remote,
+                text_hunks: None,
+            },
+        );
+    }
+
     Ok(ConflictDiffUi {
         conflict_id: m.id,
         organization_id: m.organization_id,
         entity_type: m.entity_type.clone(),
         entity_id: m.entity_id,
         status: m.status.clone(),
-        conflict_fields: conflict_fields_of(&m),
+        conflict_fields,
         fields,
     })
 }

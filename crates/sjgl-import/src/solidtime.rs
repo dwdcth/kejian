@@ -101,12 +101,41 @@ fn slugify(s: &str) -> String {
         .collect()
 }
 
+fn local_to_utc(tz: Tz, n: NaiveDateTime) -> Option<NaiveDateTime> {
+    tz.from_local_datetime(&n)
+        .earliest()
+        .or_else(|| tz.from_local_datetime(&n).latest())
+        .map(|dt| dt.naive_utc())
+}
+
+fn parse_rate_cents(raw: &str) -> Option<i32> {
+    let start = raw.find(|c: char| c.is_ascii_digit())?;
+    let tail = &raw[start..];
+    let token: String = tail
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+        .collect();
+    if token.is_empty() {
+        return None;
+    }
+    let normalized = if token.contains('.') {
+        token.replace(',', "")
+    } else {
+        token.replace(',', ".")
+    };
+    let val = normalized.parse::<f64>().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    Some((val * 100.0).round() as i32)
+}
+
 fn parse_csv_dt(date: &str, time: Option<&str>, timezone: &str) -> Option<NaiveDateTime> {
     if let Some(time) = time {
         let dt = format!("{date} {time}");
         if let Ok(n) = NaiveDateTime::parse_from_str(&dt, "%Y-%m-%d %H:%M:%S") {
             let tz: Tz = timezone.parse().ok()?;
-            return Some(tz.from_local_datetime(&n).single()?.naive_utc());
+            return local_to_utc(tz, n);
         }
         // Clockify AM/PM: m/d/Y h:i[:s] A
         let parts: Vec<&str> = dt.split_whitespace().collect();
@@ -135,7 +164,7 @@ fn parse_csv_dt(date: &str, time: Option<&str>, timezone: &str) -> Option<NaiveD
                 let time = NaiveTime::from_hms_opt(hour24, minute, second)?;
                 let naive = date.and_time(time);
                 let tz: Tz = timezone.parse().ok()?;
-                return Some(tz.from_local_datetime(&naive).single()?.naive_utc());
+                return local_to_utc(tz, naive);
             }
         }
         return None;
@@ -895,8 +924,7 @@ async fn import_clockify_projects<C: sea_orm::ConnectionTrait>(
                 .as_deref()
                 .and_then(|k| table.get(row, k))
                 .filter(|v| !v.is_empty())
-                .and_then(|v| v.parse::<f64>().ok())
-                .map(|v| (v * 100.0).round() as i32);
+                .and_then(parse_rate_cents);
             let estimated = table
                 .get(row, "Estimated (h)")
                 .and_then(|v| v.parse::<f64>().ok())
@@ -1310,14 +1338,16 @@ async fn import_harvest_time_entries<C: sea_orm::ConnectionTrait>(
         let hours: f64 = hours_field
             .parse()
             .map_err(|_| SjglError::BadRequest(format!("Hours (\"{hours_field}\") is invalid")))?;
+        if !hours.is_finite() || hours < 0.0 || hours > 24.0 * 366.0 {
+            return Err(SjglError::BadRequest(format!(
+                "Hours (\"{hours_field}\") is out of range"
+            )));
+        }
         let midnight = date
             .and_hms_opt(0, 0, 0)
             .ok_or_else(|| SjglError::BadRequest("invalid local time".into()))?;
-        let start = tz
-            .from_local_datetime(&midnight)
-            .single()
-            .ok_or_else(|| SjglError::BadRequest("invalid local time".into()))?
-            .naive_utc();
+        let start = local_to_utc(tz, midnight)
+            .ok_or_else(|| SjglError::BadRequest("invalid local time".into()))?;
         let end = start
             + Duration::hours(hours.floor() as i64)
             + Duration::minutes((hours.fract() * 60.0).round() as i64);

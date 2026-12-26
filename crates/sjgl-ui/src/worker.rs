@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use chrono::{NaiveDateTime, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
@@ -69,9 +70,10 @@ pub fn copy_text(text: &str) -> Result<(), String> {
         .map_err(|e| format!("写入剪贴板失败：{e}"))
 }
 
-/// 启动唯一后台 Tokio 运行时线程，返回命令发送端。
-pub fn spawn_worker(bus: UiBus) -> mpsc::Sender<WorkerCmd> {
-    let (tx, rx) = mpsc::channel::<WorkerCmd>();
+/// 启动唯一后台 Tokio 运行时线程，返回异步无界命令发送端。
+pub fn spawn_worker(bus: UiBus) -> tokio::sync::mpsc::UnboundedSender<WorkerCmd> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
+    let tx_loop = tx.clone();
     std::thread::Builder::new()
         .name("sjgl-ui-worker".into())
         .spawn(move || {
@@ -85,7 +87,7 @@ pub fn spawn_worker(bus: UiBus) -> mpsc::Sender<WorkerCmd> {
                     return;
                 }
             };
-            rt.block_on(worker_loop(rx, bus));
+            rt.block_on(worker_loop(rx, tx_loop, bus));
         })
         .expect("spawn sjgl-ui-worker thread");
     tx
@@ -105,6 +107,16 @@ struct WorkerState {
     member_id: Option<Id>,
     last_preview: Option<SchedulePreview>,
     auto_sync: Option<AutoSyncCfg>,
+    sync_in_flight: Arc<AtomicBool>,
+    worker_tx: tokio::sync::mpsc::UnboundedSender<WorkerCmd>,
+}
+
+struct ResetInFlight(Arc<AtomicBool>);
+
+impl Drop for ResetInFlight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 fn local_parse_context() -> ParseContext {
@@ -112,7 +124,11 @@ fn local_parse_context() -> ParseContext {
     ParseContext::new(local_now.date_naive(), Utc::now(), *local_now.offset())
 }
 
-async fn worker_loop(rx: mpsc::Receiver<WorkerCmd>, bus: UiBus) {
+async fn worker_loop(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<WorkerCmd>,
+    worker_tx: tokio::sync::mpsc::UnboundedSender<WorkerCmd>,
+    bus: UiBus,
+) {
     let mut state = WorkerState {
         backend: None,
         org_id: None,
@@ -120,17 +136,24 @@ async fn worker_loop(rx: mpsc::Receiver<WorkerCmd>, bus: UiBus) {
         member_id: None,
         last_preview: None,
         auto_sync: None,
+        sync_in_flight: Arc::new(AtomicBool::new(false)),
+        worker_tx,
     };
 
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Ok(cmd) => {
-                if let Err(e) = handle_cmd(&mut state, cmd, &bus).await {
-                    bus.send(AppMsg::Error(e.to_string()));
+        tokio::select! {
+            maybe_cmd = rx.recv() => match maybe_cmd {
+                Some(WorkerCmd::Shutdown) | None => break,
+                Some(cmd) => {
+                    if let Err(e) = handle_cmd(&mut state, cmd, &bus).await {
+                        bus.send(AppMsg::Error(e.to_string()));
+                    }
                 }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            },
+            _ = tick.tick() => {
                 let due = state.auto_sync.as_ref().and_then(|cfg| {
                     if cfg.interval_secs > 0
                         && !cfg.remote_url.trim().is_empty()
@@ -147,12 +170,7 @@ async fn worker_loop(rx: mpsc::Receiver<WorkerCmd>, bus: UiBus) {
                     if let Some(ref mut cfg) = state.auto_sync {
                         cfg.last_run = std::time::Instant::now();
                     }
-                    if let Err(e) = execute_sync_now(&state, remote_url, token, &bus).await {
-                        bus.send(AppMsg::SyncFinished {
-                            message: format!("自动同步失败：{e}"),
-                            ok: false,
-                        });
-                    }
+                    let _ = spawn_sync_task(&state, remote_url, token, &bus, true);
                 }
             }
         }
@@ -602,7 +620,12 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             reload_and_send(st, bus).await?;
         }
         WorkerCmd::SyncNow { remote_url, token } => {
-            execute_sync_now(st, remote_url, token, bus).await?;
+            spawn_sync_task(st, remote_url, token, bus, false)?;
+        }
+        WorkerCmd::RefreshSnapshot => {
+            if st.backend.is_some() {
+                reload_and_send(st, bus).await?;
+            }
         }
         WorkerCmd::ConfigureAutoSync {
             remote_url,
@@ -844,16 +867,62 @@ fn require_ctx(st: &WorkerState) -> SjglResult<(&SjglBackend, Id, Id, Id)> {
     }
 }
 
-async fn execute_sync_now(
+fn spawn_sync_task(
     st: &WorkerState,
     remote_url: String,
     token: String,
     bus: &UiBus,
+    is_auto: bool,
 ) -> SjglResult<()> {
     let (backend, org_id, user_id, _) = require_ctx(st)?;
     if remote_url.trim().is_empty() {
+        if is_auto {
+            return Ok(());
+        }
         return Err(SjglError::BadRequest("请先填写远端 Server URL".into()));
     }
+    if st
+        .sync_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        if !is_auto {
+            bus.toast(ToastTone::Info, "同步正在后台进行中，请稍候");
+        }
+        return Ok(());
+    }
+    let db = backend.db().clone();
+    let device_id = backend.device_id().to_string();
+    let bus_bg = bus.clone();
+    let worker_tx = st.worker_tx.clone();
+    let in_flight = Arc::clone(&st.sync_in_flight);
+    tokio::spawn(async move {
+        let _guard = ResetInFlight(in_flight);
+        match execute_sync_now(db, device_id, org_id, user_id, remote_url, token, &bus_bg).await {
+            Ok(()) => {
+                let _ = worker_tx.send(WorkerCmd::RefreshSnapshot);
+            }
+            Err(e) => {
+                let prefix = if is_auto { "自动同步失败：" } else { "同步失败：" };
+                bus_bg.send(AppMsg::SyncFinished {
+                    message: format!("{prefix}{e}"),
+                    ok: false,
+                });
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn execute_sync_now(
+    db: sea_orm::DatabaseConnection,
+    device_id: String,
+    org_id: Id,
+    user_id: Id,
+    remote_url: String,
+    token: String,
+    bus: &UiBus,
+) -> SjglResult<()> {
     let client_http = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(60))
@@ -892,16 +961,15 @@ async fn execute_sync_now(
     });
     let sync = HttpSyncClient::new(remote_url, token, transport.as_ref());
     let cursor = sync_state::Entity::find_by_id(org_id)
-        .one(backend.db())
+        .one(&db)
         .await?
         .map(|s| s.last_pulled_seq)
         .unwrap_or(0);
-    let dirty_changes =
-        collect_dirty_changes(backend.db(), org_id, user_id, backend.device_id()).await?;
+    let dirty_changes = collect_dirty_changes(&db, org_id, user_id, &device_id).await?;
     let mut pushed_count = 0usize;
     if !dirty_changes.is_empty() {
         let push_req = PushRequest {
-            device_id: backend.device_id().to_string(),
+            device_id: device_id.clone(),
             organization_id: org_id,
             changes: dirty_changes.clone(),
         };
@@ -911,9 +979,9 @@ async fn execute_sync_now(
                 && let Some(seq) = out.applied_seq
             {
                 let ver = out.new_version.unwrap_or(ch.version + 1);
-                mark_entity_synced(backend.db(), &ch.entity_type, ch.entity_id, seq, ver).await?;
+                mark_entity_synced(&db, &ch.entity_type, ch.entity_id, seq, ver).await?;
                 sjgl_sync::entities::upsert_snapshot(
-                    backend.db(),
+                    &db,
                     org_id,
                     &ch.entity_type,
                     ch.entity_id,
@@ -927,7 +995,7 @@ async fn execute_sync_now(
     }
     let pulled = sync.pull(org_id, cursor, 200, Some(user_id)).await?;
     let count = pulled.changes.len();
-    apply_pulled(backend.db(), org_id, &pulled, true, backend.device_id()).await?;
+    apply_pulled(&db, org_id, &pulled, true, &device_id).await?;
     bus.send(AppMsg::SyncFinished {
         message: format!(
             "同步完成：推送 {pushed_count} 条，拉取 {count} 条变更，游标 {}",
@@ -935,7 +1003,6 @@ async fn execute_sync_now(
         ),
         ok: true,
     });
-    reload_and_send(st, bus).await?;
     Ok(())
 }
 

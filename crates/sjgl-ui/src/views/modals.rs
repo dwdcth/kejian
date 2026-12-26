@@ -45,6 +45,10 @@ fn render_conflict_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let cid = app.snap.conflicts[idx].id;
     let title = app.snap.conflicts[idx].title.clone();
     let is_note = app.snap.conflicts[idx].is_note;
+    let is_delete_conflict = app.snap.conflicts[idx]
+        .fields
+        .iter()
+        .any(|f| f.field == "(delete)");
 
     let mut resolve_action: Option<(Id, Resolution)> = None;
     let mut close_now = false;
@@ -78,7 +82,12 @@ fn render_conflict_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
                     });
                 }
 
-                if is_note {
+                if is_delete_conflict {
+                    ui.alert("检测到删除冲突，不支持字段级合并；请选择“保留本地”或“采用远端”。")
+                        .warning();
+                }
+
+                if is_note && !is_delete_conflict {
                     ui.text("合并后笔记正文：").text_sm().font_semibold();
                     ui.textarea(&mut app.snap.conflicts[idx].merged_note_body)
                         .mono()
@@ -96,7 +105,15 @@ fn render_conflict_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
                     if ui.button("采用远端").outline().small().clicked() {
                         resolve_action = Some((cid, Resolution::KeepRemote));
                     }
-                    if ui.button("应用合并").primary().small().icon(IconName::Check).clicked() {
+                    if ui
+                        .button("应用合并")
+                        .primary()
+                        .small()
+                        .icon(IconName::Check)
+                        .disabled(is_delete_conflict)
+                        .clicked()
+                        && !is_delete_conflict
+                    {
                         let mut fields = serde_json::Map::new();
                         for f in &app.snap.conflicts[idx].fields {
                             let val_str = if f.pick_remote { &f.remote } else { &f.local };

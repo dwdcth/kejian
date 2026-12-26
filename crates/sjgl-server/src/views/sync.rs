@@ -96,9 +96,35 @@ pub fn render(ctx: &ShellCtx, data: &SyncData) -> (Html, Html) {
             String::new()
         };
 
+        let is_delete_conflict = diff.conflict_fields.iter().any(|f| f == "(delete)");
+
         let actions = if raw.status == "open" {
-            format!(
-                r#"<div class="stack-sm">
+            if is_delete_conflict {
+                let warn = crate::html::alert(
+                    "检测到删除冲突，不支持字段级合并；请选择“全部保留本地”或“全部采用远端”。",
+                    "warn",
+                )
+                .0;
+                format!(
+                    r#"<div class="stack-sm">
+  {warn}
+  <div class="form-row">
+    <form method="post" action="/web/sync/conflicts/{id}/resolve" class="inline-form">
+      <input type="hidden" name="kind" value="keep_local">
+      <button type="submit" class="btn btn-sm">全部保留本地</button>
+    </form>
+    <form method="post" action="/web/sync/conflicts/{id}/resolve" class="inline-form">
+      <input type="hidden" name="kind" value="keep_remote">
+      <button type="submit" class="btn btn-sm">全部采用远端</button>
+    </form>
+  </div>
+  <div class="table-wrap"><table class="data-table"><thead><tr><th>字段</th><th>Base</th><th>Local</th><th>Remote</th></tr></thead><tbody>{diff_rows}</tbody></table></div>
+</div>"#,
+                    id = esc(&raw.id.to_string()),
+                )
+            } else {
+                format!(
+                    r#"<div class="stack-sm">
   <div class="form-row">
     <form method="post" action="/web/sync/conflicts/{id}/resolve" class="inline-form">
       <input type="hidden" name="kind" value="keep_local">
@@ -116,8 +142,9 @@ pub fn render(ctx: &ShellCtx, data: &SyncData) -> (Html, Html) {
     <button type="submit" class="btn btn-primary btn-sm">应用合并结果</button>
   </form>
 </div>"#,
-                id = esc(&raw.id.to_string()),
-            )
+                    id = esc(&raw.id.to_string()),
+                )
+            }
         } else {
             format!(
                 "<p class=\"text-ok\">该冲突已裁决（{}）</p><div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>字段</th><th>Base</th><th>Local</th><th>Remote</th></tr></thead><tbody>{diff_rows}</tbody></table></div>",

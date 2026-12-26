@@ -619,8 +619,8 @@ async fn import_from_source<C: ConnectionTrait>(
                 let lag_minutes = parse_flex_i64(row_opt_str(&row, "lag_minutes").as_deref())
                     .unwrap_or(0) as i32;
                 let edge_key = format!(
-                    "{}:{}->{}:{}",
-                    pred_node.entity_type, pred_node.id, succ_node.entity_type, succ_node.id
+                    "{}:{}->{}:{}:{}",
+                    pred_node.entity_type, pred_node.id, succ_node.entity_type, succ_node.id, dep_type
                 );
                 let edge_id = deterministic_id(org, "pagico3:edge", &edge_key);
                 let now = Utc::now().naive_utc();

@@ -64,7 +64,18 @@ pub async fn run_import_path(
                     path.display()
                 )));
             }
-            let bytes = std::fs::read(path)?;
+            const MAX_IMPORT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+            use std::io::Read;
+            let file = std::fs::File::open(path)?;
+            let mut bytes = Vec::new();
+            file.take(MAX_IMPORT_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_IMPORT_FILE_BYTES {
+                return Err(SjglError::BadRequest(format!(
+                    "导入文件超过 128 MiB 上限：{}",
+                    path.display()
+                )));
+            }
             solidtime::import_bytes(db, kind, &bytes, opts).await
         }
         ImportKind::Pagico3 => pagico3::import_path(db, path, opts).await,

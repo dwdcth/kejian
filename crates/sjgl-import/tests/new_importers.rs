@@ -636,3 +636,47 @@ async fn pagico3_soft_deleted_task_revives_on_reimport() {
         .unwrap();
     assert!(revived.deleted_at.is_none());
 }
+
+#[tokio::test]
+async fn siyuan_prose_parens_stay_literal_and_harvest_rejects_bad_hours() {
+    use sjgl_import::siyuan::convert_markdown_refs_and_ial;
+    use std::collections::HashMap;
+
+    let converted = convert_markdown_refs_and_ial(
+        r#"普通注释 ((word)) 保持原样，引用 ((20260101120000-abcdefg "Anchor")) 转双链。"#,
+        &HashMap::new(),
+    );
+    assert!(
+        converted.contains("((word))"),
+        "prose double-parens should stay literal: {converted}"
+    );
+    assert!(
+        converted.contains("[[Anchor]]"),
+        "block ref with anchor should convert: {converted}"
+    );
+
+    let backend = SjglBackend::connect_memory().await.unwrap();
+    let db = backend.db();
+    let (user, org) = backend
+        .bootstrap_local_user("HUser", "h-bad@example.com", "pw123456")
+        .await
+        .unwrap();
+    let opts = ImportOptions {
+        organization_id: org.id,
+        actor_user_id: user.id,
+        dry_run: false,
+    };
+
+    for bad_hours in ["-1.5", "NaN"] {
+        let csv = format!(
+            "Date,Client,Project,Project Code,Task,Notes,Hours,Billable?,Invoiced?,First Name,Last Name\n2026-01-01,C,P,PC,T,note,{bad_hours},Yes,No,A,B\n"
+        );
+        let err = run_import_bytes(db, ImportKind::HarvestTimeEntries, csv.as_bytes(), &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, sjgl_core::SjglError::BadRequest(_)),
+            "expected BadRequest for Hours={bad_hours}, got {err:?}"
+        );
+    }
+}
