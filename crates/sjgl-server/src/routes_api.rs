@@ -241,6 +241,11 @@ pub fn router() -> Router<ServerState> {
             get(notes_search),
         )
         .route(
+            "/api/v1/organizations/{org_id}/notes/images",
+            post(notes_upload_image)
+                .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
+        .route(
             "/api/v1/organizations/{org_id}/notes/{id}",
             get(notes_get).put(notes_update).delete(notes_delete),
         )
@@ -2962,6 +2967,25 @@ async fn notes_start_timer(
     Ok((
         StatusCode::CREATED,
         Json(json!({ "data": resources::time_entry_json(&entry) })),
+    ))
+}
+
+async fn notes_upload_image(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path(org_id): Path<Uuid>,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    let (url, mime) =
+        sjgl_notes::image_store::save_note_image(&state.storage, org_id, &body)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "url": url,
+            "mime": mime,
+            "bytes": body.len(),
+        })),
     ))
 }
 

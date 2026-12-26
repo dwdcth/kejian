@@ -1,0 +1,1156 @@
+//! 基于 `fdl_core::editor::core::Core` 的富文本块编辑器会话层。
+//!
+//! 职责边界：
+//! - 持有 `Core`、D13 行尾锚点旁表（`BlockId -> "^t_..."/"^e_..."`）、
+//!   变更版本号 `revision` 以及格式刷 `brush`；
+//! - `from_markdown` 在导入时递归剥离非代码块末尾的 D13 锚点（保留样式
+//!   `runs`），`to_markdown` 在导出时无损回附锚点并还原 `fdl_core` 对 `_`
+//!   的 Markdown 转义（`^t\_<8hex>` → `^t_<8hex>`），保证与 D13 指令解析
+//!   完全兼容且不改动 `upstream/`；
+//! - 封装块类型转换、行内样式、格式刷、表格增删行列、图片块、`@time`
+//!   工时块、斜杠菜单过滤与执行、UTF-8/字素安全光标与选区移动、
+//!   撤销/重做及剪贴板操作。
+
+use std::collections::{HashMap, HashSet};
+
+use fdl_core::editor::core::{
+    next_grapheme, next_word, prev_grapheme, prev_word, siblings_at, word_at, Brush, Core,
+    EditKind, Pos, Selection, TITLE,
+};
+use fdl_core::editor::table_ops::{CellSel, CellSelKind};
+use fdl_core::model::{Block, BlockId, BlockKind, ColorName, Document, Marks, RichText, Table, TableCell};
+
+use crate::engine;
+
+/// 富文本工具栏与斜杠菜单暴露的简化块类型。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RichBlockKind {
+    Paragraph,
+    Heading(u8),
+    Bullet,
+    Ordered,
+    Todo,
+    Quote,
+    Callout,
+    Code(String),
+    Divider,
+}
+
+/// 斜杠菜单（`/`）支持的命令。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlashCommand {
+    Paragraph,
+    Heading1,
+    Heading2,
+    Heading3,
+    Todo,
+    Bullet,
+    Ordered,
+    Quote,
+    Callout,
+    Code,
+    Table,
+    Divider,
+    TimeEntry,
+    Image,
+}
+
+/// 斜杠菜单的一项定义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlashItem {
+    pub cmd: SlashCommand,
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub keywords: &'static str,
+}
+
+const SLASH_ITEMS: &[SlashItem] = &[
+    SlashItem {
+        cmd: SlashCommand::Paragraph,
+        label: "正文",
+        shortcut: "",
+        keywords: "paragraph text p 正文 段落",
+    },
+    SlashItem {
+        cmd: SlashCommand::Heading1,
+        label: "一级标题",
+        shortcut: "# ",
+        keywords: "h1 heading1 title 标题 一级标题",
+    },
+    SlashItem {
+        cmd: SlashCommand::Heading2,
+        label: "二级标题",
+        shortcut: "## ",
+        keywords: "h2 heading2 标题 二级标题",
+    },
+    SlashItem {
+        cmd: SlashCommand::Heading3,
+        label: "三级标题",
+        shortcut: "### ",
+        keywords: "h3 heading3 标题 三级标题",
+    },
+    SlashItem {
+        cmd: SlashCommand::Todo,
+        label: "待办事项",
+        shortcut: "[] ",
+        keywords: "todo task checkbox check 待办 任务",
+    },
+    SlashItem {
+        cmd: SlashCommand::Bullet,
+        label: "无序列表",
+        shortcut: "- ",
+        keywords: "bullet ul list 无序 列表",
+    },
+    SlashItem {
+        cmd: SlashCommand::Ordered,
+        label: "有序列表",
+        shortcut: "1. ",
+        keywords: "ordered ol number list 有序 列表",
+    },
+    SlashItem {
+        cmd: SlashCommand::Quote,
+        label: "引用",
+        shortcut: "> ",
+        keywords: "quote blockquote 引用",
+    },
+    SlashItem {
+        cmd: SlashCommand::Callout,
+        label: "提示框",
+        shortcut: "",
+        keywords: "callout tip note info 提示",
+    },
+    SlashItem {
+        cmd: SlashCommand::Code,
+        label: "代码块",
+        shortcut: "```",
+        keywords: "code fence pre 代码 代码块",
+    },
+    SlashItem {
+        cmd: SlashCommand::Table,
+        label: "表格",
+        shortcut: "",
+        keywords: "table grid 表格",
+    },
+    SlashItem {
+        cmd: SlashCommand::Divider,
+        label: "分割线",
+        shortcut: "---",
+        keywords: "hr divider rule line 分割线 分隔线",
+    },
+    SlashItem {
+        cmd: SlashCommand::TimeEntry,
+        label: "工时记录",
+        shortcut: "@time",
+        keywords: "time worklog timer @time 工时",
+    },
+    SlashItem {
+        cmd: SlashCommand::Image,
+        label: "图片",
+        shortcut: "",
+        keywords: "img image picture photo 图片",
+    },
+];
+
+/// 按中英文标签、快捷前缀与关键词大小写不敏感过滤斜杠命令。
+pub fn slash_items(query: &str) -> Vec<SlashItem> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return SLASH_ITEMS.to_vec();
+    }
+    SLASH_ITEMS
+        .iter()
+        .copied()
+        .filter(|item| {
+            item.label.to_lowercase().contains(&q)
+                || item.shortcut.to_lowercase().contains(&q)
+                || item.keywords.to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// 剥离行尾 D13 锚点（与 `directives::strip_anchor` 规则严格一致）：
+/// 必须为行尾 `^t_<8hex>` 或 `^e_<8hex>`（小写 hex），且锚点位于行首
+/// 或前一个字符为空白。
+fn strip_trailing_anchor(s: &str) -> (&str, Option<String>) {
+    let t = s.trim_end();
+    let b = t.as_bytes();
+    let n = b.len();
+    if n >= 11
+        && b[n - 11] == b'^'
+        && (b[n - 10] == b't' || b[n - 10] == b'e')
+        && b[n - 9] == b'_'
+        && b[n - 8..]
+            .iter()
+            .all(|&x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x))
+    {
+        let before = &t[..n - 11];
+        if before.chars().next_back().is_none_or(char::is_whitespace) {
+            return (before, Some(t[n - 11..].to_string()));
+        }
+    }
+    (s, None)
+}
+
+/// 在围栏代码块之外还原 `fdl_core::markdown::export` 对 `_` 的转义，
+/// 仅恢复存在于 `attached` 旁表中的行尾 D13 锚点（`^t\_<8hex>` → `^t_<8hex>`）。
+fn unescape_attached_anchors(md: &str, attached: &HashSet<&str>) -> String {
+    if attached.is_empty() {
+        return md.to_string();
+    }
+    let outside: HashSet<usize> = crate::fence::lines_outside_fences(md)
+        .into_iter()
+        .map(|(idx, _)| idx)
+        .collect();
+    let mut lines: Vec<String> = md.split('\n').map(str::to_string).collect();
+    for (idx, line) in lines.iter_mut().enumerate() {
+        if !outside.contains(&idx) {
+            continue;
+        }
+        let trimmed = line.trim_end();
+        let b = trimmed.as_bytes();
+        let n = b.len();
+        // `^t\_` + 8 hex = 12 bytes
+        if n >= 12
+            && b[n - 12] == b'^'
+            && (b[n - 11] == b't' || b[n - 11] == b'e')
+            && b[n - 10] == b'\\'
+            && b[n - 9] == b'_'
+            && b[n - 8..]
+                .iter()
+                .all(|&x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x))
+        {
+            let before = &trimmed[..n - 12];
+            if !before.chars().next_back().is_none_or(char::is_whitespace) {
+                continue;
+            }
+            let kind = b[n - 11] as char;
+            let hex = &trimmed[n - 8..];
+            let candidate = format!("^{kind}_{hex}");
+            if attached.contains(candidate.as_str()) {
+                let tail = &line[trimmed.len()..];
+                *line = format!("{before}{candidate}{tail}");
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn default_callout_kind() -> BlockKind {
+    BlockKind::Callout {
+        emoji: "💡".into(),
+        bg: None,
+        border: None,
+        text_color: None,
+        md: Some("tip".into()),
+    }
+}
+
+fn looks_like_markdown_block(text: &str) -> bool {
+    if text.contains('\n') || text.contains('\r') {
+        return true;
+    }
+    let t = text.trim_start();
+    if t.starts_with("```")
+        || t.starts_with("~~~")
+        || t.starts_with("- ")
+        || t.starts_with("* ")
+        || t.starts_with("+ ")
+        || t.starts_with("> ")
+        || t.starts_with("---")
+        || t.starts_with("***")
+        || t.starts_with('|')
+    {
+        return true;
+    }
+    let hashes = t.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && t.as_bytes().get(hashes) == Some(&b' ') {
+        return true;
+    }
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && t[digits..].starts_with(". ")
+}
+
+/// 富文本块编辑会话（封装 `fdl_core::editor::core::Core` 与 D13 锚点旁表）。
+pub struct RichEditorSession {
+    core: Core,
+    anchors: HashMap<BlockId, String>,
+    revision: u64,
+    brush: Option<Brush>,
+}
+
+impl RichEditorSession {
+    /// 从 Markdown 文本创建编辑会话。
+    ///
+    /// 递归剥离所有非代码块末尾的 D13 锚点存入 `anchors` 旁表（保留样式
+    /// `runs`）；保证 `doc.blocks` 非空并将光标置于首个正文文本单元偏移 0。
+    pub fn from_markdown(md: &str, title: &str) -> Self {
+        let mut doc = engine::parse_markdown(md, title, None);
+        let mut anchors = HashMap::new();
+
+        fn strip_blocks(blocks: &mut [Block], anchors: &mut HashMap<BlockId, String>) {
+            for b in blocks {
+                if b.kind.has_text() && !matches!(b.kind, BlockKind::Code { .. }) {
+                    let (before, anchor) = strip_trailing_anchor(&b.text.text);
+                    if let Some(anchor) = anchor {
+                        let clean_end = before.trim_end().len();
+                        b.text = b.text.slice(0..clean_end);
+                        anchors.insert(b.id, anchor);
+                    }
+                }
+                strip_blocks(&mut b.children, anchors);
+                if let BlockKind::Table(t) = &mut b.kind {
+                    for cell in t.rows.iter_mut().flatten() {
+                        strip_blocks(&mut cell.blocks, anchors);
+                    }
+                }
+            }
+        }
+
+        strip_blocks(&mut doc.blocks, &mut anchors);
+        if doc.blocks.is_empty() {
+            doc.blocks.push(Block::text(""));
+        }
+
+        let mut core = Core::new(doc);
+        core.markdown = true;
+        core.typing.md_shortcuts = true;
+        let first_text = core
+            .units()
+            .into_iter()
+            .find(|u| u.text && u.id != TITLE)
+            .map(|u| u.id)
+            .unwrap_or_else(|| core.doc.blocks[0].id);
+        core.sel = Selection::caret(Pos::new(first_text, 0));
+
+        Self {
+            core,
+            anchors,
+            revision: 0,
+            brush: None,
+        }
+    }
+
+    /// 导出为 Markdown 文本，并将 `anchors` 旁表中的 D13 锚点无损回附到
+    /// 对应文本块末尾。
+    pub fn to_markdown(&self) -> String {
+        let mut doc = self.core.doc.clone();
+        let mut attached: HashSet<&str> = HashSet::new();
+
+        fn restore_anchors<'a>(
+            blocks: &mut [Block],
+            anchors: &'a HashMap<BlockId, String>,
+            attached: &mut HashSet<&'a str>,
+        ) {
+            for b in blocks {
+                if b.kind.has_text()
+                    && !matches!(b.kind, BlockKind::Code { .. })
+                    && let Some(anchor) = anchors.get(&b.id)
+                {
+                    let trimmed = b.text.text.trim_end();
+                    if !trimmed.ends_with(anchor.as_str()) {
+                        let sep = if b.text.text.is_empty()
+                            || b.text.text.ends_with(char::is_whitespace)
+                        {
+                            ""
+                        } else {
+                            " "
+                        };
+                        b.text.push(&format!("{sep}{anchor}"), Marks::default());
+                    }
+                    attached.insert(anchor.as_str());
+                }
+                restore_anchors(&mut b.children, anchors, attached);
+                if let BlockKind::Table(t) = &mut b.kind {
+                    for cell in t.rows.iter_mut().flatten() {
+                        restore_anchors(&mut cell.blocks, anchors, attached);
+                    }
+                }
+            }
+        }
+
+        restore_anchors(&mut doc.blocks, &self.anchors, &mut attached);
+        let rendered = engine::render_markdown(&doc);
+        unescape_attached_anchors(&rendered, &attached)
+    }
+
+    pub fn core(&self) -> &Core {
+        &self.core
+    }
+
+    pub fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    pub fn doc(&self) -> &Document {
+        &self.core.doc
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn anchor_of(&self, id: BlockId) -> Option<&str> {
+        self.anchors.get(&id).map(String::as_str)
+    }
+
+    /// 识别 `Bullet`/`Text` 块中以 `@time ` 开头的工时指令，返回 `(token, rest)`。
+    pub fn time_directive_of(&self, id: BlockId) -> Option<(String, String)> {
+        let b = self.core.block(id)?;
+        if !matches!(b.kind, BlockKind::Bullet | BlockKind::Text) {
+            return None;
+        }
+        let trimmed = b.text.text.trim();
+        let after = trimmed.strip_prefix("@time")?;
+        if !after.chars().next()?.is_whitespace() {
+            return None;
+        }
+        let payload = after.trim_start();
+        if payload.is_empty() {
+            return None;
+        }
+        match payload.find(char::is_whitespace) {
+            Some(i) => Some((
+                payload[..i].to_string(),
+                payload[i..].trim_start().to_string(),
+            )),
+            None => Some((payload.to_string(), String::new())),
+        }
+    }
+
+    pub fn current_block_id(&self) -> BlockId {
+        self.core.sel.head.block
+    }
+
+    pub fn active_marks(&self) -> Marks {
+        if let Some(m) = &self.core.pending_marks {
+            return m.clone();
+        }
+        let (s, e) = self.core.ordered();
+        if s == e {
+            return self
+                .core
+                .text_of(s.block)
+                .map(|t| t.marks_at(s.offset))
+                .unwrap_or_default();
+        }
+        if let Some(t) = self.core.text_of(s.block) {
+            let safe = t.text.floor_char_boundary(s.offset.min(t.len()));
+            let off = t.text[safe..]
+                .chars()
+                .next()
+                .map_or(safe, |c| safe + c.len_utf8());
+            return t.marks_at(off);
+        }
+        Marks::default()
+    }
+
+    pub fn active_block_kind(&self) -> Option<RichBlockKind> {
+        let id = self.current_block_id();
+        if id == TITLE {
+            return None;
+        }
+        let kind = self.core.kind_of(id)?;
+        if matches!(kind, BlockKind::Text)
+            && let Some(parent) = self.core.parent_of(id)
+        {
+            match parent.kind {
+                BlockKind::Callout { .. } => return Some(RichBlockKind::Callout),
+                BlockKind::Quote => return Some(RichBlockKind::Quote),
+                _ => {}
+            }
+        }
+        match kind {
+            BlockKind::Text => Some(RichBlockKind::Paragraph),
+            BlockKind::Heading { level, .. } => Some(RichBlockKind::Heading(*level)),
+            BlockKind::Bullet => Some(RichBlockKind::Bullet),
+            BlockKind::Ordered { .. } => Some(RichBlockKind::Ordered),
+            BlockKind::Todo { .. } => Some(RichBlockKind::Todo),
+            BlockKind::Quote => Some(RichBlockKind::Quote),
+            BlockKind::Callout { .. } => Some(RichBlockKind::Callout),
+            BlockKind::Code { lang, .. } => Some(RichBlockKind::Code(lang.clone())),
+            BlockKind::Divider => Some(RichBlockKind::Divider),
+            _ => None,
+        }
+    }
+
+    pub fn has_brush(&self) -> bool {
+        self.brush.is_some()
+    }
+
+    pub fn clear_brush(&mut self) {
+        self.brush = None;
+    }
+
+    pub fn in_table(&self) -> bool {
+        self.core.is_in_table(self.core.sel.head.block) || self.core.cell_sel.is_some()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.core.sel.is_collapsed() || self.core.in_block_mode() || self.core.cell_sel.is_some()
+    }
+
+    // ---- 文本与快捷键编辑 ----
+
+    pub fn insert_text(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.core.insert_text(s);
+        if s.contains(' ') {
+            self.core.markdown_block_shortcut();
+        }
+        if s.chars().any(|c| matches!(c, '*' | '`' | '~' | '_' | ' ')) {
+            self.core.markdown_inline_shortcut();
+        }
+        self.bump();
+    }
+
+    pub fn enter(&mut self) {
+        if !self.core.markdown_enter_shortcut() {
+            self.core.enter();
+        }
+        self.bump();
+    }
+
+    pub fn backspace(&mut self) {
+        self.core.backspace();
+        self.ensure_body_caret();
+        self.bump();
+    }
+
+    pub fn delete_forward(&mut self) {
+        self.core.delete_forward();
+        self.ensure_body_caret();
+        self.bump();
+    }
+
+    pub fn delete_word_back(&mut self) {
+        self.core.delete_word_back();
+        self.ensure_body_caret();
+        self.bump();
+    }
+
+    pub fn indent(&mut self) {
+        if self.in_table() {
+            self.core.cell_step(true);
+        } else {
+            self.core.indent();
+        }
+        self.bump();
+    }
+
+    pub fn outdent(&mut self) {
+        if self.in_table() {
+            self.core.cell_step(false);
+        } else {
+            self.core.outdent();
+        }
+        self.bump();
+    }
+
+    // ---- 行内样式与格式刷 ----
+
+    pub fn toggle_bold(&mut self) {
+        self.core.toggle_mark(|m| m.bold, |m, v| m.bold = v);
+        self.bump();
+    }
+
+    pub fn toggle_italic(&mut self) {
+        self.core.toggle_mark(|m| m.italic, |m, v| m.italic = v);
+        self.bump();
+    }
+
+    pub fn toggle_underline(&mut self) {
+        self.core.toggle_mark(|m| m.underline, |m, v| m.underline = v);
+        self.bump();
+    }
+
+    pub fn toggle_strike(&mut self) {
+        self.core.toggle_mark(|m| m.strike, |m, v| m.strike = v);
+        self.bump();
+    }
+
+    pub fn toggle_code(&mut self) {
+        self.core.toggle_mark(|m| m.code, |m, v| m.code = v);
+        self.bump();
+    }
+
+    fn apply_or_pending(&mut self, f: impl Fn(&mut Marks) + Copy) {
+        if self.core.sel.is_collapsed() && self.core.extra.iter().all(Selection::is_collapsed) {
+            let p = self.core.sel.head;
+            let mut m = self.core.pending_marks.take().unwrap_or_else(|| {
+                self.core
+                    .text_of(p.block)
+                    .map(|t| t.marks_at(p.offset))
+                    .unwrap_or_default()
+            });
+            f(&mut m);
+            self.core.pending_marks = Some(m);
+        } else {
+            self.core.apply_marks(f);
+        }
+        self.bump();
+    }
+
+    pub fn set_text_color(&mut self, color: Option<&str>) {
+        self.apply_or_pending(|m| m.text_color = color.map(|c| ColorName(c.to_string())));
+    }
+
+    pub fn set_bg_color(&mut self, color: Option<&str>) {
+        self.apply_or_pending(|m| m.bg_color = color.map(|c| ColorName(c.to_string())));
+    }
+
+    pub fn set_link(&mut self, url: Option<&str>) {
+        let url = url.map(str::trim).filter(|s| !s.is_empty());
+        self.apply_or_pending(|m| m.link = url.map(str::to_string));
+    }
+
+    /// 首次调用吸取当前格式并进入格式刷态（返回 `true`）；
+    /// 再次调用将格式刷应用到当前选区/词语/块并退出格式刷态（返回 `false`）。
+    pub fn pick_or_paint_format(&mut self) -> bool {
+        if let Some(brush) = self.brush.take() {
+            self.core.paint_format(&brush);
+            self.bump();
+            false
+        } else {
+            self.brush = self.core.pick_format();
+            self.brush.is_some()
+        }
+    }
+
+    // ---- 块转换与结构操作 ----
+
+    pub fn turn_current_into(&mut self, kind: RichBlockKind) {
+        let id = self.current_block_id();
+        self.turn_block_into(id, kind);
+    }
+
+    pub fn turn_block_into(&mut self, id: BlockId, kind: RichBlockKind) {
+        if id == TITLE {
+            return;
+        }
+        if matches!(kind, RichBlockKind::Divider) {
+            self.core.sel = Selection::caret(Pos::new(id, self.core.len_of(id)));
+            let div_id = self
+                .core
+                .insert_block(Block::new(BlockKind::Divider, RichText::default()));
+            let next_id = self.core.ensure_paragraph_after(div_id);
+            self.core.sel = Selection::caret(Pos::new(next_id, 0));
+            self.bump();
+            return;
+        }
+        let target_kind = match kind {
+            RichBlockKind::Paragraph => BlockKind::Text,
+            RichBlockKind::Heading(level) => BlockKind::Heading {
+                level: level.clamp(1, 6),
+                seq_auto: false,
+            },
+            RichBlockKind::Bullet => BlockKind::Bullet,
+            RichBlockKind::Ordered => BlockKind::Ordered { seq: None },
+            RichBlockKind::Todo => BlockKind::Todo { done: false },
+            RichBlockKind::Quote => BlockKind::Quote,
+            RichBlockKind::Callout => default_callout_kind(),
+            RichBlockKind::Code(lang) => BlockKind::code(lang),
+            RichBlockKind::Divider => BlockKind::Divider,
+        };
+        self.core.turn_into(&[id], target_kind);
+        self.bump();
+    }
+
+    pub fn toggle_todo(&mut self, id: BlockId) {
+        self.core.toggle_todo(id);
+        self.bump();
+    }
+
+    pub fn insert_table(&mut self, rows: usize, cols: usize) {
+        let rows = rows.max(2);
+        let cols = cols.max(2);
+        let table = Table {
+            col_widths: vec![Table::DEFAULT_WIDTH; cols],
+            header_rows: 1,
+            header_col: false,
+            caption: None,
+            rows: (0..rows)
+                .map(|_| (0..cols).map(|_| TableCell::empty()).collect())
+                .collect(),
+            nowrap: Vec::new(),
+        };
+        let table_id = self
+            .core
+            .insert_block(Block::new(BlockKind::Table(table), RichText::default()));
+        self.core.ensure_paragraph_after(table_id);
+        self.core.cell_sel = None;
+        self.core.block_sel = None;
+        self.core.caret_in_cell(table_id, 0, 0);
+        self.bump();
+    }
+
+    pub fn table_add_row(&mut self, below: bool) {
+        let Some((table_id, r, _c)) = self.core.cell_of(self.core.sel.head.block) else {
+            return;
+        };
+        let at = if below { r + 1 } else { r };
+        self.core.table_insert(table_id, false, at);
+        self.bump();
+    }
+
+    pub fn table_del_row(&mut self) {
+        let Some((table_id, r, _c)) = self.core.cell_of(self.core.sel.head.block) else {
+            return;
+        };
+        self.core.select_cells(CellSel {
+            table: table_id,
+            anchor: (r, 0),
+            head: (r, 0),
+            kind: CellSelKind::Rows,
+        });
+        self.core.table_delete_selected();
+        self.ensure_body_caret();
+        self.bump();
+    }
+
+    pub fn table_add_col(&mut self, right: bool) {
+        let Some((table_id, _r, c)) = self.core.cell_of(self.core.sel.head.block) else {
+            return;
+        };
+        let at = if right { c + 1 } else { c };
+        self.core.table_insert(table_id, true, at);
+        self.bump();
+    }
+
+    pub fn table_del_col(&mut self) {
+        let Some((table_id, _r, c)) = self.core.cell_of(self.core.sel.head.block) else {
+            return;
+        };
+        self.core.select_cells(CellSel {
+            table: table_id,
+            anchor: (0, c),
+            head: (0, c),
+            kind: CellSelKind::Cols,
+        });
+        self.core.table_delete_selected();
+        self.ensure_body_caret();
+        self.bump();
+    }
+
+    pub fn insert_image(&mut self, src: &str, caption: Option<&str>) {
+        let mut img = Block::new(
+            BlockKind::Image {
+                src_kind: "src".into(),
+                src: src.to_string(),
+                width: None,
+                height: None,
+                caption: caption.map(str::to_string),
+                crop: None,
+                share: None,
+            },
+            RichText::default(),
+        );
+        // `Align::Center` exports standard `![alt](src)` instead of `<img align="left">`.
+        img.align = fdl_core::model::Align::Center;
+        let img_id = self.core.insert_block(img);
+        let next_id = self.core.ensure_paragraph_after(img_id);
+        self.core.sel = Selection::caret(Pos::new(next_id, 0));
+        self.bump();
+    }
+
+    pub fn insert_time_directive(&mut self, span: &str, desc: &str) {
+        let span = span.trim();
+        let span = if span.is_empty() { "@30m" } else { span };
+        let desc = desc.trim();
+        let line = if desc.is_empty() {
+            format!("@time {span}")
+        } else {
+            format!("@time {span} {desc}")
+        };
+        let blk = Block::new(BlockKind::Bullet, RichText::plain(line));
+        let id = self.core.insert_block(blk);
+        self.core.caret_to_end_of(id);
+        self.bump();
+    }
+
+    pub fn move_block_up(&mut self, id: BlockId) -> bool {
+        let Some(path) = self.core.path(id) else {
+            return false;
+        };
+        let Some((siblings, idx)) = siblings_at(&self.core.doc.blocks, &path) else {
+            return false;
+        };
+        if idx == 0 {
+            return false;
+        }
+        let target = siblings[idx - 1].id;
+        self.core.move_block(id, target, false);
+        self.bump();
+        true
+    }
+
+    pub fn move_block_down(&mut self, id: BlockId) -> bool {
+        let Some(path) = self.core.path(id) else {
+            return false;
+        };
+        let Some((siblings, idx)) = siblings_at(&self.core.doc.blocks, &path) else {
+            return false;
+        };
+        if idx + 1 >= siblings.len() {
+            return false;
+        }
+        let target = siblings[idx + 1].id;
+        self.core.move_block(id, target, true);
+        self.bump();
+        true
+    }
+
+    pub fn delete_block(&mut self, id: BlockId) {
+        if id == TITLE {
+            return;
+        }
+        // 保留 `self.anchors` 中对应条目以便撤销时无损恢复锚点；导出仅遍历活文档。
+        self.core.delete_block(id);
+        self.ensure_body_caret();
+        self.bump();
+    }
+
+    pub fn duplicate_block(&mut self, id: BlockId) {
+        if id == TITLE {
+            return;
+        }
+        let Some(copy) = self.core.block(id).map(Block::fresh_ids) else {
+            return;
+        };
+        let new_id = copy.id;
+        self.core.checkpoint(EditKind::Other);
+        self.core.break_coalescing();
+        self.core.insert_after(id, copy);
+        self.core.caret_to_end_of(new_id);
+        self.bump();
+    }
+
+    pub fn insert_paragraph_below(&mut self, id: BlockId) {
+        let next_id = self.core.insert_paragraph_after(id);
+        self.core.sel = Selection::caret(Pos::new(next_id, 0));
+        self.bump();
+    }
+
+    // ---- 光标导航与选区（UTF-8 字素安全） ----
+
+    fn clamp_pos(&self, pos: Pos) -> Pos {
+        match self.core.text_of(pos.block) {
+            Some(t) => Pos::new(pos.block, t.text.floor_char_boundary(pos.offset.min(t.len()))),
+            None => Pos::new(pos.block, 0),
+        }
+    }
+
+    fn apply_head(&mut self, next: Pos, extend: bool) {
+        self.core.clear_block_sel();
+        self.core.cell_sel = None;
+        self.core.pending_marks = None;
+        let next = self.clamp_pos(next);
+        if extend {
+            self.core.sel.head = next;
+        } else {
+            self.core.sel = Selection::caret(next);
+        }
+    }
+
+    fn ensure_body_caret(&mut self) {
+        if self.core.doc.blocks.is_empty() {
+            self.core.doc.blocks.push(Block::text(""));
+        }
+        if self.core.sel.head.block == TITLE {
+            if let Some(u) = self.core.units().into_iter().find(|u| u.text && u.id != TITLE) {
+                self.core.sel = Selection::caret(Pos::new(u.id, 0));
+            }
+        }
+    }
+
+    pub fn set_caret(&mut self, pos: Pos) {
+        self.apply_head(pos, false);
+    }
+
+    pub fn extend_selection_to(&mut self, pos: Pos) {
+        self.apply_head(pos, true);
+    }
+
+    pub fn select_word_at(&mut self, pos: Pos) {
+        self.core.clear_block_sel();
+        self.core.cell_sel = None;
+        self.core.pending_marks = None;
+        if let Some(t) = self.core.text_of(pos.block) {
+            let off = t.text.floor_char_boundary(pos.offset.min(t.len()));
+            let range = word_at(&t.text, off);
+            self.core.sel = Selection {
+                anchor: Pos::new(pos.block, range.start),
+                head: Pos::new(pos.block, range.end),
+            };
+        } else {
+            self.core.sel = Selection::caret(Pos::new(pos.block, 0));
+        }
+    }
+
+    pub fn move_caret_left(&mut self, extend: bool) {
+        if !extend && !self.core.sel.is_collapsed() {
+            let start = self.core.ordered().0;
+            self.apply_head(start, false);
+            return;
+        }
+        let head = self.clamp_pos(self.core.sel.head);
+        if head.offset > 0
+            && let Some(t) = self.core.text_of(head.block)
+        {
+            let next_off = prev_grapheme(&t.text, head.offset);
+            self.apply_head(Pos::new(head.block, next_off), extend);
+            return;
+        }
+        let units: Vec<_> = self
+            .core
+            .units()
+            .into_iter()
+            .filter(|u| u.id != TITLE)
+            .collect();
+        if let Some(idx) = units.iter().position(|u| u.id == head.block)
+            && idx > 0
+        {
+            let cur_scope = units[idx].scope;
+            let prev = units[idx - 1];
+            if extend && prev.scope != cur_scope {
+                return;
+            }
+            let off = if prev.text {
+                self.core.len_of(prev.id)
+            } else {
+                0
+            };
+            self.apply_head(Pos::new(prev.id, off), extend);
+        }
+    }
+
+    pub fn move_caret_right(&mut self, extend: bool) {
+        if !extend && !self.core.sel.is_collapsed() {
+            let end = self.core.ordered().1;
+            self.apply_head(end, false);
+            return;
+        }
+        let head = self.clamp_pos(self.core.sel.head);
+        if let Some(t) = self.core.text_of(head.block)
+            && head.offset < t.len()
+        {
+            let next_off = next_grapheme(&t.text, head.offset);
+            self.apply_head(Pos::new(head.block, next_off), extend);
+            return;
+        }
+        let units: Vec<_> = self
+            .core
+            .units()
+            .into_iter()
+            .filter(|u| u.id != TITLE)
+            .collect();
+        if let Some(idx) = units.iter().position(|u| u.id == head.block)
+            && idx + 1 < units.len()
+        {
+            let cur_scope = units[idx].scope;
+            let next = units[idx + 1];
+            if extend && next.scope != cur_scope {
+                return;
+            }
+            self.apply_head(Pos::new(next.id, 0), extend);
+        }
+    }
+
+    pub fn move_word_left(&mut self, extend: bool) {
+        let head = self.clamp_pos(self.core.sel.head);
+        if head.offset > 0
+            && let Some(t) = self.core.text_of(head.block)
+        {
+            let next_off = prev_word(&t.text, head.offset);
+            self.apply_head(Pos::new(head.block, next_off), extend);
+            return;
+        }
+        self.move_caret_left(extend);
+    }
+
+    pub fn move_word_right(&mut self, extend: bool) {
+        let head = self.clamp_pos(self.core.sel.head);
+        if let Some(t) = self.core.text_of(head.block)
+            && head.offset < t.len()
+        {
+            let next_off = next_word(&t.text, head.offset);
+            self.apply_head(Pos::new(head.block, next_off), extend);
+            return;
+        }
+        self.move_caret_right(extend);
+    }
+
+    pub fn move_home(&mut self, extend: bool) {
+        let id = self.core.sel.head.block;
+        self.apply_head(Pos::new(id, 0), extend);
+    }
+
+    pub fn move_end(&mut self, extend: bool) {
+        let id = self.core.sel.head.block;
+        let len = self.core.len_of(id);
+        self.apply_head(Pos::new(id, len), extend);
+    }
+
+    pub fn select_all(&mut self) {
+        self.core.pending_marks = None;
+        self.core.select_all();
+    }
+
+    // ---- 撤销/重做与剪贴板 ----
+
+    pub fn undo(&mut self) -> bool {
+        let changed = self.core.undo();
+        if changed {
+            self.core.pending_marks = None;
+            self.ensure_body_caret();
+            self.bump();
+        }
+        changed
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let changed = self.core.redo();
+        if changed {
+            self.core.pending_marks = None;
+            self.ensure_body_caret();
+            self.bump();
+        }
+        changed
+    }
+
+    pub fn copy_selection(&self) -> Option<String> {
+        self.core.copied().map(|(text, _)| text)
+    }
+
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let copied = self.copy_selection()?;
+        if self.core.cell_sel.is_some() {
+            self.core.table_clear_cells();
+        } else if self.core.in_block_mode() {
+            self.core.delete_selected_blocks();
+        } else {
+            self.core.delete_selection();
+        }
+        self.ensure_body_caret();
+        self.bump();
+        Some(copied)
+    }
+
+    pub fn paste_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if looks_like_markdown_block(text) {
+            self.core.paste_markdown(text);
+        } else {
+            self.core.insert_text(text);
+        }
+        self.bump();
+    }
+
+    // ---- 斜杠菜单 ----
+
+    /// 若当前处于折叠光标且非代码块内、行首或空白后输入了 `/<query>`
+    /// （中间无空白且长度 <= 24 字符），返回 `(block_id, slash_byte_offset, query)`。
+    pub fn slash_query(&self) -> Option<(BlockId, usize, String)> {
+        if !self.core.sel.is_collapsed()
+            || self.core.in_block_mode()
+            || self.core.cell_sel.is_some()
+        {
+            return None;
+        }
+        let p = self.core.sel.head;
+        if p.block == TITLE || self.core.is_code(p.block) {
+            return None;
+        }
+        let t = self.core.text_of(p.block)?;
+        let end = t.text.floor_char_boundary(p.offset.min(t.len()));
+        let before = &t.text[..end];
+        let slash_at = before.rfind('/')?;
+        if !before[..slash_at]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace)
+        {
+            return None;
+        }
+        let query = &before[slash_at + 1..];
+        if query.chars().any(char::is_whitespace) || query.chars().count() > 24 {
+            return None;
+        }
+        Some((p.block, slash_at, query.to_string()))
+    }
+
+    /// 移除当前 `/query` 并执行对应斜杠命令。
+    ///
+    /// 对 `SlashCommand::Image` 仅移除 `/query` 并返回 `true`，提示上层打开图片选择器。
+    pub fn apply_slash_command(&mut self, cmd: SlashCommand) -> bool {
+        if let Some((bid, slash_at, _)) = self.slash_query() {
+            let end = self.core.sel.head.offset.min(self.core.len_of(bid));
+            self.core.replace_in_block(bid, slash_at..end, "");
+        }
+        match cmd {
+            SlashCommand::Image => {
+                self.bump();
+                true
+            }
+            SlashCommand::Paragraph => {
+                self.turn_current_into(RichBlockKind::Paragraph);
+                false
+            }
+            SlashCommand::Heading1 => {
+                self.turn_current_into(RichBlockKind::Heading(1));
+                false
+            }
+            SlashCommand::Heading2 => {
+                self.turn_current_into(RichBlockKind::Heading(2));
+                false
+            }
+            SlashCommand::Heading3 => {
+                self.turn_current_into(RichBlockKind::Heading(3));
+                false
+            }
+            SlashCommand::Todo => {
+                self.turn_current_into(RichBlockKind::Todo);
+                false
+            }
+            SlashCommand::Bullet => {
+                self.turn_current_into(RichBlockKind::Bullet);
+                false
+            }
+            SlashCommand::Ordered => {
+                self.turn_current_into(RichBlockKind::Ordered);
+                false
+            }
+            SlashCommand::Quote => {
+                self.turn_current_into(RichBlockKind::Quote);
+                false
+            }
+            SlashCommand::Callout => {
+                self.turn_current_into(RichBlockKind::Callout);
+                false
+            }
+            SlashCommand::Code => {
+                self.turn_current_into(RichBlockKind::Code(String::new()));
+                false
+            }
+            SlashCommand::Table => {
+                self.insert_table(3, 3);
+                false
+            }
+            SlashCommand::Divider => {
+                self.turn_current_into(RichBlockKind::Divider);
+                false
+            }
+            SlashCommand::TimeEntry => {
+                self.insert_time_directive("@30m", "");
+                false
+            }
+        }
+    }
+}

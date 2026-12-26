@@ -23,6 +23,8 @@ pub mod engine;
 pub mod entities;
 pub mod fence;
 pub mod fs_sync;
+pub mod image_store;
+pub mod rich_editor;
 pub mod sanitize;
 pub mod service;
 
@@ -34,13 +36,14 @@ pub use directives::{
 pub use engine::{
     diff_documents, markdown_to_docxml, outline, parse_docxml, parse_markdown, plain_text,
     render_docxml, render_markdown, wiki_links, DeferredEditorCore, DiffKind, DiffLine, DocDiff,
-    EditorCoreAdapter, OutlineItem, DEFERRED_EDITOR_MSG,
+    EditorCoreAdapter, LiveEditorCore, OutlineItem, DEFERRED_EDITOR_MSG,
 };
 pub use entities::SCHEMA_SQL;
 pub use fs_sync::{
     export_note_md, export_notes_to_dir, import_notes_from_dir, slugify, ImportedNote,
     NoteFrontMatter,
 };
+pub use rich_editor::{RichBlockKind, RichEditorSession, SlashCommand, SlashItem};
 pub use sanitize::{assert_no_active_payload, document_to_safe_html, markdown_to_safe_html};
 pub use service::{create_schema, NewNote, NotesService, SearchHit};
 

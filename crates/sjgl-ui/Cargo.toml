@@ -24,6 +24,7 @@ cpui.workspace = true
 cpui-desktop.workspace = true
 cpui-notify.workspace = true
 arboard.workspace = true
+image.workspace = true
 dirs.workspace = true
 toml.workspace = true
 serde.workspace = true
@@ -35,6 +36,3 @@ tokio.workspace = true
 reqwest.workspace = true
 sea-orm.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-image.workspace = true

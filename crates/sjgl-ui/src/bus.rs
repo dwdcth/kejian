@@ -65,6 +65,10 @@ pub enum WorkerCmd {
         body: String,
         auto_extract: bool,
     },
+    SaveNoteImage {
+        bytes: Vec<u8>,
+        caption: Option<String>,
+    },
     SetNoteAutoExtract {
         note_id: Id,
         enabled: bool,
@@ -132,6 +136,7 @@ pub enum AppMsg {
     SyncFinished { message: String, ok: bool },
     ConflictResolved(Id),
     NoteSaved { note_id: Id, new_body: String, created_count: usize },
+    NoteImageSaved { url: String, caption: Option<String> },
     AiReply { text: String },
     Error(String),
 }

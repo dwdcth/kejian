@@ -64,6 +64,9 @@ pub struct SjglApp {
     pub new_task_draft: String,
     pub note_search: String,
     pub note_body_draft: String,
+    pub note_editor_mode: crate::state::NoteEditorMode,
+    pub note_canvas: crate::rich_canvas::NoteCanvasState,
+    pending_image_insert: bool,
     pub ai_input_draft: String,
     pub selected_task_id: Option<sjgl_core::Id>,
     pub selected_note_id: Option<sjgl_core::Id>,
@@ -92,12 +95,16 @@ impl SjglApp {
     pub fn new(settings: UiSettings, instance: Option<SingleInstance>) -> Self {
         let (tx_msg, rx_msg) = mpsc::channel();
         let snap = WorkspaceSnapshot::demo();
-        let first_note_id = snap.notes.first().map(|n| n.id);
-        let first_note_body = snap
+        let (first_note_id, first_note_title, first_note_body) = snap
             .notes
             .first()
-            .map(|n| n.body.clone())
-            .unwrap_or_default();
+            .map(|n| (Some(n.id), n.title.clone(), n.body.clone()))
+            .unwrap_or((None, String::new(), String::new()));
+        let note_canvas = crate::rich_canvas::NoteCanvasState::new_from_markdown(
+            first_note_id,
+            &first_note_title,
+            &first_note_body,
+        );
         let first_task_id = snap.tasks.first().map(|t| t.id);
         let first_conflict_id = snap.conflicts.first().map(|c| c.id);
 
@@ -129,6 +136,9 @@ impl SjglApp {
             new_task_draft: String::new(),
             note_search: String::new(),
             note_body_draft: first_note_body,
+            note_editor_mode: crate::state::NoteEditorMode::Wysiwyg,
+            note_canvas,
+            pending_image_insert: false,
             ai_input_draft: String::new(),
             selected_task_id: first_task_id,
             selected_note_id: first_note_id,
@@ -391,6 +401,91 @@ impl SjglApp {
         self.selected_note_id = Some(note_id);
         if let Some(n) = self.snap.notes.iter().find(|x| x.id == note_id) {
             self.note_body_draft = n.body.clone();
+            self.note_canvas
+                .sync_from_markdown(Some(note_id), &n.title, &n.body);
+        } else {
+            self.note_canvas.sync_from_markdown(Some(note_id), "", "");
+        }
+        self.note_canvas.open_block_menu = None;
+        self.note_canvas.slash_selected_idx = 0;
+    }
+
+    pub fn queue_insert_image(&mut self) {
+        self.pending_image_insert = true;
+    }
+
+    pub fn save_note_image_bytes(&mut self, bytes: Vec<u8>, caption: Option<String>) {
+        if bytes.len() > sjgl_notes::image_store::MAX_NOTE_IMAGE_BYTES {
+            self.push_toast(ToastTone::Danger, "图片大小超过 8 MiB 上限");
+            return;
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::SaveNoteImage { bytes, caption });
+        } else {
+            match sjgl_notes::image_store::detect_image_ext(&bytes) {
+                Some((ext, _mime)) => {
+                    self.push_toast(
+                        ToastTone::Info,
+                        format!("演示模式已校验图片（{ext}，{} 字节）", bytes.len()),
+                    );
+                }
+                None => {
+                    self.push_toast(
+                        ToastTone::Danger,
+                        "不支持的图片格式，仅支持 PNG/JPEG/GIF/WebP",
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_picked_note_image(&mut self, path: std::path::PathBuf) {
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.push_toast(ToastTone::Danger, format!("读取图片信息失败：{e}"));
+                return;
+            }
+        };
+        if meta.len() > sjgl_notes::image_store::MAX_NOTE_IMAGE_BYTES as u64 {
+            self.push_toast(ToastTone::Danger, "图片大小超过 8 MiB 上限");
+            return;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.push_toast(ToastTone::Danger, format!("读取图片失败：{e}"));
+                return;
+            }
+        };
+        if bytes.len() > sjgl_notes::image_store::MAX_NOTE_IMAGE_BYTES {
+            self.push_toast(ToastTone::Danger, "图片大小超过 8 MiB 上限");
+            return;
+        }
+        let caption = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::SaveNoteImage { bytes, caption });
+        } else {
+            let storage = sjgl_core::storage::Storage::default();
+            match sjgl_notes::image_store::save_note_image(
+                &storage,
+                self.snap.active_org_id,
+                &bytes,
+            ) {
+                Ok((url, _mime)) => {
+                    self.note_canvas
+                        .insert_uploaded_image(&url, caption.as_deref());
+                    self.note_body_draft = self.note_canvas.to_markdown();
+                    self.note_canvas.dirty = true;
+                    self.note_canvas.invalidate_layout();
+                    self.push_toast(ToastTone::Success, "图片已保存并插入笔记");
+                }
+                Err(e) => self.push_toast(ToastTone::Danger, e.to_string()),
+            }
         }
     }
 
@@ -408,7 +503,7 @@ impl SjglApp {
                 0,
                 NoteVm {
                     id,
-                    title,
+                    title: title.clone(),
                     visibility: "org".into(),
                     body: body.clone(),
                     project_id: None,
@@ -425,7 +520,10 @@ impl SjglApp {
                 },
             );
             self.selected_note_id = Some(id);
-            self.note_body_draft = body;
+            self.note_body_draft = body.clone();
+            self.note_canvas.sync_from_markdown(Some(id), &title, &body);
+            self.note_canvas.open_block_menu = None;
+            self.note_canvas.slash_selected_idx = 0;
         }
     }
 
@@ -433,6 +531,9 @@ impl SjglApp {
         let Some(note_id) = self.selected_note_id else {
             return;
         };
+        if self.note_editor_mode == crate::state::NoteEditorMode::Wysiwyg {
+            self.note_body_draft = self.note_canvas.to_markdown();
+        }
         let auto_extract = self
             .snap
             .notes
@@ -450,6 +551,7 @@ impl SjglApp {
             body,
             auto_extract,
         });
+        self.note_canvas.dirty = false;
         if self.worker_tx.is_none() {
             self.push_toast(ToastTone::Success, "笔记已保存（D13 锚点演示同步完成）");
         }
@@ -702,7 +804,22 @@ impl SjglApp {
             }
         }
 
+        if std::mem::take(&mut self.pending_image_insert) {
+            ui.show_file_dialog(
+                "sjgl-note-image",
+                FileDialog::open_file()
+                    .title("插入图片")
+                    .filter("图片", &["png", "jpg", "jpeg", "webp", "gif"]),
+            );
+        }
+
         // 每帧顶层无条件轮询全部 FileDialog 结果（绝不嵌套在 if button 中！）
+        let picked_image = ui
+            .file_dialog_result("sjgl-note-image")
+            .and_then(|paths| paths.first().cloned());
+        if let Some(p) = picked_image {
+            self.handle_picked_note_image(p);
+        }
         if let Some(paths) = ui.file_dialog_result("pick_import_file")
             && let Some(p) = paths.first()
         {
@@ -1002,6 +1119,23 @@ impl SjglApp {
                 {
                     self.selected_note_id = Some(first.id);
                     self.note_body_draft = first.body.clone();
+                    self.note_canvas
+                        .sync_from_markdown(Some(first.id), &first.title, &first.body);
+                    self.note_canvas.open_block_menu = None;
+                    self.note_canvas.slash_selected_idx = 0;
+                } else if let Some(sel_id) = self.selected_note_id
+                    && let Some(note) = self.snap.notes.iter().find(|n| n.id == sel_id)
+                    && (!self.note_canvas.dirty || self.note_canvas.note_id != Some(sel_id))
+                {
+                    if self.note_editor_mode == crate::state::NoteEditorMode::Wysiwyg
+                        || self.note_canvas.note_id != Some(sel_id)
+                    {
+                        self.note_body_draft = note.body.clone();
+                    }
+                    self.note_canvas
+                        .sync_from_markdown(Some(sel_id), &note.title, &note.body);
+                    self.note_canvas.open_block_menu = None;
+                    self.note_canvas.slash_selected_idx = 0;
                 }
                 if prev_task.is_none_or(|id| !self.snap.tasks.iter().any(|t| t.id == id)) {
                     self.selected_task_id = self.snap.tasks.first().map(|t| t.id);
@@ -1045,13 +1179,35 @@ impl SjglApp {
                 new_body,
                 created_count,
             } => {
+                if let Some(n) = self.snap.notes.iter_mut().find(|n| n.id == note_id) {
+                    n.body = new_body.clone();
+                }
                 if self.selected_note_id == Some(note_id) {
-                    self.note_body_draft = new_body;
+                    let title = self
+                        .snap
+                        .notes
+                        .iter()
+                        .find(|n| n.id == note_id)
+                        .map(|n| n.title.clone())
+                        .unwrap_or_default();
+                    self.note_body_draft = new_body.clone();
+                    self.note_canvas
+                        .sync_from_markdown(Some(note_id), &title, &new_body);
+                    self.note_canvas.dirty = false;
+                    self.note_canvas.open_block_menu = None;
+                    self.note_canvas.slash_selected_idx = 0;
                 }
                 self.push_toast(
                     ToastTone::Success,
                     format!("笔记已保存（D13 新同步 {created_count} 项实体）"),
                 );
+            }
+            AppMsg::NoteImageSaved { url, caption } => {
+                self.note_canvas
+                    .insert_uploaded_image(&url, caption.as_deref());
+                self.note_body_draft = self.note_canvas.to_markdown();
+                self.note_canvas.dirty = true;
+                self.note_canvas.invalidate_layout();
             }
             AppMsg::AiReply { text } => {
                 self.snap.ai_messages.push(crate::state::AiMessageVm {
@@ -1141,16 +1297,62 @@ impl App for SjglApp {
         // 统一收口渲染全部模态框
         views::modals::render_all(self, ui);
 
-        // Esc 守卫：仅当弹窗在绘制前后均未打开时，才允许 Esc 触发关闭主窗至托盘
+        if self.pending_image_insert {
+            ui.waker().wake();
+        }
+
+        // Esc 守卫：仅当弹窗在绘制前后均未打开且富文本浮层未打开时，才允许 Esc 触发关闭主窗至托盘
         let modal_is_open = views::modals::any_open(ui);
         let esc_pressed = ui.key_pressed(Key::Escape);
-        if should_escape_hide_window(modal_was_open, modal_is_open, esc_pressed)
+        if esc_pressed
+            && !modal_was_open
+            && !modal_is_open
+            && (self.note_canvas.open_block_menu.is_some()
+                || self.note_canvas.session.slash_query().is_some())
+        {
+            if self.note_canvas.open_block_menu.take().is_some() {
+                self.note_canvas.invalidate_layout();
+            }
+            if let Some((bid, slash_at, _)) = self.note_canvas.session.slash_query() {
+                let end = self
+                    .note_canvas
+                    .session
+                    .core()
+                    .sel
+                    .head
+                    .offset
+                    .min(self.note_canvas.session.core().len_of(bid));
+                if slash_at <= end {
+                    self.note_canvas
+                        .session
+                        .core_mut()
+                        .replace_in_block(bid, slash_at..end, "");
+                    self.note_canvas.session.bump();
+                    self.note_canvas.dirty = true;
+                    self.note_body_draft = self.note_canvas.to_markdown();
+                }
+                self.note_canvas.slash_selected_idx = 0;
+                self.note_canvas.invalidate_layout();
+            }
+        } else if should_escape_hide_window(modal_was_open, modal_is_open, esc_pressed)
             && !self.headless_demo
             && self.settings.close_to_tray
             && self.tray.is_some()
         {
             self.close_requested_by_esc = true;
             ui.waker().wake();
+        }
+    }
+
+    fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+        if tag == crate::rich_canvas::NOTE_CANVAS_TAG {
+            let theme = build_theme(
+                self.settings.dark_mode,
+                self.settings.accent_seed,
+                self.settings.compact,
+            );
+            self.note_canvas
+                .paint(frame, rect, &theme, self.settings.dark_mode);
         }
     }
 

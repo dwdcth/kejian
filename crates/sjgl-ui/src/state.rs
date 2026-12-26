@@ -74,6 +74,12 @@ pub enum SettingsSubTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteEditorMode {
+    Wysiwyg,
+    SourceSplit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockKind {
     /// 实际工时块（实心）。
     Actual,
@@ -870,7 +876,7 @@ impl WorkspaceSnapshot {
                     id: n1,
                     title: "M6 发布与验收清单".into(),
                     visibility: "org".into(),
-                    body: "# M6 桌面端验收要点\n\n> 本笔记启用 D13 自动提取：保存时同步任务与工时，预览区隐藏行尾短锚点。\n\n- [ ] 导出 8 视图明暗 16 张离屏 PNG +sjgl 30m ^t_9a1b2c3d\n- [x] 验证 ldd 零 webkit / gtk / soup 依赖 +sjgl 15m ^t_4e5f6a7b\n- @time 13:30-15:00 联调 CPUI 0.4.3 渲染与弹窗守卫 ^e_1122aabb\n- [ ] 普通临时清单项（跳过提取） #nolink\n\n```rust\n// 围栏代码块内的示例行不会被 D13 提取\n// - [ ] fake task inside code fence\n```\n\n关联文档：[[同步协议 3-way 合并记录]] · [[Quiet.md patch 维护指南]]".into(),
+                    body: "# M6 发布与验收清单\n\n支持 **加粗**、*斜体*、`行内代码` 与 [[双链示例]]，保存时自动同步 D13 任务与工时。\n\n- [x] 验证 ldd 零 webkit / gtk / soup 依赖 +sjgl 15m ^t_4e5f6a7b\n- [ ] 导出 8 视图明暗 16 张离屏 PNG +sjgl 30m ^t_9a1b2c3d\n- @time 09:00-10:30 联调编辑器渲染 ^e_1122aabb\n\n> 预览与所见即所得模式均隐藏行尾短锚点，代码块内的示例行不参与提取。\n\n| 验收项 | 状态 |\n| --- | --- |\n| CPUI 离屏截图 | 已就绪 |\n| 离线图片粘贴 | 联调中 |\n\n```rust\n// 代码块示例：- [ ] 不会被 D13 提取\nfn ready() -> bool { true }\n```".into(),
                     project_id: Some(p_core),
                     project_name: Some("sjgl 桌面工作台".into()),
                     task_id: Some(t3),
@@ -879,7 +885,7 @@ impl WorkspaceSnapshot {
                     auto_extract_tasks: true,
                     tags: vec!["M6".into(), "release".into()],
                     updated_label: "10 分钟前".into(),
-                    outline: vec![(1, "M6 桌面端验收要点".into())],
+                    outline: vec![(1, "M6 发布与验收清单".into())],
                     backlinks: vec!["同步协议 3-way 合并记录".into()],
                     revisions: vec![
                         NoteRevisionVm {

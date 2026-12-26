@@ -244,6 +244,184 @@ impl EditorCoreAdapter for DeferredEditorCore {
     }
 }
 
+/// 基于 `fdl_core::editor::core::Core` 的实时结构化编辑适配器。
+///
+/// 支持的 JSON `op` 指令：
+/// - `insert_text`：`{ "op": "insert_text", "text": "...", "block_id"?: u64, "block_index"?: usize, "offset"?: usize }`
+/// - `turn_into`：`{ "op": "turn_into", "kind": "paragraph"|"heading"|"h1"|"h2"|"h3"|"bullet"|"ordered"|"todo"|"quote"|"callout"|"code"|"divider", "level"?: 1..6, "lang"?: "...", "block_id"?: u64, "block_index"?: usize }`
+/// - `toggle_todo`：`{ "op": "toggle_todo", "block_id"?: u64, "block_index"?: usize }`
+/// - `toggle_mark`：`{ "op": "toggle_mark", "mark": "bold"|"italic"|"underline"|"strike"|"code", "start"?: usize, "end"?: usize, "block_id"?: u64, "block_index"?: usize }`
+pub struct LiveEditorCore;
+
+fn resolve_edit_block_id(
+    core: &fdl_core::editor::core::Core,
+    edit: &serde_json::Value,
+) -> SjglResult<fdl_core::model::BlockId> {
+    if let Some(raw_id) = edit.get("block_id").and_then(serde_json::Value::as_u64) {
+        let id = fdl_core::model::BlockId(raw_id);
+        return core
+            .block(id)
+            .map(|_| id)
+            .ok_or_else(|| SjglError::NotFound(format!("未找到块：{raw_id}")));
+    }
+    if let Some(idx) = edit.get("block_index").and_then(serde_json::Value::as_u64) {
+        return core
+            .doc
+            .blocks
+            .get(idx as usize)
+            .map(|b| b.id)
+            .ok_or_else(|| SjglError::NotFound(format!("块索引越界：{idx}")));
+    }
+    Ok(core
+        .units()
+        .into_iter()
+        .find(|u| u.text && u.id != fdl_core::editor::core::TITLE)
+        .map(|u| u.id)
+        .unwrap_or_else(|| core.doc.blocks[0].id))
+}
+
+impl EditorCoreAdapter for LiveEditorCore {
+    fn apply_edit(&self, doc: &Document, edit: &serde_json::Value) -> SjglResult<Document> {
+        use fdl_core::editor::core::{Core, Pos, Selection};
+        use fdl_core::model::RichText;
+
+        let op = edit
+            .get("op")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| SjglError::BadRequest("缺少编辑指令 op 字段".to_string()))?;
+
+        let mut core = Core::new(doc.clone());
+        core.markdown = true;
+        core.typing.md_shortcuts = true;
+        if core.doc.blocks.is_empty() {
+            core.doc.blocks.push(Block::text(""));
+        }
+
+        let target_id = resolve_edit_block_id(&core, edit)?;
+        match op {
+            "insert_text" => {
+                let text = edit
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| SjglError::BadRequest("insert_text 缺少 text 字段".to_string()))?;
+                let len = core.len_of(target_id);
+                let raw_off = edit
+                    .get("offset")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| (n as usize).min(len))
+                    .unwrap_or(len);
+                let offset = core
+                    .text_of(target_id)
+                    .map(|t| t.text.floor_char_boundary(raw_off))
+                    .unwrap_or(0);
+                core.sel = Selection::caret(Pos::new(target_id, offset));
+                core.insert_text(text);
+                if text.contains(' ') {
+                    core.markdown_block_shortcut();
+                }
+                if text.chars().any(|c| matches!(c, '*' | '`' | '~' | '_' | ' ')) {
+                    core.markdown_inline_shortcut();
+                }
+            }
+            "turn_into" => {
+                let kind_name = edit
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| SjglError::BadRequest("turn_into 缺少 kind 字段".to_string()))?;
+                let kind = match kind_name {
+                    "paragraph" | "text" => BlockKind::Text,
+                    "heading" => {
+                        let level = edit
+                            .get("level")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(1)
+                            .clamp(1, 6) as u8;
+                        BlockKind::Heading { level, seq_auto: false }
+                    }
+                    "h1" => BlockKind::Heading { level: 1, seq_auto: false },
+                    "h2" => BlockKind::Heading { level: 2, seq_auto: false },
+                    "h3" => BlockKind::Heading { level: 3, seq_auto: false },
+                    "bullet" => BlockKind::Bullet,
+                    "ordered" => BlockKind::Ordered { seq: None },
+                    "todo" => BlockKind::Todo { done: false },
+                    "quote" => BlockKind::Quote,
+                    "callout" => BlockKind::Callout {
+                        emoji: "💡".into(),
+                        bg: None,
+                        border: None,
+                        text_color: None,
+                        md: Some("tip".into()),
+                    },
+                    "code" => {
+                        let lang = edit
+                            .get("lang")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        BlockKind::code(lang)
+                    }
+                    "divider" => {
+                        core.sel = Selection::caret(Pos::new(target_id, core.len_of(target_id)));
+                        let div_id = core.insert_block(Block::new(BlockKind::Divider, RichText::default()));
+                        core.ensure_paragraph_after(div_id);
+                        return Ok(core.doc);
+                    }
+                    other => {
+                        return Err(SjglError::BadRequest(format!("未知的块类型：{other}")));
+                    }
+                };
+                core.turn_into(&[target_id], kind);
+            }
+            "toggle_todo" => {
+                core.toggle_todo(target_id);
+            }
+            "toggle_mark" => {
+                let mark = edit
+                    .get("mark")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| SjglError::BadRequest("toggle_mark 缺少 mark 字段".to_string()))?;
+                let len = core.len_of(target_id);
+                let raw_start = edit
+                    .get("start")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| (n as usize).min(len))
+                    .unwrap_or(0);
+                let raw_end = edit
+                    .get("end")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| (n as usize).min(len))
+                    .unwrap_or(len);
+                let (start, end) = match core.text_of(target_id) {
+                    Some(t) => {
+                        let s = t.text.floor_char_boundary(raw_start);
+                        let e = t.text.floor_char_boundary(raw_end.max(s));
+                        (s, e)
+                    }
+                    None => (0, 0),
+                };
+                core.sel = Selection {
+                    anchor: Pos::new(target_id, start),
+                    head: Pos::new(target_id, end),
+                };
+                match mark {
+                    "bold" => core.toggle_mark(|m| m.bold, |m, v| m.bold = v),
+                    "italic" => core.toggle_mark(|m| m.italic, |m, v| m.italic = v),
+                    "underline" => core.toggle_mark(|m| m.underline, |m, v| m.underline = v),
+                    "strike" => core.toggle_mark(|m| m.strike, |m, v| m.strike = v),
+                    "code" => core.toggle_mark(|m| m.code, |m, v| m.code = v),
+                    other => {
+                        return Err(SjglError::BadRequest(format!("未知的行内样式：{other}")));
+                    }
+                }
+            }
+            other => {
+                return Err(SjglError::BadRequest(format!("未知的编辑指令：{other}")));
+            }
+        }
+
+        Ok(core.doc)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

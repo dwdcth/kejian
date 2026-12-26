@@ -61,6 +61,15 @@ pub fn render_safe_note_preview(md: &str, title: &str) -> TrustedHtml {
     TrustedHtml::from_sanitized_markdown(&cleaned, title)
 }
 
+/// 序列化 JSON 以安全内嵌进 `<script type="application/json">`，防止标签闭合逃逸。
+fn json_for_script_tag(value: &serde_json::Value) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "{}".to_string())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
 pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
     // 左侧笔记列表与拼音搜索
     let mut list_items = String::new();
@@ -148,6 +157,25 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
             .map(|r| (r.anchor_id.as_str(), r))
             .collect();
 
+        let mut d13_refs_map: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        for r in &data.refs {
+            let done = if r.entity_type == "task" {
+                data.linked_tasks
+                    .get(&r.entity_id)
+                    .is_some_and(|t| t.status_enum() == sjgl_core::TaskStatus::Done)
+            } else {
+                false
+            };
+            d13_refs_map.insert(
+                r.anchor_id.clone(),
+                serde_json::json!({
+                    "entity_type": r.entity_type,
+                    "entity_id": r.entity_id.to_string(),
+                    "done": done,
+                }),
+            );
+        }
+
         // D13 交互胶囊区（渲染 ▶ 开表 / ✓ 完成 / @time 时长胶囊）
         let mut d13_rows = String::new();
         for d in &directives {
@@ -162,6 +190,12 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
                         .and_then(|tid| data.linked_tasks.get(&tid))
                         .map(|t| t.status_enum() == sjgl_core::TaskStatus::Done)
                         .unwrap_or(*done);
+                    if let Some(ak) = anchor_key
+                        && let Some(entry) = d13_refs_map.get_mut(ak)
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert("done".to_string(), serde_json::Value::Bool(effective_done));
+                    }
                     let title_cls = if effective_done {
                         "d13-done"
                     } else {
@@ -217,6 +251,7 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
             )
         };
 
+        let d13_refs_json = json_for_script_tag(&serde_json::Value::Object(d13_refs_map));
         let checked = if note.auto_extract_tasks { "checked" } else { "" };
         format!(
             r#"<div class="stack-sm">
@@ -240,19 +275,66 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
       <button type="submit" class="btn btn-danger btn-sm">删除</button>
     </form>
   </div>
-  <div class="notes-split">
-    <form method="post" action="/web/notes/{nid}/save" class="stack-sm">
-      <input type="text" name="title" value="{title}" required>
-      <textarea name="body" rows="18" placeholder="支持 Markdown、[[双向链接]]、- [ ] 任务 +项目 #tag 30m、- @time 09:00-10:00 描述">{body}</textarea>
-      <div class="form-row">
-        <input type="text" name="summary" placeholder="修订摘要（可选）" style="flex:1">
-        <button type="submit" class="btn btn-primary btn-sm">保存笔记</button>
+  <div id="sjgl-wysiwyg-root" class="wysiwyg-shell" data-mode="wysiwyg" data-org-id="{org}" data-note-id="{nid}" data-image-upload-url="/api/v1/organizations/{org}/notes/images" data-timer-url="/web/notes/{nid}/start-timer" data-task-status-url-template="/web/tasks/__ID__/status">
+    <div class="wysiwyg-mode-bar">
+      <button type="button" class="btn btn-sm is-active" data-editor-mode="wysiwyg" aria-pressed="true">所见即所得</button>
+      <button type="button" class="btn btn-sm" data-editor-mode="source" aria-pressed="false">Markdown 源码双栏</button>
+      <input type="file" id="sjgl-img-file-input" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
+    </div>
+    <div class="wysiwyg-stage">
+      <div id="sjgl-wysiwyg-toolbar" class="wysiwyg-toolbar" role="toolbar" aria-label="编辑器工具栏">
+        <select data-cmd="block-type" aria-label="段落样式">
+          <option value="p">正文</option>
+          <option value="h1">标题 1</option>
+          <option value="h2">标题 2</option>
+          <option value="h3">标题 3</option>
+          <option value="h4">标题 4</option>
+          <option value="todo">待办</option>
+          <option value="bullet">无序列表</option>
+          <option value="ordered">有序列表</option>
+          <option value="quote">引用</option>
+          <option value="callout">提示框</option>
+          <option value="code">代码块</option>
+        </select>
+        <span class="wysiwyg-tb-sep" aria-hidden="true"></span>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="bold" title="加粗 (Ctrl+B)" aria-label="加粗"><strong>B</strong></button>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="italic" title="斜体 (Ctrl+I)" aria-label="斜体"><em>I</em></button>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="underline" title="下划线 (Ctrl+U)" aria-label="下划线"><u>U</u></button>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="strike" title="删除线" aria-label="删除线"><s>S</s></button>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="code" title="行内代码" aria-label="行内代码">&lt;/&gt;</button>
+        <span class="wysiwyg-tb-sep" aria-hidden="true"></span>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="undo" title="撤销 (Ctrl+Z)" aria-label="撤销">撤销</button>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="redo" title="重做 (Ctrl+Y)" aria-label="重做">重做</button>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="outdent" title="减少缩进" aria-label="减少缩进">反缩进</button>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="indent" title="增加缩进" aria-label="增加缩进">缩进</button>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="format-painter" title="格式刷" aria-label="格式刷">格式刷</button>
+        <span class="wysiwyg-tb-sep" aria-hidden="true"></span>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="insert-table" title="插入表格" aria-label="插入表格">表格</button>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="insert-time" title="插入工时" aria-label="插入工时">工时</button>
+        <button type="button" class="btn btn-sm wysiwyg-tb-btn" data-cmd="insert-image" title="插入图片" aria-label="插入图片">图片</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-primary btn-sm wysiwyg-tb-btn" data-cmd="save" title="保存笔记 (Ctrl+S)" aria-label="保存笔记">保存</button>
       </div>
-    </form>
-    <div class="note-preview">
-      <div class="card-subtitle" style="margin-bottom:8px">实时安全预览（已过滤脚本与危险协议）</div>
-      <div class="note-preview-body">{preview_html}</div>
-      {d13_panel}
+      <div id="sjgl-wysiwyg-canvas" class="wysiwyg-canvas" aria-label="所见即所得笔记编辑器"></div>
+      <div id="sjgl-wysiwyg-bubble" class="wysiwyg-bubble hidden"></div>
+      <div id="sjgl-wysiwyg-slash" class="wysiwyg-slash hidden"></div>
+      <div id="sjgl-wysiwyg-block-menu" class="wysiwyg-block-menu hidden"></div>
+    </div>
+    <script type="application/json" id="sjgl-d13-refs">{d13_refs_json}</script>
+    <div class="notes-split wysiwyg-source-pane">
+      <form id="sjgl-note-save-form" method="post" action="/web/notes/{nid}/save" class="stack-sm">
+        <input type="text" name="title" value="{title}" required>
+        <textarea id="sjgl-note-body" name="body" rows="18" placeholder="支持 Markdown、[[双向链接]]、- [ ] 任务 +项目 #tag 30m、- @time 09:00-10:00 描述">{body}</textarea>
+        <div class="form-row">
+          <input type="text" name="summary" placeholder="修订摘要（可选）" style="flex:1">
+          <button type="submit" class="btn btn-primary btn-sm">保存笔记</button>
+        </div>
+      </form>
+      <div class="note-preview">
+        <div class="card-subtitle" style="margin-bottom:8px">实时安全预览（已过滤脚本与危险协议）</div>
+        <div class="note-preview-body">{preview_html}</div>
+        {d13_panel}
+      </div>
     </div>
   </div>
 </div>"#,

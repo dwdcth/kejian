@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 pub const HTMX_JS: &str = include_str!("../web/vendor/htmx.min.js");
 pub const APP_CSS: &str = include_str!("../web/app.css");
 pub const APP_JS: &str = include_str!("../web/app.js");
+pub const EDITOR_JS: &str = include_str!("../web/editor.js");
 pub const FAVICON_SVG: &str = include_str!("../web/favicon.svg");
 
 fn static_response(content_type: &'static str, body: &'static str, vary_accept: bool) -> Response {
@@ -50,6 +51,11 @@ pub async fn asset_css() -> Response {
 /// 返回内嵌 JS（`/assets/app.js`）。
 pub async fn asset_js() -> Response {
     static_response("application/javascript; charset=utf-8", APP_JS, false)
+}
+
+/// 返回内嵌笔记所见即所得编辑器 JS（`/assets/editor.js`）。
+pub async fn asset_editor() -> Response {
+    static_response("application/javascript; charset=utf-8", EDITOR_JS, false)
 }
 
 /// 返回内嵌 SVG 图标（`/favicon.svg`）。

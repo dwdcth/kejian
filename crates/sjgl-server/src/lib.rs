@@ -34,6 +34,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/assets/htmx.min.js", get(web::asset_htmx))
         .route("/assets/app.css", get(web::asset_css))
         .route("/assets/app.js", get(web::asset_js))
+        .route("/assets/editor.js", get(web::asset_editor))
         .route("/favicon.svg", get(web::favicon_svg))
         .merge(routes_web::router())
         .merge(routes_api::router())

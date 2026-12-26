@@ -516,6 +516,13 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             });
             reload_and_send(st, bus).await?;
         }
+        WorkerCmd::SaveNoteImage { bytes, caption } => {
+            let (_, org_id, _, _) = require_ctx(st)?;
+            let storage = sjgl_core::storage::Storage::default();
+            let (url, _ext) = sjgl_notes::image_store::save_note_image(&storage, org_id, &bytes)?;
+            bus.send(AppMsg::NoteImageSaved { url, caption });
+            bus.toast(ToastTone::Success, "图片已保存并插入笔记");
+        }
         WorkerCmd::RescheduleTaskTomorrow { task_id } => {
             let (backend, org_id, user_id, _) = require_ctx(st)?;
             let task = backend

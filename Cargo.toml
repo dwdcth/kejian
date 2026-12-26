@@ -84,7 +84,7 @@ cpui = "0.4.3"
 cpui-desktop = "0.4.3"
 cpui-notify = "0.4.3"
 arboard = { version = "3", features = ["wayland-data-control"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 # 序列化与基础（sjgl-core 冻结契约消费）
 serde = { version = "1", features = ["derive"] }

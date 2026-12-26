@@ -841,3 +841,805 @@ table.data-table tr:hover td {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ---------------- Word / 思源风格所见即所得笔记编辑器 ---------------- */
+.wysiwyg-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+[data-mode="wysiwyg"] .wysiwyg-source-pane {
+  display: none;
+}
+
+[data-mode="source"] .wysiwyg-stage {
+  display: none;
+}
+
+.wysiwyg-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wysiwyg-mode-bar .btn.active,
+.wysiwyg-mode-bar .btn.is-active,
+.wysiwyg-mode-bar button.active,
+.wysiwyg-mode-bar button.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.wysiwyg-stage {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  overflow: visible;
+}
+
+.wysiwyg-toolbar {
+  position: sticky;
+  top: var(--header-h);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 10px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+  border-top-left-radius: var(--radius-md);
+  border-top-right-radius: var(--radius-md);
+}
+
+.wysiwyg-toolbar:empty {
+  display: none;
+}
+
+.wysiwyg-toolbar select[data-cmd="block-type"] {
+  width: auto;
+  min-width: 96px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+  background: var(--bg-surface);
+}
+
+.wysiwyg-toolbar button:not(.btn-primary) {
+  height: 28px;
+  min-width: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.wysiwyg-toolbar button.btn-primary {
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+.wysiwyg-toolbar button:not(.btn-primary):hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.wysiwyg-toolbar button:not(.btn-primary).active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.wysiwyg-toolbar button:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.wysiwyg-toolbar-sep,
+.wysiwyg-tb-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 3px;
+  background: var(--border-strong);
+}
+
+.wysiwyg-canvas {
+  position: relative;
+  min-height: 380px;
+  padding: 18px 20px 36px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-bottom-left-radius: var(--radius-md);
+  border-bottom-right-radius: var(--radius-md);
+  font-size: 14px;
+  line-height: 1.65;
+  cursor: text;
+}
+
+.wysiwyg-canvas.format-painter-active,
+.wysiwyg-canvas.format-painter-active * {
+  cursor: crosshair !important;
+}
+
+.wysiwyg-block {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  min-height: 26px;
+  padding: 2px 6px 2px calc(28px + var(--wysiwyg-indent, 0) * 22px);
+  border-radius: var(--radius-sm);
+  transition: background 0.1s;
+}
+
+.wysiwyg-block:hover {
+  background: color-mix(in srgb, var(--bg-subtle) 55%, transparent);
+}
+
+.wysiwyg-block.is-dragging {
+  opacity: 0.45;
+}
+
+.wysiwyg-block.drop-before::before,
+.wysiwyg-block.drop-after::after {
+  content: "";
+  position: absolute;
+  left: 28px;
+  right: 6px;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 2px;
+  pointer-events: none;
+  z-index: 12;
+}
+
+.wysiwyg-block.drop-before::before {
+  top: -2px;
+}
+
+.wysiwyg-block.drop-after::after {
+  bottom: -2px;
+}
+
+.wysiwyg-handle {
+  position: absolute;
+  left: calc(2px + var(--wysiwyg-indent, 0) * 22px);
+  top: 3px;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  letter-spacing: -1px;
+  opacity: 0;
+  cursor: grab;
+  user-select: none;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+
+.wysiwyg-block:hover .wysiwyg-handle,
+.wysiwyg-block:focus-within .wysiwyg-handle,
+.wysiwyg-handle:focus-visible {
+  opacity: 1;
+}
+
+.wysiwyg-handle:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.wysiwyg-handle:active {
+  cursor: grabbing;
+}
+
+.wysiwyg-block-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.wysiwyg-block-content {
+  flex: 1 1 auto;
+  min-width: 12px;
+  outline: none;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.wysiwyg-block:focus-within .wysiwyg-block-content:empty::before,
+.wysiwyg-block.wysiwyg-p:only-child .wysiwyg-block-content:empty::before,
+.wysiwyg-block.wysiwyg-h1 .wysiwyg-block-content:empty::before,
+.wysiwyg-block.wysiwyg-h2 .wysiwyg-block-content:empty::before,
+.wysiwyg-block.wysiwyg-h3 .wysiwyg-block-content:empty::before,
+.wysiwyg-block.wysiwyg-h4 .wysiwyg-block-content:empty::before,
+.wysiwyg-block.wysiwyg-todo .wysiwyg-block-content:empty::before,
+.wysiwyg-block.wysiwyg-time-entry .wysiwyg-block-content:empty::before,
+.wysiwyg-block.wysiwyg-quote .wysiwyg-block-content:empty::before,
+.wysiwyg-block.wysiwyg-callout .wysiwyg-block-content:empty::before,
+.wysiwyg-image-alt:empty::before {
+  content: attr(data-placeholder);
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.wysiwyg-inline-code,
+.wysiwyg-block-content code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+
+.wysiwyg-block-content a.wiki-link {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.wysiwyg-block-content a.wiki-link:hover {
+  text-decoration: underline;
+}
+
+/* 标题 */
+.wysiwyg-h1 {
+  margin-top: 12px;
+  margin-bottom: 4px;
+}
+.wysiwyg-h1 .wysiwyg-block-content {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+.wysiwyg-h2 {
+  margin-top: 10px;
+  margin-bottom: 3px;
+}
+.wysiwyg-h2 .wysiwyg-block-content {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+.wysiwyg-h3 {
+  margin-top: 8px;
+  margin-bottom: 2px;
+}
+.wysiwyg-h3 .wysiwyg-block-content {
+  font-size: 16.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.wysiwyg-h4 {
+  margin-top: 6px;
+}
+.wysiwyg-h4 .wysiwyg-block-content {
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+/* 列表 */
+.wysiwyg-list-marker {
+  flex: 0 0 auto;
+  min-width: 18px;
+  text-align: right;
+  color: var(--text-muted);
+  font-weight: 600;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 待办 & D13 胶囊 */
+.wysiwyg-todo .wysiwyg-block-body {
+  align-items: center;
+}
+
+.wysiwyg-todo-check {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.wysiwyg-todo.is-checked .wysiwyg-block-content {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.wysiwyg-timer-btn {
+  flex: 0 0 auto;
+  height: 22px;
+  min-width: 24px;
+  padding: 0 6px;
+  font-size: 10.5px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.wysiwyg-timer-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.wysiwyg-d13-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--info-soft);
+  color: var(--info);
+  border: 1px solid transparent;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.wysiwyg-d13-pill.wysiwyg-d13-synced {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.wysiwyg-d13-pill.wysiwyg-d13-linked {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* @time 工时记录 */
+.wysiwyg-time-entry .wysiwyg-block-body {
+  align-items: center;
+}
+
+.wysiwyg-time-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.wysiwyg-time-token {
+  outline: none;
+  min-width: 24px;
+}
+
+/* 引用 */
+.wysiwyg-quote .wysiwyg-block-body {
+  padding: 4px 12px;
+  border-left: 3px solid var(--accent);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+/* 提示块 */
+.wysiwyg-callout .wysiwyg-block-body {
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--info);
+  background: var(--info-soft);
+}
+
+.wysiwyg-callout[data-callout-type="TIP"] .wysiwyg-block-body {
+  border-left-color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.wysiwyg-callout[data-callout-type="WARNING"] .wysiwyg-block-body,
+.wysiwyg-callout[data-callout-type="CAUTION"] .wysiwyg-block-body {
+  border-left-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.wysiwyg-callout[data-callout-type="IMPORTANT"] .wysiwyg-block-body {
+  border-left-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.wysiwyg-callout-badge {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* 代码块 */
+.wysiwyg-code .wysiwyg-block-body {
+  flex-direction: column;
+  gap: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.wysiwyg-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  background: var(--bg-hover);
+  border-bottom: 1px solid var(--border);
+}
+
+.wysiwyg-code-lang {
+  width: auto;
+  min-width: 110px;
+  max-width: 180px;
+  height: 24px;
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  background: var(--bg-surface);
+}
+
+.wysiwyg-code-pre {
+  width: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  background: var(--bg-subtle);
+}
+
+.wysiwyg-code-pre code,
+.wysiwyg-code .wysiwyg-block-content {
+  display: block;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre;
+  tab-size: 2;
+}
+
+/* 分割线 */
+.wysiwyg-divider {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.wysiwyg-divider-line {
+  width: 100%;
+  margin: 0;
+  border: none;
+  border-top: 1px solid var(--border-strong);
+}
+
+/* 表格 */
+.wysiwyg-table .wysiwyg-block-body {
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wysiwyg-table-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.wysiwyg-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+
+table.wysiwyg-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--bg-surface);
+  font-size: 13px;
+}
+
+table.wysiwyg-table th,
+table.wysiwyg-table td {
+  min-width: 90px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+  outline: none;
+}
+
+table.wysiwyg-table th {
+  background: var(--bg-subtle);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+table.wysiwyg-table th:focus,
+table.wysiwyg-table td:focus {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+/* 图片块 */
+.wysiwyg-image .wysiwyg-block-body {
+  flex-direction: column;
+}
+
+.wysiwyg-image-wrap {
+  margin: 4px 0;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  max-width: 100%;
+}
+
+.wysiwyg-image-el {
+  display: block;
+  max-width: 100%;
+  max-height: 480px;
+  border-radius: 4px;
+  object-fit: contain;
+}
+
+.wysiwyg-image-blocked {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.wysiwyg-image-alt {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  outline: none;
+  text-align: center;
+}
+
+/* 浮动选区气泡 */
+.wysiwyg-bubble {
+  position: fixed;
+  z-index: 80;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-md);
+}
+
+.wysiwyg-bubble-btn {
+  height: 26px;
+  min-width: 28px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.wysiwyg-bubble-btn:hover {
+  background: var(--bg-subtle);
+}
+
+.wysiwyg-bubble-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 斜杠命令菜单 */
+.wysiwyg-slash {
+  position: fixed;
+  z-index: 85;
+  display: flex;
+  flex-direction: column;
+  width: 248px;
+  max-height: 310px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-md);
+}
+
+.wysiwyg-slash-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+}
+
+.wysiwyg-slash-item:hover,
+.wysiwyg-slash-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.wysiwyg-slash-icon {
+  flex: 0 0 24px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.wysiwyg-slash-label {
+  flex: 1 1 auto;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.wysiwyg-slash-hint {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+/* 左侧块操作菜单 */
+.wysiwyg-block-menu {
+  position: fixed;
+  z-index: 85;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 224px;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-md);
+}
+
+.wysiwyg-menu-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
+.wysiwyg-menu-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.wysiwyg-menu-chip {
+  height: 25px;
+  padding: 0 4px;
+  font-size: 11px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.wysiwyg-menu-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.wysiwyg-menu-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.wysiwyg-menu-sep {
+  height: 1px;
+  margin: 2px 0;
+  background: var(--border);
+}
+
+.wysiwyg-menu-item {
+  justify-content: flex-start;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.wysiwyg-menu-item:hover {
+  background: var(--bg-subtle);
+}
+
+.wysiwyg-menu-item.danger {
+  color: var(--danger);
+}
+
+.wysiwyg-menu-item.danger:hover {
+  background: var(--danger-soft);
+}
+
+.wysiwyg-source-pane textarea {
+  width: 100%;
+  min-height: 380px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+@media (max-width: 720px) {
+  .wysiwyg-canvas {
+    padding: 12px 10px 28px 8px;
+  }
+  .wysiwyg-block {
+    padding-left: calc(24px + var(--wysiwyg-indent, 0) * 14px);
+  }
+  .wysiwyg-handle {
+    left: calc(0px + var(--wysiwyg-indent, 0) * 14px);
+    opacity: 0.7;
+  }
+  .wysiwyg-toolbar {
+    position: static;
+  }
+}

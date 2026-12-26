@@ -327,6 +327,7 @@ async fn zero_external_cdn_urls_in_embedded_assets_and_html() {
 
     check_no_external_urls("app.css", sjgl_server::web::APP_CSS);
     check_no_external_urls("app.js", sjgl_server::web::APP_JS);
+    check_no_external_urls("editor.js", sjgl_server::web::EDITOR_JS);
     check_no_external_urls("favicon.svg", sjgl_server::web::FAVICON_SVG);
     check_no_external_urls("login_html", &login_html);
     check_no_external_urls("workspace_html", &ws_html);
@@ -1407,4 +1408,114 @@ async fn settings_allowlist_rejects_write_high_and_task_parent_cycle_rejected() 
         .await
         .unwrap();
     assert_eq!(cycle_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn note_image_upload_validates_magic_bytes_and_org_isolation() {
+    const MIN_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+        0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54,
+        0x78, 0x9c, 0x63, 0x60, 0x00, 0x02, 0x00, 0x00, 0x05, 0x00, 0x01,
+        0x7a, 0x5e, 0xab, 0x3f,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+        0xae, 0x42, 0x60, 0x82,
+    ];
+
+    let app_ctx = setup_app().await;
+    let (_, org_a, tok_a) =
+        create_user_with_token(&app_ctx.state.db, "ImgA", "img-a@example.com").await;
+    let (_, _org_b, tok_b) =
+        create_user_with_token(&app_ctx.state.db, "ImgB", "img-b@example.com").await;
+    let app = build_router(app_ctx.state.clone());
+
+    // 1. 合法 1x1 PNG 上传 → 201 Created
+    let upload_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/organizations/{}/notes/images", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "image/png")
+                .body(Body::from(MIN_PNG))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+    let uploaded: Value = serde_json::from_str(&body_text(upload_resp).await).unwrap();
+    let url = uploaded["url"].as_str().expect("uploaded image url");
+    let expected_prefix = format!("/storage/local/{}/notes/", org_a.id);
+    assert!(url.starts_with(&expected_prefix), "url={url}");
+    assert!(url.ends_with(".png"), "url={url}");
+    assert_eq!(uploaded["mime"], "image/png");
+    assert_eq!(uploaded["bytes"], MIN_PNG.len());
+
+    // 2. Org A 成员读取 → 200 OK + image/png + nosniff
+    let get_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(url)
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_a.status(), StatusCode::OK);
+    assert_eq!(get_a.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+    assert_eq!(
+        get_a.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+    let fetched = to_bytes(get_a.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(&fetched[..], MIN_PNG);
+
+    // 3. Org B 成员读取 → 403 Forbidden
+    let get_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(url)
+                .header(header::AUTHORIZATION, format!("Bearer {tok_b}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_b.status(), StatusCode::FORBIDDEN);
+
+    // 4. SVG 上传被魔数校验拒绝 → 400 Bad Request
+    let svg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/organizations/{}/notes/images", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "image/svg+xml")
+                .body(Body::from("<svg onload=alert(1)></svg>"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(svg_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. 空请求体被拒绝 → 400 Bad Request
+    let empty_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/organizations/{}/notes/images", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
 }

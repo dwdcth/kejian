@@ -279,6 +279,7 @@ pub fn document_shell(title: &str, body: &Html) -> Html {
             "<link rel=\"stylesheet\" href=\"/assets/app.css\">",
             "<script src=\"/assets/htmx.min.js\"></script>",
             "<script src=\"/assets/app.js\" defer></script>",
+            "<script src=\"/assets/editor.js\" defer></script>",
             "</head><body>{body}<div id=\"toast-bar\" class=\"toast-bar\"></div></body></html>"
         ),
         title = esc(title),
