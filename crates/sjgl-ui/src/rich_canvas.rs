@@ -11,18 +11,21 @@
 //! - 所有命中检测矩形与 `set_ime_caret` 坐标均采用画布局部坐标 `(0..rect.w, 0..total_height)`，
 //!   在 `paint()` 绘制时统一叠加 `(rect.x, rect.y)` 并严格裁剪到 `rect`。
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 
 use cpui::{
     Color, CursorIcon, Font, FontWeight, Frame, Key, KeyCode, LineCap, LineJoin, Rect, Response,
     Shortcut, Stroke, StrokeStyle, TextDirection, Theme, Ui,
 };
 use sjgl_notes::fdl_core::editor::core::{ordered_marker, ordered_number, Pos, TITLE};
-use sjgl_notes::fdl_core::model::{Align, Block, BlockId, BlockKind, Marks, RichText, Table};
+use sjgl_notes::fdl_core::model::{Align, Block, BlockId, BlockKind, Inline, Marks, RichText, Table};
 use sjgl_notes::fdl_core::palette;
+use sjgl_notes::database::{self, FieldType, Value as DbValue, ViewKind};
 use sjgl_notes::image_store::storage_rel_from_url;
-use sjgl_notes::rich_editor::slash_items;
-use sjgl_notes::{RichBlockKind, RichEditorSession, SlashCommand};
+use sjgl_notes::rich_editor::{slash_items, Countdown};
+use sjgl_notes::{render_latex_unicode, RichBlockKind, RichEditorSession, SlashCommand};
 
 /// `ui.custom_area` / `App::paint` 共享的富文本画布标签。
 pub const NOTE_CANVAS_TAG: u32 = 104;
@@ -42,7 +45,7 @@ const MAX_CLIPBOARD_PNG_BYTES: usize = 8 * 1024 * 1024;
 const BLOCK_GAP: f32 = 6.0;
 
 /// 画布向宿主视图上报的语义事件（延迟派发，不直接耦合数据库/网络）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CanvasAction {
     StartTaskTimer {
         title: String,
@@ -62,6 +65,27 @@ pub enum CanvasAction {
     },
     OpenFindBar,
     OpenFindReplaceBar,
+    EditEquation {
+        pos: Pos,
+        source: String,
+    },
+    EditDatabaseCell {
+        block_id: BlockId,
+        rec_id: u64,
+        field_id: u64,
+        field_name: String,
+        current_value: String,
+    },
+    OpenDatabaseInspector {
+        block_id: BlockId,
+    },
+    JumpToBlock {
+        block_id: BlockId,
+    },
+    EnsureCaretVisible {
+        top: f32,
+        bottom: f32,
+    },
     NavBack,
     NavForward,
     ToggleFocusMode,
@@ -91,16 +115,20 @@ pub struct NoteCanvasState {
     preedit_cursor: Option<(usize, usize)>,
     caret_rect: Option<Rect>,
     pointer_local: Option<(f32, f32)>,
+    last_hover_ptr: Option<(f32, f32)>,
     hovered_block: Option<BlockId>,
     hovered_image: Option<BlockId>,
     resizing_image: Option<ImageResizeDrag>,
     dragging_block: Option<BlockDragState>,
+    dragging_slash_scrollbar: bool,
     pointer_down: bool,
     dragging_selection: bool,
     focused: bool,
     desired_x: Option<f32>,
     slash_dismissed_at: Option<(BlockId, usize)>,
     slash_scroll_top: usize,
+    slash_wheel_accum: f32,
+    last_slash_vis_rows: usize,
     visible_viewport: (f32, f32),
     last_canvas_w: f32,
     selection_anchor_rect: Option<Rect>,
@@ -110,7 +138,18 @@ pub struct NoteCanvasState {
     wikilink_candidates: Vec<(sjgl_core::Id, String)>,
     wikilink_selected_idx: usize,
     wikilink_scroll_top: usize,
+    wikilink_wheel_accum: f32,
+    last_wikilink_vis_rows: usize,
     wikilink_dismissed_at: Option<(BlockId, usize)>,
+    consumed_wheel: bool,
+    db_active_view: HashMap<BlockId, usize>,
+    db_view_rev: u64,
+    db_parse_cache: HashMap<BlockId, (u64, database::Base)>,
+    hovered_widget_key: u64,
+    find_matches_cache: (u64, String, Vec<(BlockId, usize, usize)>),
+    pending_caret_scroll: bool,
+    last_slash_query: String,
+    last_wikilink_query: String,
     find_query: String,
     find_active_idx: usize,
     image_cache: ImageCache,
@@ -119,6 +158,80 @@ pub struct NoteCanvasState {
 struct WikiLinkHit {
     rect: Rect,
     target: String,
+}
+
+struct EquationHit {
+    rect: Rect,
+    pos: Pos,
+    source: String,
+}
+
+struct TocHit {
+    rect: Rect,
+    block_id: BlockId,
+}
+
+#[derive(Clone)]
+enum DbAction {
+    SwitchView(usize),
+    AddRow,
+    OpenInspector,
+    ToggleSort(u64),
+    ToggleCheckbox(u64, u64),
+    CycleSelect(u64, u64),
+    EditCell {
+        rec_id: u64,
+        field_id: u64,
+        field_name: String,
+        current_value: String,
+    },
+}
+
+struct DbWidgetHit {
+    rect: Rect,
+    block_id: BlockId,
+    action: DbAction,
+}
+
+struct DbRenderCell {
+    rect: Rect,
+    text: String,
+    kind: DbCellDrawKind,
+}
+
+enum DbCellDrawKind {
+    Text { muted: bool, is_formula: bool },
+    Header { sort_label: &'static str },
+    Checkbox { checked: bool },
+    Pill { color_slot: u8 },
+    Progress { ratio: f32 },
+    Stat,
+}
+
+struct DbKanbanCard {
+    rect: Rect,
+    title: String,
+    meta: String,
+    advance_rect: Rect,
+}
+
+struct DbKanbanCol {
+    header_rect: Rect,
+    col_rect: Rect,
+    title: String,
+    count: usize,
+    cards: Vec<DbKanbanCard>,
+}
+
+enum DrawDecorDbBody {
+    Grid {
+        headers: Vec<DbRenderCell>,
+        rows: Vec<Vec<DbRenderCell>>,
+        stats: Vec<DbRenderCell>,
+    },
+    Kanban {
+        cols: Vec<DbKanbanCol>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +271,7 @@ struct ImageHit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LayoutKey {
     revision: u64,
+    db_view_rev: u64,
     width_px: i32,
     dark: bool,
     preedit: String,
@@ -433,6 +547,84 @@ enum DrawDecor {
         rect: Rect,
         color_name: String,
     },
+    DisplayEquationCard {
+        rect: Rect,
+        rendered: String,
+        raw: String,
+    },
+    InlineDbCard {
+        rect: Rect,
+        title: String,
+        view_tabs: Vec<(Rect, String, bool)>,
+        add_row_rect: Rect,
+        inspector_rect: Rect,
+        body: DrawDecorDbBody,
+    },
+    TocCard {
+        rect: Rect,
+        items: Vec<(Rect, u8, String)>,
+    },
+    CountdownCard {
+        rect: Rect,
+        headline: String,
+        detail: String,
+    },
+}
+
+impl DrawDecor {
+    fn y_span(&self) -> (f32, f32) {
+        match self {
+            DrawDecor::HeadingRule { y, .. } | DrawDecor::Divider { y, .. } => (*y - 2.0, *y + 3.0),
+            DrawDecor::ColumnDivider { y, h, .. } => (*y, *y + *h),
+            DrawDecor::BulletDot { cy, r, .. } => (*cy - *r, *cy + *r),
+            DrawDecor::OrderedMarker {
+                baseline,
+                font_size,
+                ..
+            } => (*baseline - *font_size, *baseline + 6.0),
+            DrawDecor::Checkbox { rect, .. }
+            | DrawDecor::TimePill { rect, .. }
+            | DrawDecor::CalloutCard { rect, .. }
+            | DrawDecor::CodeCard { rect, .. }
+            | DrawDecor::PlaceholderCard { rect, .. }
+            | DrawDecor::FoldBadge { rect, .. }
+            | DrawDecor::BlockBgTint { rect, .. }
+            | DrawDecor::DisplayEquationCard { rect, .. }
+            | DrawDecor::InlineDbCard { rect, .. }
+            | DrawDecor::TocCard { rect, .. }
+            | DrawDecor::CountdownCard { rect, .. } => (rect.y, rect.y + rect.h),
+            DrawDecor::TodoBadges {
+                anchor_rect,
+                timer_rect,
+            } => {
+                let y0 = anchor_rect
+                    .map_or(timer_rect.y, |a| a.y.min(timer_rect.y));
+                let y1 = anchor_rect
+                    .map_or(timer_rect.y + timer_rect.h, |a| {
+                        (a.y + a.h).max(timer_rect.y + timer_rect.h)
+                    });
+                (y0, y1)
+            }
+            DrawDecor::QuoteBox { bg_rect, bar_rect } => (
+                bg_rect.y.min(bar_rect.y),
+                (bg_rect.y + bg_rect.h).max(bar_rect.y + bar_rect.h),
+            ),
+            DrawDecor::TableBg { outer_rect, .. } => (outer_rect.y, outer_rect.y + outer_rect.h),
+            DrawDecor::ImageItem {
+                box_rect,
+                caption,
+                caption_baseline,
+                ..
+            } => {
+                let y1 = if caption.is_some() {
+                    (box_rect.y + box_rect.h).max(*caption_baseline + 6.0)
+                } else {
+                    box_rect.y + box_rect.h
+                };
+                (box_rect.y, y1)
+            }
+        }
+    }
 }
 
 struct VisualLayout {
@@ -444,6 +636,9 @@ struct VisualLayout {
     cells: Vec<CellHit>,
     images: Vec<ImageHit>,
     wikilinks: Vec<WikiLinkHit>,
+    equations: Vec<EquationHit>,
+    tocs: Vec<TocHit>,
+    db_hits: Vec<DbWidgetHit>,
     show_empty_placeholder: bool,
     placeholder_pos: (f32, f32),
 }
@@ -552,16 +747,20 @@ impl NoteCanvasState {
             preedit_cursor: None,
             caret_rect: None,
             pointer_local: None,
+            last_hover_ptr: None,
             hovered_block: None,
             hovered_image: None,
             resizing_image: None,
             dragging_block: None,
+            dragging_slash_scrollbar: false,
             pointer_down: false,
             dragging_selection: false,
             focused: false,
             desired_x: None,
             slash_dismissed_at: None,
             slash_scroll_top: 0,
+            slash_wheel_accum: 0.0,
+            last_slash_vis_rows: SLASH_MAX_VISIBLE,
             visible_viewport: (0.0, MIN_CANVAS_H),
             last_canvas_w: 720.0,
             selection_anchor_rect: None,
@@ -571,7 +770,18 @@ impl NoteCanvasState {
             wikilink_candidates: Vec::new(),
             wikilink_selected_idx: 0,
             wikilink_scroll_top: 0,
+            wikilink_wheel_accum: 0.0,
+            last_wikilink_vis_rows: SLASH_MAX_VISIBLE,
             wikilink_dismissed_at: None,
+            consumed_wheel: false,
+            db_active_view: HashMap::new(),
+            db_view_rev: 0,
+            db_parse_cache: HashMap::new(),
+            hovered_widget_key: 0,
+            find_matches_cache: (u64::MAX, String::new(), Vec::new()),
+            pending_caret_scroll: false,
+            last_slash_query: String::new(),
+            last_wikilink_query: String::new(),
             find_query: String::new(),
             find_active_idx: 0,
             image_cache: ImageCache::default(),
@@ -605,15 +815,30 @@ impl NoteCanvasState {
         self.hovered_image = None;
         self.resizing_image = None;
         self.dragging_block = None;
+        self.dragging_slash_scrollbar = false;
         self.slash_dismissed_at = None;
         self.slash_scroll_top = 0;
+        self.slash_wheel_accum = 0.0;
         self.selection_anchor_rect = None;
         self.hovered_block_menu_idx = None;
         self.hovered_bubble_idx = None;
         self.hovered_img_bar_idx = None;
         self.wikilink_selected_idx = 0;
         self.wikilink_scroll_top = 0;
+        self.wikilink_wheel_accum = 0.0;
         self.wikilink_dismissed_at = None;
+        self.consumed_wheel = false;
+        if switched_note {
+            self.db_active_view.clear();
+            self.db_parse_cache.clear();
+            self.db_view_rev = self.db_view_rev.wrapping_add(1);
+        }
+        self.hovered_widget_key = 0;
+        self.find_matches_cache.0 = u64::MAX;
+        self.find_matches_cache.2.clear();
+        self.pending_caret_scroll = false;
+        self.last_slash_query.clear();
+        self.last_wikilink_query.clear();
         self.preedit.clear();
         self.preedit_cursor = None;
         self.caret_rect = None;
@@ -642,10 +867,125 @@ impl NoteCanvasState {
         self.session.has_selection()
     }
 
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    /// 计算确定性画布绘制版本号（供 `custom_area.revision(...)` 跳过静止帧全量重绘）。
+    pub fn paint_rev(&self, dark: bool) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.session.revision().hash(&mut h);
+        let sel = self.session.core().sel;
+        sel.anchor.block.hash(&mut h);
+        sel.anchor.offset.hash(&mut h);
+        sel.head.block.hash(&mut h);
+        sel.head.offset.hash(&mut h);
+        self.focused.hash(&mut h);
+        self.read_only.hash(&mut h);
+        dark.hash(&mut h);
+        (self.last_canvas_w.round() as i32).hash(&mut h);
+        (self.visible_viewport.0.round() as i32).hash(&mut h);
+        (self.visible_viewport.1.round() as i32).hash(&mut h);
+        self.hovered_block.hash(&mut h);
+        self.hovered_image.hash(&mut h);
+        self.hovered_block_menu_idx.hash(&mut h);
+        self.hovered_bubble_idx.hash(&mut h);
+        self.hovered_img_bar_idx.hash(&mut h);
+        self.hovered_widget_key.hash(&mut h);
+        self.open_block_menu.hash(&mut h);
+        self.selected_image.hash(&mut h);
+        self.slash_selected_idx.hash(&mut h);
+        self.slash_scroll_top.hash(&mut h);
+        self.slash_dismissed_at.hash(&mut h);
+        self.wikilink_selected_idx.hash(&mut h);
+        self.wikilink_scroll_top.hash(&mut h);
+        self.wikilink_dismissed_at.hash(&mut h);
+        self.find_query.hash(&mut h);
+        self.find_active_idx.hash(&mut h);
+        self.preedit.hash(&mut h);
+        self.preedit_cursor.hash(&mut h);
+        self.db_view_rev.hash(&mut h);
+        self.layout_dirty.hash(&mut h);
+        self.dragging_block.is_some().hash(&mut h);
+        self.resizing_image.is_some().hash(&mut h);
+        h.finish()
+    }
+
+    /// 按 `(session.revision(), query)` 缓存全文查找命中列表，避免每帧重复扫描文档。
+    pub fn cached_find_matches(&mut self, query: &str) -> &[(BlockId, usize, usize)] {
+        let rev = self.session.revision();
+        let trimmed = query.trim();
+        if self.find_matches_cache.0 != rev || self.find_matches_cache.1 != trimmed {
+            self.find_matches_cache.0 = rev;
+            self.find_matches_cache.1.clear();
+            self.find_matches_cache.1.push_str(trimmed);
+            self.find_matches_cache.2 = if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                self.session.find_matches(trimmed)
+            };
+        }
+        &self.find_matches_cache.2
+    }
+
     pub fn set_visible_viewport(&mut self, top: f32, bottom: f32) {
         let t = top.max(0.0);
         let b = bottom.max(t + 80.0);
         self.visible_viewport = (t, b);
+    }
+
+    pub fn consumed_wheel_this_frame(&self) -> bool {
+        self.consumed_wheel
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn slash_scroll_top(&self) -> usize {
+        self.slash_scroll_top
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn slash_vis_rows(&self) -> usize {
+        self.last_slash_vis_rows
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn caret_rect(&self) -> Option<Rect> {
+        self.caret_rect
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn db_hit_rect(&self, block_id: BlockId, label_kind: &str) -> Option<Rect> {
+        let layout = self.layout_cache.as_ref()?;
+        layout.db_hits.iter().find_map(|h| {
+            if h.block_id != block_id {
+                return None;
+            }
+            let ok = match (label_kind, &h.action) {
+                ("kanban", DbAction::SwitchView(1)) => true,
+                ("grid", DbAction::SwitchView(0)) => true,
+                ("add_row", DbAction::AddRow) => true,
+                ("checkbox", DbAction::ToggleCheckbox(_, _)) => true,
+                ("select", DbAction::CycleSelect(_, _)) => true,
+                ("inspector", DbAction::OpenInspector) => true,
+                _ => false,
+            };
+            ok.then_some(h.rect)
+        })
+    }
+
+    fn anchor_rect_for_pos(&self, pos: Pos) -> Rect {
+        if let Some(layout) = &self.layout_cache {
+            if let Some(line) = layout.lines.iter().find(|l| {
+                l.block_id == pos.block && pos.offset >= l.byte_start && pos.offset <= l.byte_end
+            }) {
+                return Rect::new(line.x_for_offset(pos.offset), line.y, 1.5, line.h);
+            }
+            if let Some(line) = layout.lines.iter().find(|l| l.block_id == pos.block) {
+                return Rect::new(line.x_for_offset(pos.offset), line.y, 1.5, line.h);
+            }
+        }
+        self.caret_rect
+            .unwrap_or(Rect::new(GUTTER_W + 4.0, 48.0, 1.5, 22.0))
     }
 
     pub fn slash_menu_visible(&self) -> bool {
@@ -821,12 +1161,16 @@ impl NoteCanvasState {
         if rect.w > 1.0 {
             self.last_canvas_w = rect.w;
         }
+        self.consumed_wheel = false;
         let local_ptr = ui.pointer().map(|(mx, my)| (mx - rect.x, my - rect.y));
+        let pointer_moved = self.last_hover_ptr != local_ptr;
+        self.last_hover_ptr = local_ptr;
         self.pointer_local = if resp.hovered() || resp.pressed() {
             local_ptr
         } else {
             None
         };
+        let scroll_dy = ui.input().scroll;
 
         // 浮层悬停命中与光标 shapes（优先于正文命中）
         let mut hover_interactive = false;
@@ -835,6 +1179,7 @@ impl NoteCanvasState {
         self.hovered_bubble_idx = None;
         self.hovered_img_bar_idx = None;
         self.hovered_image = None;
+        let mut next_widget_key: u64 = 0;
         if let Some(drag) = self.resizing_image {
             hover_cursor = Some(match drag.side {
                 ImageHandleSide::Corner => CursorIcon::ResizeNwse,
@@ -846,20 +1191,58 @@ impl NoteCanvasState {
         {
             let mut over_overlay = false;
             if let Some(slash) = self.compute_slash_overlay(self.last_canvas_w) {
-                if let Some(item) = slash.items.iter().find(|it| it.rect.contains(px, py)) {
-                    self.slash_selected_idx = item.abs_idx;
-                    hover_interactive = true;
+                self.last_slash_vis_rows = slash.vis_rows.max(1);
+                if slash.card.contains(px, py) {
                     over_overlay = true;
-                } else if slash.card.contains(px, py) {
-                    over_overlay = true;
+                    if scroll_dy.abs() > 0.01 && slash.total_count > slash.vis_rows {
+                        self.consumed_wheel = true;
+                        self.slash_wheel_accum += scroll_dy;
+                        let max_top = slash.total_count.saturating_sub(slash.vis_rows);
+                        while self.slash_wheel_accum >= SLASH_ROW_H {
+                            self.slash_scroll_top = (self.slash_scroll_top + 1).min(max_top);
+                            self.slash_wheel_accum -= SLASH_ROW_H;
+                        }
+                        while self.slash_wheel_accum <= -SLASH_ROW_H {
+                            self.slash_scroll_top = self.slash_scroll_top.saturating_sub(1);
+                            self.slash_wheel_accum += SLASH_ROW_H;
+                        }
+                    } else if scroll_dy.abs() > 0.01 {
+                        self.consumed_wheel = true;
+                    }
+                    if let Some(item) = slash.items.iter().find(|it| it.rect.contains(px, py)) {
+                        if pointer_moved {
+                            self.slash_selected_idx = item.abs_idx;
+                        }
+                        next_widget_key = 0x10_0000 + item.abs_idx as u64;
+                        hover_interactive = true;
+                    }
                 }
             } else if let Some(wl) = self.compute_wikilink_overlay(self.last_canvas_w) {
-                if let Some(item) = wl.items.iter().find(|it| it.rect.contains(px, py)) {
-                    self.wikilink_selected_idx = item.abs_idx;
-                    hover_interactive = true;
+                self.last_wikilink_vis_rows = wl.vis_rows.max(1);
+                if wl.card.contains(px, py) {
                     over_overlay = true;
-                } else if wl.card.contains(px, py) {
-                    over_overlay = true;
+                    if scroll_dy.abs() > 0.01 {
+                        self.consumed_wheel = true;
+                        if wl.total_count > wl.vis_rows {
+                            self.wikilink_wheel_accum += scroll_dy;
+                            let max_top = wl.total_count.saturating_sub(wl.vis_rows);
+                            while self.wikilink_wheel_accum >= SLASH_ROW_H {
+                                self.wikilink_scroll_top = (self.wikilink_scroll_top + 1).min(max_top);
+                                self.wikilink_wheel_accum -= SLASH_ROW_H;
+                            }
+                            while self.wikilink_wheel_accum <= -SLASH_ROW_H {
+                                self.wikilink_scroll_top = self.wikilink_scroll_top.saturating_sub(1);
+                                self.wikilink_wheel_accum += SLASH_ROW_H;
+                            }
+                        }
+                    }
+                    if let Some(item) = wl.items.iter().find(|it| it.rect.contains(px, py)) {
+                        if pointer_moved {
+                            self.wikilink_selected_idx = item.abs_idx;
+                        }
+                        next_widget_key = 0x20_0000 + item.abs_idx as u64;
+                        hover_interactive = true;
+                    }
                 }
             } else if let Some(bmenu) = self.compute_block_menu_overlay(self.last_canvas_w) {
                 if let Some((idx, _)) = bmenu
@@ -926,12 +1309,31 @@ impl NoteCanvasState {
                 }
                 self.hovered_block = layout.hit_block_at(px, py).map(|b| b.block_id);
                 if hover_cursor.is_none() {
+                    let db_hov = layout
+                        .db_hits
+                        .iter()
+                        .position(|d| d.rect.contains(px, py));
+                    let toc_hov = layout.tocs.iter().position(|t| t.rect.contains(px, py));
+                    let eq_hov = layout
+                        .equations
+                        .iter()
+                        .position(|eq| eq.rect.contains(px, py));
+                    if let Some(i) = db_hov {
+                        next_widget_key = 0x30_0000 + i as u64;
+                    } else if let Some(i) = toc_hov {
+                        next_widget_key = 0x40_0000 + i as u64;
+                    } else if let Some(i) = eq_hov {
+                        next_widget_key = 0x50_0000 + i as u64;
+                    }
                     hover_interactive = layout.blocks.iter().any(|b| {
                         b.gutter_rect.contains(px, py)
                             || b.fold_rect.is_some_and(|r| r.contains(px, py))
                             || b.checkbox_rect.is_some_and(|r| r.contains(px, py))
                             || b.timer_rect.is_some_and(|r| r.contains(px, py))
                     }) || layout.wikilinks.iter().any(|w| w.rect.contains(px, py))
+                        || eq_hov.is_some()
+                        || toc_hov.is_some()
+                        || db_hov.is_some()
                         || layout.decors.iter().any(|d| {
                             matches!(d, DrawDecor::FoldBadge { rect: r, .. } if r.contains(px, py))
                         });
@@ -947,6 +1349,7 @@ impl NoteCanvasState {
         } else if !resp.pressed() {
             self.hovered_block = None;
         }
+        self.hovered_widget_key = next_widget_key;
 
         // 1. 指针点击、拖拽选区与图片缩放手柄拖拽
         if resp.pressed() {
@@ -975,6 +1378,14 @@ impl NoteCanvasState {
                     self.invalidate_layout();
                 }
                 self.resizing_image = Some(drag);
+            } else if self.dragging_slash_scrollbar
+                && let Some((_px, py)) = local_ptr
+                && let Some(slash) = self.compute_slash_overlay(self.last_canvas_w)
+                && let Some(track) = slash.scrollbar_track
+            {
+                let max_top = slash.total_count.saturating_sub(slash.vis_rows);
+                let t = ((py - track.y) / track.h.max(1.0)).clamp(0.0, 1.0);
+                self.slash_scroll_top = (t * max_top as f32).round() as usize;
             } else if let Some(mut drag) = self.dragging_block
                 && let Some((_px, py)) = local_ptr
             {
@@ -1041,6 +1452,7 @@ impl NoteCanvasState {
             }
             self.pointer_down = false;
             self.dragging_selection = false;
+            self.dragging_slash_scrollbar = false;
         }
 
         // 2. 双击选词
@@ -1117,16 +1529,25 @@ impl NoteCanvasState {
         }
 
         // 5. 键盘快捷键与编辑命令（仅聚焦时处理）
+        let prev_head = self.session.core().sel.head;
+        let prev_rev = self.session.revision();
         if resp.focused() {
             self.handle_keyboard(ui, resp, &mut actions);
         }
 
-        // 若斜杠上下文变化或消失，清理 Esc 忽略记录并收拢索引与滚动窗
+        // 若斜杠上下文变化或消失，清理 Esc 忽略记录并在查询词变更时重置滚动位置
         match self.session.slash_query() {
             Some((bid, slash_at, q)) => {
                 if self.slash_dismissed_at.is_some_and(|d| d != (bid, slash_at)) {
                     self.slash_dismissed_at = None;
                     self.slash_scroll_top = 0;
+                    self.slash_wheel_accum = 0.0;
+                }
+                if self.last_slash_query != q {
+                    self.last_slash_query = q.clone();
+                    self.slash_selected_idx = 0;
+                    self.slash_scroll_top = 0;
+                    self.slash_wheel_accum = 0.0;
                 }
                 let count = slash_items(&q).len();
                 if count == 0 {
@@ -1136,13 +1557,17 @@ impl NoteCanvasState {
                     if self.slash_selected_idx >= count {
                         self.slash_selected_idx = count - 1;
                     }
-                    self.sync_slash_scroll(count);
+                    let vis = self.last_slash_vis_rows.clamp(1, SLASH_MAX_VISIBLE);
+                    let max_top = count.saturating_sub(vis);
+                    self.slash_scroll_top = self.slash_scroll_top.min(max_top);
                 }
             }
             None => {
                 self.slash_dismissed_at = None;
                 self.slash_selected_idx = 0;
                 self.slash_scroll_top = 0;
+                self.slash_wheel_accum = 0.0;
+                self.last_slash_query.clear();
             }
         }
 
@@ -1151,6 +1576,13 @@ impl NoteCanvasState {
                 if self.wikilink_dismissed_at.is_some_and(|d| d != (bid, open_at)) {
                     self.wikilink_dismissed_at = None;
                     self.wikilink_scroll_top = 0;
+                    self.wikilink_wheel_accum = 0.0;
+                }
+                if self.last_wikilink_query != q {
+                    self.last_wikilink_query = q.clone();
+                    self.wikilink_selected_idx = 0;
+                    self.wikilink_scroll_top = 0;
+                    self.wikilink_wheel_accum = 0.0;
                 }
                 let count = self.filtered_wikilink_items(&q).len();
                 if count == 0 {
@@ -1160,26 +1592,43 @@ impl NoteCanvasState {
                     if self.wikilink_selected_idx >= count {
                         self.wikilink_selected_idx = count - 1;
                     }
-                    let vis = count.clamp(1, SLASH_MAX_VISIBLE);
-                    if self.wikilink_selected_idx < self.wikilink_scroll_top {
-                        self.wikilink_scroll_top = self.wikilink_selected_idx;
-                    } else if self.wikilink_selected_idx >= self.wikilink_scroll_top + vis {
-                        self.wikilink_scroll_top = self.wikilink_selected_idx + 1 - vis;
-                    }
+                    let vis = self.last_wikilink_vis_rows.clamp(1, SLASH_MAX_VISIBLE);
+                    let max_top = count.saturating_sub(vis);
+                    self.wikilink_scroll_top = self.wikilink_scroll_top.min(max_top);
                 }
             }
             None => {
                 self.wikilink_dismissed_at = None;
                 self.wikilink_selected_idx = 0;
                 self.wikilink_scroll_top = 0;
+                self.wikilink_wheel_accum = 0.0;
+                self.last_wikilink_query.clear();
             }
+        }
+
+        if resp.focused()
+            && (self.session.core().sel.head != prev_head || self.session.revision() != prev_rev)
+        {
+            self.pending_caret_scroll = true;
+        }
+        if self.pending_caret_scroll
+            && !self.layout_dirty
+            && let Some(layout) = &self.layout_cache
+            && let Some(li) = layout.line_index_for_pos(self.session.core().sel.head)
+        {
+            let line = &layout.lines[li];
+            actions.push(CanvasAction::EnsureCaretVisible {
+                top: line.y,
+                bottom: line.y + line.h,
+            });
+            self.pending_caret_scroll = false;
         }
 
         actions
     }
 
     fn sync_slash_scroll(&mut self, total_count: usize) {
-        let vis = total_count.clamp(1, SLASH_MAX_VISIBLE);
+        let vis = total_count.clamp(1, self.last_slash_vis_rows.clamp(1, SLASH_MAX_VISIBLE));
         if self.slash_selected_idx < self.slash_scroll_top {
             self.slash_scroll_top = self.slash_selected_idx;
         } else if self.slash_selected_idx >= self.slash_scroll_top + vis {
@@ -1189,20 +1638,57 @@ impl NoteCanvasState {
         self.slash_scroll_top = self.slash_scroll_top.min(max_top);
     }
 
+    fn sync_wikilink_scroll(&mut self, total_count: usize) {
+        let vis = total_count.clamp(1, self.last_wikilink_vis_rows.clamp(1, SLASH_MAX_VISIBLE));
+        if self.wikilink_selected_idx < self.wikilink_scroll_top {
+            self.wikilink_scroll_top = self.wikilink_selected_idx;
+        } else if self.wikilink_selected_idx >= self.wikilink_scroll_top + vis {
+            self.wikilink_scroll_top = self.wikilink_selected_idx + 1 - vis;
+        }
+        let max_top = total_count.saturating_sub(vis);
+        self.wikilink_scroll_top = self.wikilink_scroll_top.min(max_top);
+    }
+
     fn handle_pointer_press(&mut self, px: f32, py: f32, actions: &mut Vec<CanvasAction>) {
         // 0. 浮层命中优先：斜杠下拉菜单 -> 块操作菜单 -> 选区格式气泡
         if let Some(slash) = self.compute_slash_overlay(self.last_canvas_w) {
+            if let Some(track) = slash.scrollbar_track
+                && track.contains(px, py)
+            {
+                let max_top = slash.total_count.saturating_sub(slash.vis_rows);
+                let t = ((py - track.y) / track.h.max(1.0)).clamp(0.0, 1.0);
+                self.slash_scroll_top = (t * max_top as f32).round() as usize;
+                self.dragging_slash_scrollbar = true;
+                return;
+            }
             if let Some(item) = slash.items.iter().find(|it| it.rect.contains(px, py)) {
                 let cmd = item.cmd;
                 let needs_image = self.session.apply_slash_command(cmd);
                 self.dirty = true;
                 self.slash_selected_idx = 0;
                 self.slash_scroll_top = 0;
+                self.slash_wheel_accum = 0.0;
                 self.desired_x = None;
                 self.invalidate_layout();
                 actions.push(CanvasAction::DocumentEdited);
                 if needs_image {
                     actions.push(CanvasAction::RequestInsertImage);
+                } else if matches!(cmd, SlashCommand::Equation | SlashCommand::InlineEquation) {
+                    let pos = self.session.core().sel.head;
+                    let eq_pos = Pos::new(pos.block, pos.offset.saturating_sub('\u{fffc}'.len_utf8()));
+                    let fallback_pos = Pos::new(pos.block, 0);
+                    let target_pos = if self.session.equation_at(eq_pos).is_some() {
+                        eq_pos
+                    } else if self.session.equation_at(pos).is_some() {
+                        pos
+                    } else {
+                        fallback_pos
+                    };
+                    let source = self.session.equation_at(target_pos).unwrap_or_default();
+                    actions.push(CanvasAction::EditEquation {
+                        pos: target_pos,
+                        source,
+                    });
                 }
                 return;
             }
@@ -1380,6 +1866,110 @@ impl NoteCanvasState {
         }
 
         self.selected_image = None;
+
+        // 内联数据库 / 实时目录 / 公式块命中（优先于光标落点）
+        if let Some(db_hit) = self
+            .layout_cache
+            .as_ref()
+            .and_then(|l| l.db_hits.iter().rev().find(|h| h.rect.contains(px, py)))
+            .map(|h| (h.block_id, h.action.clone()))
+        {
+            self.open_block_menu = None;
+            let (bid, act) = db_hit;
+            match act {
+                DbAction::SwitchView(v_idx) => {
+                    self.db_active_view.insert(bid, v_idx);
+                    self.db_view_rev = self.db_view_rev.wrapping_add(1);
+                    self.invalidate_layout();
+                }
+                DbAction::AddRow if !self.read_only => {
+                    if let Some(mut base) = self.session.inline_db(bid) {
+                        let n = base.tables.first().map_or(1, |t| t.records.len() + 1);
+                        database::db_add_row(&mut base, &format!("新记录 {n}"));
+                        self.session.update_inline_db(bid, &base);
+                        self.dirty = true;
+                        self.invalidate_layout();
+                        actions.push(CanvasAction::DocumentEdited);
+                    }
+                }
+                DbAction::OpenInspector if !self.read_only => {
+                    actions.push(CanvasAction::OpenDatabaseInspector { block_id: bid });
+                }
+                DbAction::ToggleSort(fid) => {
+                    let v_idx = self.db_active_view.get(&bid).copied().unwrap_or(0);
+                    if let Some(mut base) = self.session.inline_db(bid)
+                        && database::db_toggle_sort(&mut base, v_idx, fid)
+                    {
+                        self.session.update_inline_db(bid, &base);
+                        self.dirty = true;
+                        self.invalidate_layout();
+                        actions.push(CanvasAction::DocumentEdited);
+                    }
+                }
+                DbAction::ToggleCheckbox(rid, fid) if !self.read_only => {
+                    if let Some(mut base) = self.session.inline_db(bid)
+                        && database::db_toggle_checkbox(&mut base, rid, fid)
+                    {
+                        self.session.update_inline_db(bid, &base);
+                        self.dirty = true;
+                        self.invalidate_layout();
+                        actions.push(CanvasAction::DocumentEdited);
+                    }
+                }
+                DbAction::CycleSelect(rid, fid) if !self.read_only => {
+                    if let Some(mut base) = self.session.inline_db(bid)
+                        && database::db_cycle_select(&mut base, rid, fid)
+                    {
+                        self.session.update_inline_db(bid, &base);
+                        self.dirty = true;
+                        self.invalidate_layout();
+                        actions.push(CanvasAction::DocumentEdited);
+                    }
+                }
+                DbAction::EditCell {
+                    rec_id,
+                    field_id,
+                    field_name,
+                    current_value,
+                } if !self.read_only => {
+                    actions.push(CanvasAction::EditDatabaseCell {
+                        block_id: bid,
+                        rec_id,
+                        field_id,
+                        field_name,
+                        current_value,
+                    });
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if let Some(toc_bid) = self
+            .layout_cache
+            .as_ref()
+            .and_then(|l| l.tocs.iter().rev().find(|t| t.rect.contains(px, py)))
+            .map(|t| t.block_id)
+        {
+            self.open_block_menu = None;
+            actions.push(CanvasAction::JumpToBlock { block_id: toc_bid });
+            return;
+        }
+
+        if !self.read_only
+            && let Some(eq) = self
+                .layout_cache
+                .as_ref()
+                .and_then(|l| l.equations.iter().rev().find(|e| e.rect.contains(px, py)))
+                .map(|e| (e.pos, e.source.clone()))
+        {
+            self.open_block_menu = None;
+            actions.push(CanvasAction::EditEquation {
+                pos: eq.0,
+                source: eq.1,
+            });
+            return;
+        }
 
         enum HitAction {
             Gutter(BlockId),
@@ -1595,8 +2185,12 @@ impl NoteCanvasState {
         let mut consumed_down = false;
         let mut consumed_enter = false;
         let mut consumed_escape = false;
+        let mut consumed_tab = false;
+        let mut consumed_home_end = false;
+        let ctrl_n = has_shortcut(&shortcuts, Shortcut::new('n').ctrl());
+        let ctrl_p = has_shortcut(&shortcuts, Shortcut::new('p').ctrl());
 
-        // 斜杠菜单键盘导航（仅在未按 Esc 暂时关闭时截获 Up/Down/Enter/Escape）
+        // 斜杠菜单键盘导航（仅在未按 Esc 暂时关闭时截获 Up/Down/PageUp/PageDown/Home/End/Ctrl+N/P/Enter/Tab/Escape）
         if let Some((bid, slash_at, query)) = self.session.slash_query()
             && self.slash_dismissed_at != Some((bid, slash_at))
         {
@@ -1606,7 +2200,9 @@ impl NoteCanvasState {
                 self.slash_dismissed_at = Some((bid, slash_at));
                 consumed_escape = true;
             } else if !items.is_empty() {
-                if !alt_up && ui.key_pressed_on(resp, Key::Up) {
+                let slash_up = (!alt_up && ui.key_pressed_on(resp, Key::Up)) || ctrl_p;
+                let slash_down = (!alt_down && ui.key_pressed_on(resp, Key::Down)) || ctrl_n;
+                if slash_up {
                     self.slash_selected_idx = if self.slash_selected_idx == 0 {
                         items.len() - 1
                     } else {
@@ -1614,21 +2210,62 @@ impl NoteCanvasState {
                     };
                     self.sync_slash_scroll(items.len());
                     consumed_up = true;
-                } else if !alt_down && ui.key_pressed_on(resp, Key::Down) {
+                } else if slash_down {
                     self.slash_selected_idx = (self.slash_selected_idx + 1) % items.len();
                     self.sync_slash_scroll(items.len());
                     consumed_down = true;
-                } else if ui.key_pressed_on(resp, Key::Enter) {
+                } else if ui.key_pressed_on(resp, Key::Home) && !command_held {
+                    self.slash_selected_idx = 0;
+                    self.sync_slash_scroll(items.len());
+                    consumed_home_end = true;
+                } else if ui.key_pressed_on(resp, Key::End) && !command_held {
+                    self.slash_selected_idx = items.len() - 1;
+                    self.sync_slash_scroll(items.len());
+                    consumed_home_end = true;
+                } else if ui.key_pressed_on(resp, Key::PageDown) {
+                    ui.take_key(Key::PageDown);
+                    let step = self.last_slash_vis_rows.max(1);
+                    self.slash_selected_idx = (self.slash_selected_idx + step).min(items.len() - 1);
+                    self.sync_slash_scroll(items.len());
+                    consumed_down = true;
+                } else if ui.key_pressed_on(resp, Key::PageUp) {
+                    ui.take_key(Key::PageUp);
+                    let step = self.last_slash_vis_rows.max(1);
+                    self.slash_selected_idx = self.slash_selected_idx.saturating_sub(step);
+                    self.sync_slash_scroll(items.len());
+                    consumed_up = true;
+                } else if ui.key_pressed_on(resp, Key::Enter) || ui.key_pressed_on(resp, Key::Tab) {
+                    if ui.key_pressed_on(resp, Key::Tab) {
+                        ui.take_key(Key::Tab);
+                        consumed_tab = true;
+                    }
                     let idx = self.slash_selected_idx.min(items.len() - 1);
                     let cmd = items[idx].cmd;
                     let needs_image = self.session.apply_slash_command(cmd);
                     self.dirty = true;
                     self.slash_selected_idx = 0;
                     self.slash_scroll_top = 0;
+                    self.slash_wheel_accum = 0.0;
                     self.desired_x = None;
                     actions.push(CanvasAction::DocumentEdited);
                     if needs_image {
                         actions.push(CanvasAction::RequestInsertImage);
+                    } else if matches!(cmd, SlashCommand::Equation | SlashCommand::InlineEquation) {
+                        let pos = self.session.core().sel.head;
+                        let eq_pos = Pos::new(pos.block, pos.offset.saturating_sub('\u{fffc}'.len_utf8()));
+                        let fallback_pos = Pos::new(pos.block, 0);
+                        let target_pos = if self.session.equation_at(eq_pos).is_some() {
+                            eq_pos
+                        } else if self.session.equation_at(pos).is_some() {
+                            pos
+                        } else {
+                            fallback_pos
+                        };
+                        let source = self.session.equation_at(target_pos).unwrap_or_default();
+                        actions.push(CanvasAction::EditEquation {
+                            pos: target_pos,
+                            source,
+                        });
                     }
                     consumed_enter = true;
                 }
@@ -1646,17 +2283,46 @@ impl NoteCanvasState {
                 self.wikilink_dismissed_at = Some((bid, open_at));
                 consumed_escape = true;
             } else if !items.is_empty() {
-                if !alt_up && ui.key_pressed_on(resp, Key::Up) {
+                let wl_up = (!alt_up && ui.key_pressed_on(resp, Key::Up)) || ctrl_p;
+                let wl_down = (!alt_down && ui.key_pressed_on(resp, Key::Down)) || ctrl_n;
+                if wl_up {
                     self.wikilink_selected_idx = if self.wikilink_selected_idx == 0 {
                         items.len() - 1
                     } else {
                         self.wikilink_selected_idx - 1
                     };
+                    self.sync_wikilink_scroll(items.len());
                     consumed_up = true;
-                } else if !alt_down && ui.key_pressed_on(resp, Key::Down) {
+                } else if wl_down {
                     self.wikilink_selected_idx = (self.wikilink_selected_idx + 1) % items.len();
+                    self.sync_wikilink_scroll(items.len());
                     consumed_down = true;
-                } else if ui.key_pressed_on(resp, Key::Enter) {
+                } else if ui.key_pressed_on(resp, Key::Home) && !command_held {
+                    self.wikilink_selected_idx = 0;
+                    self.sync_wikilink_scroll(items.len());
+                    consumed_home_end = true;
+                } else if ui.key_pressed_on(resp, Key::End) && !command_held {
+                    self.wikilink_selected_idx = items.len() - 1;
+                    self.sync_wikilink_scroll(items.len());
+                    consumed_home_end = true;
+                } else if ui.key_pressed_on(resp, Key::PageDown) {
+                    ui.take_key(Key::PageDown);
+                    let step = self.last_wikilink_vis_rows.max(1);
+                    self.wikilink_selected_idx =
+                        (self.wikilink_selected_idx + step).min(items.len() - 1);
+                    self.sync_wikilink_scroll(items.len());
+                    consumed_down = true;
+                } else if ui.key_pressed_on(resp, Key::PageUp) {
+                    ui.take_key(Key::PageUp);
+                    let step = self.last_wikilink_vis_rows.max(1);
+                    self.wikilink_selected_idx = self.wikilink_selected_idx.saturating_sub(step);
+                    self.sync_wikilink_scroll(items.len());
+                    consumed_up = true;
+                } else if ui.key_pressed_on(resp, Key::Enter) || ui.key_pressed_on(resp, Key::Tab) {
+                    if ui.key_pressed_on(resp, Key::Tab) {
+                        ui.take_key(Key::Tab);
+                        consumed_tab = true;
+                    }
                     let idx = self.wikilink_selected_idx.min(items.len() - 1);
                     let target = items[idx].0.clone();
                     if self.session.apply_wikilink(&target) {
@@ -1761,13 +2427,58 @@ impl NoteCanvasState {
             self.dirty = true;
             actions.push(CanvasAction::DocumentEdited);
         }
+        if has_shortcut(&shortcuts, Shortcut::command('4').shift()) {
+            self.session.turn_current_into(RichBlockKind::Todo);
+            self.dirty = true;
+            self.invalidate_layout();
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('5').shift()) {
+            self.session.turn_current_into(RichBlockKind::Bullet);
+            self.dirty = true;
+            self.invalidate_layout();
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('6').shift()) {
+            self.session.turn_current_into(RichBlockKind::Ordered);
+            self.dirty = true;
+            self.invalidate_layout();
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('7').shift()) {
+            self.session.insert_toggle();
+            self.dirty = true;
+            self.invalidate_layout();
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('8').shift()) {
+            self.session.turn_current_into(RichBlockKind::Code(String::new()));
+            self.dirty = true;
+            self.invalidate_layout();
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('9').shift()) {
+            self.session.turn_current_into(RichBlockKind::Quote);
+            self.dirty = true;
+            self.invalidate_layout();
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('m').shift()) {
+            if let Some(pos) = self.session.insert_display_equation(r"\sum_{i=1}^n x_i^2") {
+                let source = self.session.equation_at(pos).unwrap_or_default();
+                self.dirty = true;
+                self.invalidate_layout();
+                actions.push(CanvasAction::DocumentEdited);
+                actions.push(CanvasAction::EditEquation { pos, source });
+            }
+        }
         if has_shortcut(&shortcuts, Shortcut::command('d')) {
             let cur = self.session.current_block_id();
             self.session.duplicate_block(cur);
             self.dirty = true;
             actions.push(CanvasAction::DocumentEdited);
         }
-        if alt_up {
+        if alt_up || has_shortcut(&shortcuts, Shortcut::command(Key::Up).shift()) {
             let cur = self.session.current_block_id();
             if self.session.move_block_up(cur) {
                 self.dirty = true;
@@ -1776,7 +2487,7 @@ impl NoteCanvasState {
             }
             consumed_up = true;
         }
-        if alt_down {
+        if alt_down || has_shortcut(&shortcuts, Shortcut::command(Key::Down).shift()) {
             let cur = self.session.current_block_id();
             if self.session.move_block_down(cur) {
                 self.dirty = true;
@@ -1816,7 +2527,14 @@ impl NoteCanvasState {
 
         // 结构与文本编辑键
         if !consumed_enter && ui.key_pressed_on(resp, Key::Enter) {
-            if command_held
+            if command_held && (shift_held || has_shift_for(&shortcuts, Key::Enter)) {
+                let cur = self.session.current_block_id();
+                if self.session.toggle_fold(cur) {
+                    self.dirty = true;
+                    self.invalidate_layout();
+                    actions.push(CanvasAction::DocumentEdited);
+                }
+            } else if command_held
                 && self.session.active_block_kind() == Some(RichBlockKind::Todo)
             {
                 let cur = self.session.current_block_id();
@@ -1878,7 +2596,7 @@ impl NoteCanvasState {
             self.desired_x = None;
             actions.push(CanvasAction::DocumentEdited);
         }
-        if ui.key_pressed_on(resp, Key::Tab) {
+        if !consumed_tab && ui.key_pressed_on(resp, Key::Tab) {
             let outdent = shift_held || has_shift_for(&shortcuts, Key::Tab);
             ui.take_key(Key::Tab);
             if outdent {
@@ -1912,19 +2630,50 @@ impl NoteCanvasState {
             self.session.move_caret_right(ext);
         }
 
-        if ui.key_pressed_on(resp, Key::Home) {
+        if !consumed_home_end
+            && (has_shortcut(&shortcuts, Shortcut::command(Key::Home))
+                || has_shortcut(&shortcuts, Shortcut::command(Key::Home).shift())
+                || has_shortcut(&shortcuts, Shortcut::command(Key::Up)))
+        {
+            let ext = shift_held || has_shift_for(&shortcuts, Key::Home);
+            self.jump_doc_edge(false, ext);
+            consumed_home_end = true;
+            consumed_up = true;
+        }
+        if !consumed_home_end
+            && (has_shortcut(&shortcuts, Shortcut::command(Key::End))
+                || has_shortcut(&shortcuts, Shortcut::command(Key::End).shift())
+                || has_shortcut(&shortcuts, Shortcut::command(Key::Down)))
+        {
+            let ext = shift_held || has_shift_for(&shortcuts, Key::End);
+            self.jump_doc_edge(true, ext);
+            consumed_home_end = true;
+            consumed_down = true;
+        }
+        if !consumed_home_end && ui.key_pressed_on(resp, Key::Home) {
             let ext = shift_held
                 || has_shift_for(&shortcuts, Key::Home)
                 || has_shift_for(&shortcuts, Key::Left);
             self.desired_x = None;
             self.session.move_home(ext);
         }
-        if ui.key_pressed_on(resp, Key::End) {
+        if !consumed_home_end && ui.key_pressed_on(resp, Key::End) {
             let ext = shift_held
                 || has_shift_for(&shortcuts, Key::End)
                 || has_shift_for(&shortcuts, Key::Right);
             self.desired_x = None;
             self.session.move_end(ext);
+        }
+
+        if !consumed_up && ui.key_pressed_on(resp, Key::PageUp) {
+            ui.take_key(Key::PageUp);
+            self.move_caret_vertical_by(-12, shift_held);
+            consumed_up = true;
+        }
+        if !consumed_down && ui.key_pressed_on(resp, Key::PageDown) {
+            ui.take_key(Key::PageDown);
+            self.move_caret_vertical_by(12, shift_held);
+            consumed_down = true;
         }
 
         if !consumed_up && ui.key_pressed_on(resp, Key::Up) {
@@ -1937,25 +2686,62 @@ impl NoteCanvasState {
         }
     }
 
+    fn jump_doc_edge(&mut self, to_end: bool, extend: bool) {
+        self.desired_x = None;
+        let units: Vec<_> = self
+            .session
+            .core()
+            .units()
+            .into_iter()
+            .filter(|u| u.id != TITLE)
+            .collect();
+        let target = if to_end {
+            units.last().copied()
+        } else {
+            units.first().copied()
+        };
+        if let Some(u) = target {
+            let off = if to_end && u.text {
+                self.session.core().len_of(u.id)
+            } else {
+                0
+            };
+            let pos = Pos::new(u.id, off);
+            if extend {
+                self.session.extend_selection_to(pos);
+            } else {
+                self.session.set_caret(pos);
+            }
+        }
+    }
+
     fn move_caret_vertical(&mut self, dir: i32, extend: bool) {
+        self.move_caret_vertical_by(dir, extend);
+    }
+
+    fn move_caret_vertical_by(&mut self, delta_lines: i32, extend: bool) {
         let head = self.session.core().sel.head;
         let next_pos = if let Some(layout) = &self.layout_cache
             && let Some(line_idx) = layout.line_index_for_pos(head)
+            && !layout.lines.is_empty()
         {
             let cur_line = &layout.lines[line_idx];
             let target_x = self
                 .desired_x
                 .unwrap_or_else(|| cur_line.x_for_offset(head.offset));
             self.desired_x = Some(target_x);
-            let target_idx = if dir < 0 {
-                line_idx.checked_sub(1)
+            let max_i = (layout.lines.len() - 1) as isize;
+            let raw = line_idx as isize + delta_lines as isize;
+            let clamped = raw.clamp(0, max_i) as usize;
+            if clamped == line_idx && delta_lines.abs() == 1 {
+                None
             } else {
-                (line_idx + 1 < layout.lines.len()).then_some(line_idx + 1)
-            };
-            target_idx.map(|i| {
-                let target_line = &layout.lines[i];
-                Pos::new(target_line.block_id, target_line.offset_for_x(target_x))
-            })
+                let target_line = &layout.lines[clamped];
+                Some(Pos::new(
+                    target_line.block_id,
+                    target_line.offset_for_x(target_x),
+                ))
+            }
         } else {
             None
         };
@@ -1980,13 +2766,13 @@ impl NoteCanvasState {
         let Some(idx) = units.iter().position(|u| u.id == head.block) else {
             return;
         };
-        let next_unit = if dir < 0 {
+        let next_unit = if delta_lines < 0 {
             idx.checked_sub(1).map(|i| units[i])
         } else {
             units.get(idx + 1).copied()
         };
         if let Some(u) = next_unit {
-            let pos = if dir < 0 && u.text {
+            let pos = if delta_lines < 0 && u.text {
                 Pos::new(u.id, self.session.core().len_of(u.id))
             } else {
                 Pos::new(u.id, 0)
@@ -2007,6 +2793,7 @@ impl NoteCanvasState {
 
         let key = LayoutKey {
             revision: self.session.revision(),
+            db_view_rev: self.db_view_rev,
             width_px: rect.w.round() as i32,
             dark,
             preedit: self.preedit.clone(),
@@ -2019,14 +2806,29 @@ impl NoteCanvasState {
                 let Self {
                     session,
                     image_cache,
+                    db_active_view,
+                    db_parse_cache,
                     ..
                 } = self;
-                build_layout(frame, rect.w, session, image_cache)
+                build_layout(
+                    frame,
+                    rect.w,
+                    session,
+                    image_cache,
+                    db_active_view,
+                    db_parse_cache,
+                )
             };
             self.total_height = layout.total_height;
             self.layout_cache = Some(layout);
             self.layout_key = Some(key);
             self.layout_dirty = false;
+        }
+
+        // 预先刷新查找结果缓存，避免在绘制闭包内重复全量扫描文档
+        if !self.find_query.is_empty() {
+            let q = self.find_query.clone();
+            let _ = self.cached_find_matches(&q);
         }
 
         let ox = rect.x;
@@ -2036,7 +2838,22 @@ impl NoteCanvasState {
         let head = self.session.core().sel.head;
         let has_range_sel = !self.session.core().sel.is_collapsed();
         let active_cell = self.session.core().cell_of(head.block);
-        let units = self.session.core().units();
+        let units = if has_range_sel {
+            self.session.core().units()
+        } else {
+            Vec::new()
+        };
+        let has_vp = self.visible_viewport.1 > self.visible_viewport.0;
+        let cull_top = if has_vp {
+            (self.visible_viewport.0 - 96.0).max(0.0)
+        } else {
+            0.0
+        };
+        let cull_bot = if has_vp {
+            self.visible_viewport.1 + 96.0
+        } else {
+            f32::INFINITY
+        };
 
         let mut computed_caret: Option<Rect> = None;
         let mut first_sel_rect: Option<Rect> = None;
@@ -2049,8 +2866,12 @@ impl NoteCanvasState {
                 return;
             };
 
-            // 2. 装饰容器层（引用/提示框/代码块/表格底色/分割线/标题底线）
+            // 2. 装饰容器层（引用/提示框/代码块/表格底色/分割线/标题底线，视口裁剪）
             for decor in &layout.decors {
+                let (dy0, dy1) = decor.y_span();
+                if dy1 < cull_top || dy0 > cull_bot {
+                    continue;
+                }
                 match decor {
                     DrawDecor::BlockBgTint {
                         rect: br,
@@ -2158,6 +2979,148 @@ impl NoteCanvasState {
                             rect,
                         );
                     }
+                    DrawDecor::DisplayEquationCard {
+                        rect: er,
+                        rendered,
+                        raw,
+                    } => {
+                        let r = Rect::new(ox + er.x, oy + er.y, er.w, er.h);
+                        let bg = if dark {
+                            Color::hex(0x191D2C)
+                        } else {
+                            Color::hex(0xF5F6FC)
+                        };
+                        let stroke = Color::hex(0x6366F1).alpha(if dark { 0.40 } else { 0.25 });
+                        frame.rounded(r, 8.0, bg);
+                        frame.stroke_rounded(r, 8.0, StrokeStyle::new(1.0), stroke, rect);
+                        frame.text_line(
+                            Font::mono(10.5).weight(FontWeight::SEMIBOLD),
+                            (r.x + 10.0, r.y + 16.0),
+                            "∑ 公式",
+                            TextDirection::Ltr,
+                            Color::hex(0x6366F1),
+                            rect,
+                        );
+                        let eq_font = Font::ui(18.5).weight(FontWeight::MEDIUM);
+                        let eq_w = frame.measure_line(eq_font, rendered, TextDirection::Ltr);
+                        frame.text_line(
+                            eq_font,
+                            (r.x + ((r.w - eq_w) * 0.5).max(16.0), r.y + 42.0),
+                            rendered,
+                            TextDirection::Ltr,
+                            theme.foreground,
+                            rect,
+                        );
+                        let hint_font = Font::mono(10.5);
+                        let hint = if raw.chars().count() > 64 {
+                            format!("{}…  (点击编辑)", raw.chars().take(60).collect::<String>())
+                        } else {
+                            format!("{raw}  (点击编辑)")
+                        };
+                        let hw = frame.measure_line(hint_font, &hint, TextDirection::Ltr);
+                        frame.text_line(
+                            hint_font,
+                            (r.x + ((r.w - hw) * 0.5).max(12.0), r.y + r.h - 9.0),
+                            &hint,
+                            TextDirection::Ltr,
+                            theme.muted_foreground.alpha(0.75),
+                            rect,
+                        );
+                    }
+                    DrawDecor::TocCard { rect: tr, items } => {
+                        let r = Rect::new(ox + tr.x, oy + tr.y, tr.w, tr.h);
+                        frame.rounded(r, 8.0, theme.muted.alpha(if dark { 0.45 } else { 0.55 }));
+                        frame.stroke_rounded(r, 8.0, StrokeStyle::new(1.0), theme.border, rect);
+                        frame.text_line(
+                            Font::ui(11.5).weight(FontWeight::SEMIBOLD),
+                            (r.x + 12.0, r.y + 18.0),
+                            "📑 目录（点击跳转）",
+                            TextDirection::Ltr,
+                            theme.muted_foreground,
+                            rect,
+                        );
+                        if items.is_empty() {
+                            frame.text_line(
+                                Font::ui(12.0),
+                                (r.x + 12.0, r.y + 40.0),
+                                "暂无标题，插入 H1–H3 后自动生成目录",
+                                TextDirection::Ltr,
+                                theme.muted_foreground.alpha(0.75),
+                                rect,
+                            );
+                        } else {
+                            let tf = Font::ui(12.5);
+                            for (ir, lvl, txt) in items {
+                                let mr = Rect::new(ox + ir.x, oy + ir.y, ir.w, ir.h);
+                                let hovered = self
+                                    .pointer_local
+                                    .is_some_and(|(px, py)| ir.contains(px, py));
+                                if hovered {
+                                    frame.rounded(mr, 4.0, theme.accent.alpha(if dark { 0.22 } else { 0.12 }));
+                                }
+                                let indent = (*lvl as f32 - 1.0).max(0.0) * 14.0;
+                                frame.text_line(
+                                    tf,
+                                    (mr.x + 6.0 + indent, mr.y + 14.5),
+                                    txt,
+                                    TextDirection::Ltr,
+                                    if hovered { theme.accent } else { theme.foreground },
+                                    rect,
+                                );
+                            }
+                        }
+                    }
+                    DrawDecor::CountdownCard {
+                        rect: cr,
+                        headline,
+                        detail,
+                    } => {
+                        let r = Rect::new(ox + cr.x, oy + cr.y, cr.w, cr.h);
+                        let bg = Color::hex(0x4E83FD).alpha(if dark { 0.18 } else { 0.09 });
+                        let stroke = Color::hex(0x4E83FD).alpha(if dark { 0.45 } else { 0.28 });
+                        frame.rounded(r, 8.0, bg);
+                        frame.stroke_rounded(r, 8.0, StrokeStyle::new(1.0), stroke, rect);
+                        frame.text_line(
+                            Font::ui(15.0).weight(FontWeight::BOLD),
+                            (r.x + 14.0, r.y + 25.0),
+                            headline,
+                            TextDirection::Ltr,
+                            theme.accent,
+                            rect,
+                        );
+                        frame.text_line(
+                            Font::ui(11.5),
+                            (r.x + 14.0, r.y + 44.0),
+                            detail,
+                            TextDirection::Ltr,
+                            theme.muted_foreground,
+                            rect,
+                        );
+                    }
+                    DrawDecor::InlineDbCard {
+                        rect: dr,
+                        title,
+                        view_tabs,
+                        add_row_rect,
+                        inspector_rect,
+                        body,
+                    } => {
+                        paint_inline_db_card(
+                            frame,
+                            rect,
+                            ox,
+                            oy,
+                            theme,
+                            dark,
+                            dr,
+                            title,
+                            view_tabs,
+                            *add_row_rect,
+                            *inspector_rect,
+                            body,
+                            self.pointer_local,
+                        );
+                    }
                     DrawDecor::FoldBadge {
                         rect: fr,
                         label,
@@ -2193,7 +3156,7 @@ impl NoteCanvasState {
                 }
             }
 
-            // 3. 选区高亮矩形层
+            // 3. 选区高亮矩形层（视口裁剪，仍保留首选区锚点）
             if has_range_sel {
                 for line in &layout.lines {
                     if let Some(sel_range) = self.session.core().range_in(line.block_id, &units) {
@@ -2207,18 +3170,24 @@ impl NoteCanvasState {
                             if first_sel_rect.is_none() {
                                 first_sel_rect = Some(sr_local);
                             }
-                            frame.rounded(
-                                Rect::new(ox + sr_local.x, oy + sr_local.y, sr_local.w, sr_local.h),
-                                2.0,
-                                sel_color,
-                            );
+                            if line.y + line.h >= cull_top && line.y <= cull_bot {
+                                frame.rounded(
+                                    Rect::new(ox + sr_local.x, oy + sr_local.y, sr_local.w, sr_local.h),
+                                    2.0,
+                                    sel_color,
+                                );
+                            }
                         }
                     }
                 }
             }
 
-            // 4. 列表符号、复选框、胶囊、代码块语言标签、提示框 emoji、图片
+            // 4. 列表符号、复选框、胶囊、代码块语言标签、提示框 emoji、图片（视口裁剪）
             for decor in &layout.decors {
+                let (dy0, dy1) = decor.y_span();
+                if dy1 < cull_top || dy0 > cull_bot {
+                    continue;
+                }
                 match decor {
                     DrawDecor::BulletDot { cx, cy, r } => {
                         frame.rounded(
@@ -2457,7 +3426,7 @@ impl NoteCanvasState {
             }
 
             if !self.find_query.is_empty() {
-                let matches = self.session.find_matches(&self.find_query);
+                let matches = &self.find_matches_cache.2;
                 for (mi, (bid, bs, be)) in matches.iter().enumerate() {
                     let is_active = mi == self.find_active_idx;
                     let fill = if is_active {
@@ -2466,6 +3435,9 @@ impl NoteCanvasState {
                         Color::hex(0xFACC15).alpha(if dark { 0.30 } else { 0.34 })
                     };
                     for line in &layout.lines {
+                        if line.y + line.h < cull_top || line.y > cull_bot {
+                            continue;
+                        }
                         if line.block_id != *bid {
                             continue;
                         }
@@ -2487,6 +3459,9 @@ impl NoteCanvasState {
                 }
             }
             for wl in &layout.wikilinks {
+                if wl.rect.y + wl.rect.h < cull_top || wl.rect.y > cull_bot {
+                    continue;
+                }
                 let wr = Rect::new(ox + wl.rect.x, oy + wl.rect.y, wl.rect.w, wl.rect.h);
                 frame.rounded(
                     wr,
@@ -2512,6 +3487,9 @@ impl NoteCanvasState {
             };
 
             for line in &layout.lines {
+                if line.y + line.h < cull_top || line.y > cull_bot {
+                    continue;
+                }
                 for seg in &line.segments {
                     let sx = ox + seg.x;
                     let sy = oy + line.baseline;
@@ -2526,16 +3504,33 @@ impl NoteCanvasState {
                             bg_col,
                         );
                     }
+                    let is_eq = seg
+                        .marks
+                        .inline
+                        .as_ref()
+                        .and_then(Inline::equation)
+                        .is_some();
                     if seg.code_pad {
+                        let pill_bg = if is_eq {
+                            Color::hex(0x6366F1).alpha(if dark { 0.24 } else { 0.11 })
+                        } else {
+                            inline_code_bg
+                        };
                         frame.rounded(
                             Rect::new(sx - 3.0, oy + line.y + 2.5, draw_w + 6.0, line.h - 5.0),
                             4.0,
-                            inline_code_bg,
+                            pill_bg,
                         );
                     }
 
                     let color = if line.is_todo_done || line.is_muted {
                         theme.muted_foreground
+                    } else if is_eq {
+                        if dark {
+                            Color::hex(0xA5B4FC)
+                        } else {
+                            Color::hex(0x4338CA)
+                        }
                     } else if seg.marks.code {
                         inline_code_fg
                     } else if seg.marks.link.is_some() {
@@ -2566,8 +3561,11 @@ impl NoteCanvasState {
                 }
             }
 
-            // 7. 左侧 32px 留白区的 `⋮⋮` 块操作句柄与 `▾/▸` 折叠按钮
+            // 7. 左侧 32px 留白区的 `⋮⋮` 块操作句柄与 `▾/▸` 折叠按钮（视口裁剪）
             for b in &layout.blocks {
+                if b.y + b.h < cull_top || b.y > cull_bot {
+                    continue;
+                }
                 let show_handle = self.hovered_block == Some(b.block_id)
                     || head.block == b.block_id
                     || self.open_block_menu == Some(b.block_id);
@@ -2794,8 +3792,10 @@ impl NoteCanvasState {
         // 9. 思源风格浮动层（绘制在正文之上：`/` 下拉菜单、块操作菜单、图片尺寸条、选区格式气泡）
         frame.within(rect, |frame| {
             if let Some(slash) = self.compute_slash_overlay(rect.w) {
+                self.last_slash_vis_rows = slash.vis_rows.max(1);
                 paint_slash_overlay(frame, rect, ox, oy, theme, dark, &slash, self.slash_selected_idx);
             } else if let Some(wl) = self.compute_wikilink_overlay(rect.w) {
+                self.last_wikilink_vis_rows = wl.vis_rows.max(1);
                 paint_wikilink_overlay(frame, rect, ox, oy, theme, dark, &wl, self.wikilink_selected_idx);
             } else if let Some(bmenu) = self.compute_block_menu_overlay(rect.w) {
                 paint_block_menu_overlay(
@@ -2841,7 +3841,7 @@ impl NoteCanvasState {
 
 // ── 浮动菜单几何与绘制（SiYuan 下拉 / 块菜单 / 选区格式条） ─────────────────
 
-const SLASH_MENU_W: f32 = 252.0;
+const SLASH_MENU_W: f32 = 286.0;
 const SLASH_HEADER_H: f32 = 26.0;
 const SLASH_ROW_H: f32 = 30.0;
 const SLASH_PAD: f32 = 6.0;
@@ -2853,6 +3853,7 @@ struct SlashOverlayItem {
     cmd: SlashCommand,
     label: &'static str,
     shortcut: &'static str,
+    category: &'static str,
 }
 
 struct SlashOverlayGeom {
@@ -2860,7 +3861,9 @@ struct SlashOverlayGeom {
     query: String,
     items: Vec<SlashOverlayItem>,
     total_count: usize,
+    vis_rows: usize,
     scroll_top: usize,
+    scrollbar_track: Option<Rect>,
     empty: bool,
 }
 
@@ -2933,6 +3936,7 @@ struct WikiLinkOverlayGeom {
     query: String,
     items: Vec<WikiLinkOverlayItem>,
     total_count: usize,
+    vis_rows: usize,
     scroll_top: usize,
 }
 
@@ -3104,15 +4108,66 @@ fn slash_cmd_icon(cmd: SlashCommand) -> &'static str {
         SlashCommand::Todo => "☐",
         SlashCommand::Bullet => "•",
         SlashCommand::Ordered => "1.",
+        SlashCommand::Toggle => "▸",
         SlashCommand::Quote => ">",
         SlashCommand::Callout => "!",
         SlashCommand::Code => "</>",
+        SlashCommand::Equation => "∑",
+        SlashCommand::InlineEquation => "ƒx",
+        SlashCommand::Database => "⊞",
+        SlashCommand::Kanban => "◫",
         SlashCommand::Table => "田",
         SlashCommand::Columns2 => "栏",
+        SlashCommand::Toc => "目录",
         SlashCommand::Divider => "—",
+        SlashCommand::Countdown => "⏳",
         SlashCommand::TimeEntry => "⏱",
         SlashCommand::Image => "图",
     }
+}
+
+/// 下拉菜单定位：只要下方还有可读空间（>= min_rows 行）就始终保持在光标**下方**，
+/// 通过收缩可见行数避免在空间尚充足时突然跳到光标上方；先按整行高度取整再计算
+/// 上浮 `y`，确保上方定位时与光标之间严格保持 `6px` 间距。
+#[allow(clippy::too_many_arguments)]
+fn place_dropdown_below_or_above(
+    anchor_top: f32,
+    anchor_bottom: f32,
+    total_count: usize,
+    chrome_h: f32,
+    row_h: f32,
+    max_visible: usize,
+    vis_top: f32,
+    vis_bottom: f32,
+) -> (f32, usize, f32) {
+    let gap = 6.0;
+    let ideal_rows = total_count.clamp(1, max_visible);
+    let min_rows = ideal_rows.min(3);
+    let ideal_h = chrome_h + ideal_rows as f32 * row_h;
+    let min_h = chrome_h + min_rows as f32 * row_h;
+    let room_below = (vis_bottom - anchor_bottom - gap - 4.0).max(0.0);
+    let room_above = (anchor_top - vis_top - gap - 4.0).max(0.0);
+
+    let (below, avail_h) = if room_below >= ideal_h {
+        (true, ideal_h)
+    } else if room_below >= min_h || room_below >= room_above {
+        (true, room_below.min(ideal_h))
+    } else {
+        (false, room_above.min(ideal_h))
+    };
+
+    let vis_rows = if total_count == 0 {
+        1
+    } else {
+        (((avail_h - chrome_h) / row_h).floor() as usize).clamp(1, ideal_rows)
+    };
+    let menu_h = chrome_h + vis_rows as f32 * row_h;
+    let y = if below {
+        anchor_bottom + gap
+    } else {
+        (anchor_top - gap - menu_h).max(vis_top + 4.0)
+    };
+    (y, vis_rows, menu_h)
 }
 
 fn place_vertical_float(
@@ -3182,20 +4237,27 @@ impl NoteCanvasState {
         }
         let all_items = slash_items(&query);
         let total_count = all_items.len();
-        let vis_rows = total_count.clamp(1, SLASH_MAX_VISIBLE);
-        let menu_h = (SLASH_PAD * 2.0 + SLASH_HEADER_H + vis_rows as f32 * SLASH_ROW_H).min(290.0);
+        let chrome_h = SLASH_PAD * 2.0 + SLASH_HEADER_H;
         let (vis_top, vis_bottom) = self.visible_viewport;
-        let caret = self
-            .caret_rect
-            .unwrap_or(Rect::new(GUTTER_W + 4.0, 48.0, 1.5, 22.0));
+        let anchor = self.anchor_rect_for_pos(Pos::new(bid, slash_at));
         let max_x = (canvas_w - SLASH_MENU_W - 12.0).max(GUTTER_W);
-        let x = caret.x.clamp(GUTTER_W, max_x);
-        let y = place_vertical_float(caret.y, caret.y + caret.h, menu_h, vis_top, vis_bottom, false);
+        let x = anchor.x.clamp(GUTTER_W, max_x);
+        let (y, vis_rows, menu_h) = place_dropdown_below_or_above(
+            anchor.y,
+            anchor.y + anchor.h,
+            total_count,
+            chrome_h,
+            SLASH_ROW_H,
+            SLASH_MAX_VISIBLE,
+            vis_top,
+            vis_bottom,
+        );
         let card = Rect::new(x, y, SLASH_MENU_W, menu_h);
 
         let max_top = total_count.saturating_sub(vis_rows);
         let scroll_top = self.slash_scroll_top.min(max_top);
-        let row_w = SLASH_MENU_W - SLASH_PAD * 2.0 - if total_count > SLASH_MAX_VISIBLE { 6.0 } else { 0.0 };
+        let has_scroll = total_count > vis_rows;
+        let row_w = SLASH_MENU_W - SLASH_PAD * 2.0 - if has_scroll { 10.0 } else { 0.0 };
         let items = all_items
             .into_iter()
             .enumerate()
@@ -3213,15 +4275,26 @@ impl NoteCanvasState {
                 cmd: item.cmd,
                 label: item.label,
                 shortcut: item.shortcut.trim(),
+                category: item.category,
             })
             .collect();
+        let scrollbar_track = has_scroll.then(|| {
+            Rect::new(
+                card.x + card.w - 10.0,
+                card.y + SLASH_PAD + SLASH_HEADER_H,
+                8.0,
+                (vis_rows as f32 * SLASH_ROW_H - 4.0).max(20.0),
+            )
+        });
 
         Some(SlashOverlayGeom {
             card,
             query,
             items,
             total_count,
+            vis_rows,
             scroll_top,
+            scrollbar_track,
             empty: total_count == 0,
         })
     }
@@ -3258,16 +4331,22 @@ impl NoteCanvasState {
         }
         let all_items = self.filtered_wikilink_items(&query);
         let total_count = all_items.len();
-        let vis_rows = total_count.clamp(1, SLASH_MAX_VISIBLE);
         let menu_w = 264.0;
-        let menu_h = (SLASH_PAD * 2.0 + SLASH_HEADER_H + vis_rows as f32 * SLASH_ROW_H).min(290.0);
+        let chrome_h = SLASH_PAD * 2.0 + SLASH_HEADER_H;
         let (vis_top, vis_bottom) = self.visible_viewport;
-        let caret = self
-            .caret_rect
-            .unwrap_or(Rect::new(GUTTER_W + 4.0, 48.0, 1.5, 22.0));
+        let anchor = self.anchor_rect_for_pos(Pos::new(bid, open_at));
         let max_x = (canvas_w - menu_w - 12.0).max(GUTTER_W);
-        let x = caret.x.clamp(GUTTER_W, max_x);
-        let y = place_vertical_float(caret.y, caret.y + caret.h, menu_h, vis_top, vis_bottom, false);
+        let x = anchor.x.clamp(GUTTER_W, max_x);
+        let (y, vis_rows, menu_h) = place_dropdown_below_or_above(
+            anchor.y,
+            anchor.y + anchor.h,
+            total_count,
+            chrome_h,
+            SLASH_ROW_H,
+            SLASH_MAX_VISIBLE,
+            vis_top,
+            vis_bottom,
+        );
         let card = Rect::new(x, y, menu_w, menu_h);
 
         let max_top = total_count.saturating_sub(vis_rows);
@@ -3298,6 +4377,7 @@ impl NoteCanvasState {
             query,
             items,
             total_count,
+            vis_rows,
             scroll_top,
         })
     }
@@ -3597,14 +4677,20 @@ fn paint_slash_overlay(
         theme.accent,
         clip,
     );
-    let hint = "↑↓ Enter";
-    let hw = frame.measure_line(hint_font, hint, TextDirection::Ltr);
+    let hint = if slash.total_count > slash.vis_rows {
+        let start = slash.scroll_top + 1;
+        let end = (slash.scroll_top + slash.vis_rows).min(slash.total_count);
+        format!("{start}-{end}/{} · 滚轮/↑↓", slash.total_count)
+    } else {
+        "↑↓ Enter".to_string()
+    };
+    let hw = frame.measure_line(hint_font, &hint, TextDirection::Ltr);
     frame.text_line(
         hint_font,
         (card.x + card.w - SLASH_PAD - 6.0 - hw, hdr_base),
-        hint,
+        &hint,
         TextDirection::Ltr,
-        theme.muted_foreground.alpha(0.75),
+        theme.muted_foreground.alpha(0.8),
         clip,
     );
     frame.rect(
@@ -3693,24 +4779,39 @@ fn paint_slash_overlay(
                 (r.x + r.w - 6.0 - sw, text_base - 0.5),
                 item.shortcut,
                 TextDirection::Ltr,
-                theme.muted_foreground.alpha(0.8),
+                theme.muted_foreground.alpha(0.85),
+                clip,
+            );
+        } else if !item.category.is_empty() {
+            let cw = frame.measure_line(key_font, item.category, TextDirection::Ltr);
+            frame.text_line(
+                key_font,
+                (r.x + r.w - 6.0 - cw, text_base - 0.5),
+                item.category,
+                TextDirection::Ltr,
+                theme.muted_foreground.alpha(0.55),
                 clip,
             );
         }
     }
 
-    // Mini scroll indicator when list overflows SLASH_MAX_VISIBLE
-    if slash.total_count > SLASH_MAX_VISIBLE {
-        let track_x = card.x + card.w - 5.0;
-        let track_y = card.y + SLASH_PAD + SLASH_HEADER_H;
-        let track_h = SLASH_MAX_VISIBLE as f32 * SLASH_ROW_H - 4.0;
-        let thumb_h = (track_h * SLASH_MAX_VISIBLE as f32 / slash.total_count as f32).max(20.0);
-        let max_scroll = (slash.total_count - SLASH_MAX_VISIBLE).max(1) as f32;
-        let thumb_y = track_y + (track_h - thumb_h) * (slash.scroll_top as f32 / max_scroll);
+    // 可拖动/可点击滚动条
+    if let Some(track) = slash.scrollbar_track {
+        let tx = ox + track.x;
+        let ty = oy + track.y;
+        let th = track.h;
         frame.rounded(
-            Rect::new(track_x, thumb_y, 3.0, thumb_h),
-            1.5,
-            theme.muted_foreground.alpha(0.45),
+            Rect::new(tx + 2.0, ty, 4.0, th),
+            2.0,
+            theme.muted_foreground.alpha(0.14),
+        );
+        let thumb_h = (th * slash.vis_rows as f32 / slash.total_count as f32).max(20.0);
+        let max_scroll = slash.total_count.saturating_sub(slash.vis_rows).max(1) as f32;
+        let thumb_y = ty + (th - thumb_h) * (slash.scroll_top as f32 / max_scroll);
+        frame.rounded(
+            Rect::new(tx + 2.0, thumb_y, 4.0, thumb_h),
+            2.0,
+            theme.muted_foreground.alpha(if dark { 0.55 } else { 0.45 }),
         );
     }
 }
@@ -3940,12 +5041,17 @@ fn paint_selection_bubble(
 struct LayoutCtx<'a> {
     session: &'a RichEditorSession,
     image_cache: &'a mut ImageCache,
+    db_active_view: &'a HashMap<BlockId, usize>,
+    db_parse_cache: &'a mut HashMap<BlockId, (u64, database::Base)>,
     blocks: Vec<BlockHit>,
     lines: Vec<VisualLine>,
     decors: Vec<DrawDecor>,
     cells: Vec<CellHit>,
     images: Vec<ImageHit>,
     wikilinks: Vec<WikiLinkHit>,
+    equations: Vec<EquationHit>,
+    tocs: Vec<TocHit>,
+    db_hits: Vec<DbWidgetHit>,
 }
 
 fn build_layout(
@@ -3953,6 +5059,8 @@ fn build_layout(
     canvas_w: f32,
     session: &RichEditorSession,
     image_cache: &mut ImageCache,
+    db_active_view: &HashMap<BlockId, usize>,
+    db_parse_cache: &mut HashMap<BlockId, (u64, database::Base)>,
 ) -> VisualLayout {
     let width = canvas_w.max(120.0);
     let content_x = GUTTER_W + 10.0;
@@ -3961,12 +5069,17 @@ fn build_layout(
     let mut ctx = LayoutCtx {
         session,
         image_cache,
+        db_active_view,
+        db_parse_cache,
         blocks: Vec::new(),
         lines: Vec::new(),
         decors: Vec::new(),
         cells: Vec::new(),
         images: Vec::new(),
         wikilinks: Vec::new(),
+        equations: Vec::new(),
+        tocs: Vec::new(),
+        db_hits: Vec::new(),
     };
 
     let doc_blocks = &session.doc().blocks;
@@ -4051,6 +5164,19 @@ fn build_layout(
         }
     }
 
+    // 扫描所有视觉行中的行内公式片段，记录可点击编辑命中区
+    for line in &ctx.lines {
+        for seg in &line.segments {
+            if let Some(src) = seg.marks.inline.as_ref().and_then(Inline::equation) {
+                ctx.equations.push(EquationHit {
+                    rect: Rect::new(seg.x - 3.0, line.y + 1.0, seg.w + 6.0, line.h - 2.0),
+                    pos: Pos::new(line.block_id, seg.byte_start),
+                    source: src.to_string(),
+                });
+            }
+        }
+    }
+
     let show_empty_placeholder = matches!(
         doc_blocks.as_slice(),
         [only] if matches!(only.kind, BlockKind::Text) && only.text.is_empty() && only.children.is_empty()
@@ -4069,6 +5195,9 @@ fn build_layout(
         cells: ctx.cells,
         images: ctx.images,
         wikilinks: ctx.wikilinks,
+        equations: ctx.equations,
+        tocs: ctx.tocs,
+        db_hits: ctx.db_hits,
         show_empty_placeholder,
         placeholder_pos,
     }
@@ -4160,7 +5289,31 @@ impl<'a> LayoutCtx<'a> {
                 });
             }
             BlockKind::Text => {
-                if let Some((span_tok, _desc)) = self.session.time_directive_of(blk.id) {
+                let display_eq = if blk.text.text == "\u{fffc}" && blk.text.runs.len() == 1 {
+                    blk.text.runs[0]
+                        .marks
+                        .inline
+                        .as_ref()
+                        .and_then(Inline::equation)
+                } else {
+                    None
+                };
+                if let Some(src) = display_eq {
+                    let card_h = 74.0;
+                    let card_r = Rect::new(x, y, avail_w, card_h);
+                    self.decors.push(DrawDecor::DisplayEquationCard {
+                        rect: card_r,
+                        rendered: render_latex_unicode(src),
+                        raw: src.to_string(),
+                    });
+                    self.equations.push(EquationHit {
+                        rect: card_r,
+                        pos: Pos::new(blk.id, 0),
+                        source: src.to_string(),
+                    });
+                    y += card_h;
+                    fallback_offset = blk.text.len();
+                } else if let Some((span_tok, _desc)) = self.session.time_directive_of(blk.id) {
                     y = self.layout_time_directive(
                         frame,
                         blk,
@@ -4819,11 +5972,61 @@ impl<'a> LayoutCtx<'a> {
                 }
                 return y;
             }
+            BlockKind::Raw { tag, xml } if tag == database::INLINE_DB_TAG => {
+                y = self.layout_inline_db(frame, blk.id, xml, x, avail_w, y);
+                self.blocks.push(BlockHit {
+                    block_id: blk.id,
+                    y: start_y,
+                    h: (y - start_y).max(40.0),
+                    gutter_rect,
+                    fold_rect: None,
+                    is_folded: false,
+                    is_empty_para: false,
+                    plain_text: "内联数据库".into(),
+                    anchor_id,
+                    checkbox_rect: None,
+                    timer_rect: None,
+                    fallback_offset: 0,
+                });
+            }
+            BlockKind::Raw { tag, .. } if tag == database::INLINE_TOC_TAG => {
+                y = self.layout_toc(x, avail_w, y);
+                self.blocks.push(BlockHit {
+                    block_id: blk.id,
+                    y: start_y,
+                    h: (y - start_y).max(40.0),
+                    gutter_rect,
+                    fold_rect: None,
+                    is_folded: false,
+                    is_empty_para: false,
+                    plain_text: "文档目录".into(),
+                    anchor_id,
+                    checkbox_rect: None,
+                    timer_rect: None,
+                    fallback_offset: 0,
+                });
+            }
+            BlockKind::Countdown(cd) => {
+                y = self.layout_countdown(cd, x, avail_w, y);
+                self.blocks.push(BlockHit {
+                    block_id: blk.id,
+                    y: start_y,
+                    h: (y - start_y).max(52.0),
+                    gutter_rect,
+                    fold_rect: None,
+                    is_folded: false,
+                    is_empty_para: false,
+                    plain_text: format!("倒计时 {}", cd.date),
+                    anchor_id,
+                    checkbox_rect: None,
+                    timer_rect: None,
+                    fallback_offset: 0,
+                });
+            }
             other => {
                 let label = match other {
                     BlockKind::SubPageList => "子页面列表",
                     BlockKind::Html(h) => h.filename(),
-                    BlockKind::Countdown(_) => "倒计时块",
                     BlockKind::File(f) => f.name.as_str(),
                     BlockKind::Embed { .. } => "嵌入块",
                     BlockKind::Board(_) => "画板块",
@@ -4952,6 +6155,498 @@ impl<'a> LayoutCtx<'a> {
         let end_y = lines.last().map_or(y + line_h, |l| l.y + l.h);
         self.lines.extend(lines);
         end_y
+    }
+
+    fn layout_toc(&mut self, x: f32, avail_w: f32, y: f32) -> f32 {
+        let outline = self.session.live_outline();
+        let header_h = 30.0;
+        let row_h = 22.0;
+        let mut items = Vec::with_capacity(outline.len());
+        let mut iy = y + header_h;
+        if outline.is_empty() {
+            iy += 24.0;
+        } else {
+            for (bid, lvl, text) in outline {
+                let ir = Rect::new(x + 8.0, iy, (avail_w - 16.0).max(40.0), row_h);
+                let label = if text.trim().is_empty() {
+                    "(未命名标题)".to_string()
+                } else {
+                    text
+                };
+                self.tocs.push(TocHit {
+                    rect: ir,
+                    block_id: bid,
+                });
+                items.push((ir, lvl, label));
+                iy += row_h + 2.0;
+            }
+        }
+        let h = (iy - y + 8.0).max(52.0);
+        self.decors.push(DrawDecor::TocCard {
+            rect: Rect::new(x, y, avail_w, h),
+            items,
+        });
+        y + h
+    }
+
+    fn layout_countdown(
+        &mut self,
+        cd: &Countdown,
+        x: f32,
+        avail_w: f32,
+        y: f32,
+    ) -> f32 {
+        let h = 58.0;
+        let (headline, detail) = if cd.by_date && !cd.date.trim().is_empty() {
+            let target_str = format!(
+                "{} {}",
+                cd.date.trim(),
+                if cd.time.trim().is_empty() {
+                    "00:00"
+                } else {
+                    cd.time.trim()
+                }
+            );
+            let parsed = chrono::NaiveDateTime::parse_from_str(&target_str, "%Y-%m-%d %H:%M")
+                .ok()
+                .and_then(|dt| dt.and_local_timezone(chrono::Local).single());
+            if let Some(target) = parsed {
+                let secs = (target - chrono::Local::now()).num_seconds();
+                if secs >= 0 {
+                    let days = secs / 86_400;
+                    let hours = (secs % 86_400) / 3_600;
+                    let mins = (secs % 3_600) / 60;
+                    (
+                        format!("⏳ 剩余 {days} 天 {hours:02} 小时 {mins:02} 分"),
+                        format!("目标时间：{target_str}"),
+                    )
+                } else {
+                    let days = (-secs) / 86_400;
+                    (
+                        format!("⏳ 已过去 {days} 天"),
+                        format!("目标时间：{target_str}"),
+                    )
+                }
+            } else {
+                (
+                    format!("⏳ {} 天 {:02} 小时 {:02} 分", cd.dhms[0], cd.dhms[1], cd.dhms[2]),
+                    format!("目标日期：{target_str}"),
+                )
+            }
+        } else {
+            let secs = cd.duration.max(0.0) as u64;
+            let days = secs / 86_400;
+            let hours = (secs % 86_400) / 3_600;
+            let mins = (secs % 3_600) / 60;
+            (
+                format!("⏳ {days} 天 {hours:02} 小时 {mins:02} 分"),
+                "固定时长倒计时".to_string(),
+            )
+        };
+        self.decors.push(DrawDecor::CountdownCard {
+            rect: Rect::new(x, y, avail_w, h),
+            headline,
+            detail,
+        });
+        y + h
+    }
+
+    fn layout_inline_db(
+        &mut self,
+        frame: &mut Frame<'_>,
+        block_id: BlockId,
+        xml: &str,
+        x: f32,
+        avail_w: f32,
+        y: f32,
+    ) -> f32 {
+        let mut xh = DefaultHasher::new();
+        xml.hash(&mut xh);
+        let xml_hash = xh.finish();
+        let base_opt = match self.db_parse_cache.get(&block_id) {
+            Some((h, cached)) if *h == xml_hash => Some(cached.clone()),
+            _ => {
+                let parsed = database::parse_inline_db(xml);
+                if let Some(ref b) = parsed {
+                    self.db_parse_cache.insert(block_id, (xml_hash, b.clone()));
+                }
+                parsed
+            }
+        };
+        let Some(base) = base_opt else {
+            let r = Rect::new(x, y, avail_w, 38.0);
+            self.decors.push(DrawDecor::PlaceholderCard {
+                rect: r,
+                label: "数据库块解析失败".into(),
+            });
+            return y + 38.0;
+        };
+        let Some(table) = base.tables.first() else {
+            return y + 34.0;
+        };
+        let active_v_idx = self
+            .db_active_view
+            .get(&block_id)
+            .copied()
+            .unwrap_or(0)
+            .min(table.views.len().saturating_sub(1));
+        let Some(view) = table.views.get(active_v_idx) else {
+            return y + 34.0;
+        };
+
+        let header_h = 38.0;
+        let pad = 8.0;
+        let tab_font = Font::ui(11.5).weight(FontWeight::MEDIUM);
+
+        // 顶部工具条：标题 + 视图切换页签 + "+ 新建行" + "列/公式"
+        let insp_w = 68.0;
+        let add_w = 66.0;
+        let inspector_rect = Rect::new(x + avail_w - pad - insp_w, y + 7.0, insp_w, 24.0);
+        let add_row_rect = Rect::new(inspector_rect.x - 6.0 - add_w, y + 7.0, add_w, 24.0);
+        self.db_hits.push(DbWidgetHit {
+            rect: add_row_rect,
+            block_id,
+            action: DbAction::AddRow,
+        });
+        self.db_hits.push(DbWidgetHit {
+            rect: inspector_rect,
+            block_id,
+            action: DbAction::OpenInspector,
+        });
+
+        let title_font = Font::ui(12.5).weight(FontWeight::SEMIBOLD);
+        let title_w = frame.measure_line(title_font, &table.name, TextDirection::Ltr).min(180.0);
+        let mut tx = x + pad + title_w + 18.0;
+        let mut view_tabs = Vec::with_capacity(table.views.len());
+        for (vi, v) in table.views.iter().enumerate() {
+            let vw = (frame.measure_line(tab_font, &v.name, TextDirection::Ltr) + 18.0).max(52.0);
+            if tx + vw <= add_row_rect.x - 6.0 {
+                let vr = Rect::new(tx, y + 7.0, vw, 24.0);
+                self.db_hits.push(DbWidgetHit {
+                    rect: vr,
+                    block_id,
+                    action: DbAction::SwitchView(vi),
+                });
+                view_tabs.push((vr, v.name.clone(), vi == active_v_idx));
+                tx += vw + 4.0;
+            }
+        }
+
+        let body_y = y + header_h;
+        let body_w = (avail_w - pad * 2.0).max(120.0);
+        let body_x = x + pad;
+
+        let (body, body_h) = if view.kind == ViewKind::Kanban {
+            let lanes = database::query::kanban(&base, table, view);
+            let status_field = view.opts.stack.and_then(|fid| table.field(fid));
+            let visible_lanes: Vec<(Option<database::OptId>, Vec<usize>)> = lanes
+                .into_iter()
+                .filter(|(opt, recs)| opt.is_some() || !recs.is_empty())
+                .collect();
+            let lane_count = visible_lanes.len().max(1);
+            let gap = 8.0;
+            let col_w = ((body_w - gap * (lane_count.saturating_sub(1)) as f32) / lane_count as f32)
+                .max(110.0);
+            let title_field = table.fields.first();
+            let hours_field = table.fields.iter().find(|f| f.ty == FieldType::Number);
+            let formula_field = table.fields.iter().find(|f| f.ty == FieldType::Formula);
+            let mut cols = Vec::with_capacity(visible_lanes.len());
+            let mut max_col_h = 84.0f32;
+
+            for (li, (opt_id, rec_idxs)) in visible_lanes.iter().enumerate() {
+                let cx = body_x + li as f32 * (col_w + gap);
+                let col_title = match (opt_id, status_field) {
+                    (Some(oid), Some(sf)) => sf
+                        .opts
+                        .options
+                        .iter()
+                        .find(|o| o.id == *oid)
+                        .map_or_else(|| "未命名".into(), |o| o.name.clone()),
+                    _ => "未分类".into(),
+                };
+                let lane_hdr = Rect::new(cx, body_y, col_w, 26.0);
+                let mut cy = body_y + 30.0;
+                let mut cards = Vec::with_capacity(rec_idxs.len());
+                for &ri in rec_idxs {
+                    let Some(rec) = table.records.get(ri) else {
+                        continue;
+                    };
+                    let card_title = title_field
+                        .map(|f| database::field::display_in(&base, f, rec.get(f.id)))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "(无标题)".into());
+                    let mut parts = Vec::new();
+                    if let Some(hf) = hours_field {
+                        let s = database::field::display_in(&base, hf, rec.get(hf.id));
+                        if !s.is_empty() {
+                            parts.push(format!("{s}h"));
+                        }
+                    }
+                    if let Some(ff) = formula_field {
+                        let s = database::field::display_in(&base, ff, rec.get(ff.id));
+                        if !s.is_empty() {
+                            parts.push(format!("¥{s}"));
+                        }
+                    }
+                    let meta = parts.join(" · ");
+                    let card_r = Rect::new(cx + 4.0, cy, (col_w - 8.0).max(60.0), 48.0);
+                    let adv_r = Rect::new(card_r.right() - 24.0, card_r.y + 6.0, 18.0, 18.0);
+                    if let Some(sf) = status_field {
+                        self.db_hits.push(DbWidgetHit {
+                            rect: adv_r,
+                            block_id,
+                            action: DbAction::CycleSelect(rec.id, sf.id),
+                        });
+                    }
+                    if let Some(tf) = title_field {
+                        let cur_val = database::field::display_in(&base, tf, rec.get(tf.id));
+                        self.db_hits.push(DbWidgetHit {
+                            rect: Rect::new(card_r.x, card_r.y, (card_r.w - 28.0).max(24.0), card_r.h),
+                            block_id,
+                            action: DbAction::EditCell {
+                                rec_id: rec.id,
+                                field_id: tf.id,
+                                field_name: tf.name.clone(),
+                                current_value: cur_val,
+                            },
+                        });
+                    }
+                    cards.push(DbKanbanCard {
+                        rect: card_r,
+                        title: card_title,
+                        meta,
+                        advance_rect: adv_r,
+                    });
+                    cy += 54.0;
+                }
+                let ch = (cy - body_y + 6.0).max(84.0);
+                max_col_h = max_col_h.max(ch);
+                cols.push(DbKanbanCol {
+                    header_rect: lane_hdr,
+                    col_rect: Rect::new(cx, body_y, col_w, ch),
+                    title: col_title,
+                    count: rec_idxs.len(),
+                    cards,
+                });
+            }
+            for col in &mut cols {
+                col.col_rect.h = max_col_h;
+            }
+            (DrawDecorDbBody::Kanban { cols }, max_col_h + 6.0)
+        } else {
+            let qres = database::query::run(&base, table, view);
+            let ncols = table.fields.len().max(1);
+            let weights: Vec<f32> = table
+                .fields
+                .iter()
+                .map(|f| match f.ty {
+                    FieldType::Text => 1.8,
+                    FieldType::MultiSelect => 1.35,
+                    FieldType::Checkbox => 0.58,
+                    FieldType::Number | FieldType::Currency => 0.72,
+                    FieldType::Formula => 1.05,
+                    FieldType::Progress => 0.95,
+                    _ => 0.95,
+                })
+                .collect();
+            let w_sum: f32 = weights.iter().sum::<f32>().max(1.0);
+            let col_ws: Vec<f32> = weights
+                .iter()
+                .map(|w| (body_w * w / w_sum).max(38.0))
+                .collect();
+            let scale = body_w / col_ws.iter().sum::<f32>().max(1.0);
+            let col_ws: Vec<f32> = col_ws.into_iter().map(|w| w * scale).collect();
+
+            let hdr_h = 28.0;
+            let row_h = 30.0;
+            let stat_h = 25.0;
+            let mut headers = Vec::with_capacity(ncols);
+            let mut cx = body_x;
+            for (ci, f) in table.fields.iter().enumerate() {
+                let cw = col_ws[ci];
+                let hr = Rect::new(cx, body_y, cw, hdr_h);
+                let sort_label = match view.opts.sorts.iter().find(|s| s.field == f.id) {
+                    Some(s) if s.desc => " ↓",
+                    Some(_) => " ↑",
+                    None => "",
+                };
+                self.db_hits.push(DbWidgetHit {
+                    rect: hr,
+                    block_id,
+                    action: DbAction::ToggleSort(f.id),
+                });
+                let hdr_text = if f.ty == FieldType::Formula {
+                    format!("ƒ {}", f.name)
+                } else {
+                    f.name.clone()
+                };
+                headers.push(DbRenderCell {
+                    rect: hr,
+                    text: hdr_text,
+                    kind: DbCellDrawKind::Header { sort_label },
+                });
+                cx += cw;
+            }
+
+            let mut rows = Vec::with_capacity(qres.records.len());
+            let mut ry = body_y + hdr_h;
+            for &ri in &qres.records {
+                let Some(rec) = table.records.get(ri) else {
+                    continue;
+                };
+                let mut rcells = Vec::with_capacity(ncols);
+                let mut rcx = body_x;
+                for (ci, f) in table.fields.iter().enumerate() {
+                    let cw = col_ws[ci];
+                    let cr = Rect::new(rcx, ry, cw, row_h);
+                    let val = rec.get(f.id);
+                    let (text, kind) = match f.ty {
+                        FieldType::Checkbox => {
+                            let checked = matches!(val, DbValue::Bool(true));
+                            self.db_hits.push(DbWidgetHit {
+                                rect: cr,
+                                block_id,
+                                action: DbAction::ToggleCheckbox(rec.id, f.id),
+                            });
+                            (String::new(), DbCellDrawKind::Checkbox { checked })
+                        }
+                        FieldType::SingleSelect | FieldType::MultiSelect => {
+                            let (label, slot) = match val {
+                                DbValue::Select(ids) if !ids.is_empty() => {
+                                    let names: Vec<String> = ids
+                                        .iter()
+                                        .filter_map(|oid| {
+                                            f.opts
+                                                .options
+                                                .iter()
+                                                .find(|o| o.id == *oid)
+                                                .map(|o| o.name.clone())
+                                        })
+                                        .collect();
+                                    let slot = f
+                                        .opts
+                                        .options
+                                        .iter()
+                                        .find(|o| o.id == ids[0])
+                                        .map_or(9, |o| o.color);
+                                    (names.join(" · "), slot)
+                                }
+                                _ => ("—".into(), 9),
+                            };
+                            self.db_hits.push(DbWidgetHit {
+                                rect: cr,
+                                block_id,
+                                action: DbAction::CycleSelect(rec.id, f.id),
+                            });
+                            (label, DbCellDrawKind::Pill { color_slot: slot })
+                        }
+                        FieldType::Progress => {
+                            let ratio = match val {
+                                DbValue::Number(n) => (*n as f32).clamp(0.0, 1.0),
+                                _ => 0.0,
+                            };
+                            self.db_hits.push(DbWidgetHit {
+                                rect: cr,
+                                block_id,
+                                action: DbAction::EditCell {
+                                    rec_id: rec.id,
+                                    field_id: f.id,
+                                    field_name: f.name.clone(),
+                                    current_value: format!("{:.0}", ratio * 100.0),
+                                },
+                            });
+                            (
+                                format!("{:.0}%", ratio * 100.0),
+                                DbCellDrawKind::Progress { ratio },
+                            )
+                        }
+                        FieldType::Formula => (
+                            database::field::display_in(&base, f, val),
+                            DbCellDrawKind::Text {
+                                muted: false,
+                                is_formula: true,
+                            },
+                        ),
+                        _ => {
+                            let disp = database::field::display_in(&base, f, val);
+                            if !f.ty.computed() {
+                                self.db_hits.push(DbWidgetHit {
+                                    rect: cr,
+                                    block_id,
+                                    action: DbAction::EditCell {
+                                        rec_id: rec.id,
+                                        field_id: f.id,
+                                        field_name: f.name.clone(),
+                                        current_value: disp.clone(),
+                                    },
+                                });
+                            }
+                            (
+                                disp,
+                                DbCellDrawKind::Text {
+                                    muted: false,
+                                    is_formula: false,
+                                },
+                            )
+                        }
+                    };
+                    rcells.push(DbRenderCell {
+                        rect: cr,
+                        text,
+                        kind,
+                    });
+                    rcx += cw;
+                }
+                rows.push(rcells);
+                ry += row_h;
+            }
+
+            let mut stats = Vec::with_capacity(ncols);
+            let mut scx = body_x;
+            for (ci, f) in table.fields.iter().enumerate() {
+                let cw = col_ws[ci];
+                let sr = Rect::new(scx, ry, cw, stat_h);
+                let text = if let Some(&st) = view.opts.stats.get(&f.id) {
+                    let prefix = match st {
+                        database::Stat::Sum => "∑ ",
+                        database::Stat::Average => "μ ",
+                        database::Stat::Checked => "✓ ",
+                        _ => "",
+                    };
+                    format!(
+                        "{prefix}{}",
+                        database::query::stat(&base, table, f, &qres.records, st)
+                    )
+                } else {
+                    String::new()
+                };
+                stats.push(DbRenderCell {
+                    rect: sr,
+                    text,
+                    kind: DbCellDrawKind::Stat,
+                });
+                scx += cw;
+            }
+            (
+                DrawDecorDbBody::Grid {
+                    headers,
+                    rows,
+                    stats,
+                },
+                (ry + stat_h - body_y) + 6.0,
+            )
+        };
+
+        let total_h = header_h + body_h + 6.0;
+        self.decors.push(DrawDecor::InlineDbCard {
+            rect: Rect::new(x, y, avail_w, total_h),
+            title: table.name.clone(),
+            view_tabs,
+            add_row_rect,
+            inspector_rect,
+            body,
+        });
+        y + total_h
     }
 
     fn layout_table(
@@ -5447,18 +7142,35 @@ fn push_tokens(
             it.next();
             let end = start + ch.len_utf8();
             let slice = &s[start..end];
-            let display = if ch == '\u{fffc}' { " " } else { slice };
-            let width = frame.measure_line(font, display, TextDirection::Ltr);
-            out.push(Atom::Token {
-                byte_start: base_off + start,
-                byte_end: base_off + end,
-                text: display.to_string(),
-                font,
-                marks: marks.clone(),
-                code_pad,
-                width,
-                is_ascii_word: false,
-            });
+            if ch == '\u{fffc}'
+                && let Some(eq_src) = marks.inline.as_ref().and_then(Inline::equation)
+            {
+                let rendered = render_latex_unicode(eq_src);
+                let width = frame.measure_line(font, &rendered, TextDirection::Ltr);
+                out.push(Atom::Token {
+                    byte_start: base_off + start,
+                    byte_end: base_off + end,
+                    text: rendered,
+                    font,
+                    marks: marks.clone(),
+                    code_pad: true,
+                    width,
+                    is_ascii_word: true,
+                });
+            } else {
+                let display = if ch == '\u{fffc}' { " " } else { slice };
+                let width = frame.measure_line(font, display, TextDirection::Ltr);
+                out.push(Atom::Token {
+                    byte_start: base_off + start,
+                    byte_end: base_off + end,
+                    text: display.to_string(),
+                    font,
+                    marks: marks.clone(),
+                    code_pad,
+                    width,
+                    is_ascii_word: false,
+                });
+            }
         }
     }
 }
@@ -5475,7 +7187,9 @@ fn append_piece(
     marks: &Marks,
     code_pad: bool,
 ) {
-    if let Some(last) = segs.last_mut()
+    let is_eq = marks.inline.as_ref().and_then(Inline::equation).is_some();
+    if !is_eq
+        && let Some(last) = segs.last_mut()
         && last.marks == *marks
         && last.font == font
         && last.byte_end == byte_start
@@ -5518,6 +7232,13 @@ fn finalize_line_stops(frame: &mut Frame<'_>, start_x: f32, segs: &mut [StyledSe
             continue;
         }
         let advs = frame.advances(seg.font, &chars);
+        if seg.marks.inline.as_ref().and_then(Inline::equation).is_some() {
+            let acc: f32 = advs.into_iter().sum();
+            seg.w = acc;
+            seg.stops = vec![(seg.byte_start, seg.x), (seg.byte_end, seg.x + acc)];
+            pen_x = seg.x + seg.w + pad;
+            continue;
+        }
         let mut stops = Vec::with_capacity(chars.len() + 1);
         let mut acc = 0.0;
         let mut b = seg.byte_start;
@@ -5582,6 +7303,352 @@ fn draw_pill(
     let tx = rect.x + (rect.w - tw) * 0.5;
     let base = rect.y + (rect.h - m.ascent - m.descent) * 0.5 + m.ascent;
     frame.text_line(font, (tx, base), label, TextDirection::Ltr, fg, clip);
+}
+
+fn palette_slot_color(slot: u8, dark: bool) -> Color {
+    let hex = match slot % 10 {
+        0 => 0xEF4444, // red
+        1 => 0xF59E0B, // amber
+        2 => 0x10B981, // emerald
+        3 => 0x8B5CF6, // violet
+        4 => 0x3B82F6, // blue
+        5 => 0xEC4899, // pink
+        6 => 0x14B8A6, // teal
+        7 => 0x6366F1, // indigo
+        8 => 0xF97316, // orange
+        _ => 0x64748B, // slate
+    };
+    let c = Color::hex(hex);
+    if dark {
+        c.mix(Color::hex(0xE2E8F0), 0.18)
+    } else {
+        c
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_inline_db_card(
+    frame: &mut Frame<'_>,
+    clip: Rect,
+    ox: f32,
+    oy: f32,
+    theme: &Theme,
+    dark: bool,
+    dr: &Rect,
+    title: &str,
+    view_tabs: &[(Rect, String, bool)],
+    add_row_rect: Rect,
+    inspector_rect: Rect,
+    body: &DrawDecorDbBody,
+    pointer_local: Option<(f32, f32)>,
+) {
+    let r = Rect::new(ox + dr.x, oy + dr.y, dr.w, dr.h);
+    let card_bg = if dark {
+        Color::hex(0x161B26)
+    } else {
+        Color::hex(0xFAFBFD)
+    };
+    frame.rounded(r, 8.0, card_bg);
+    frame.stroke_rounded(r, 8.0, StrokeStyle::new(1.0), theme.border_strong, clip);
+
+    // 顶栏分割线与标题
+    frame.rect(
+        Rect::new(r.x, r.y + 38.0, r.w, 1.0),
+        theme.border,
+    );
+    let t_font = Font::ui(12.5).weight(FontWeight::SEMIBOLD);
+    let t_m = frame.metrics(t_font);
+    let t_base = r.y + (38.0 - t_m.ascent - t_m.descent) * 0.5 + t_m.ascent;
+    frame.text_line(
+        t_font,
+        (r.x + 10.0, t_base),
+        &format!("⊞ {title}"),
+        TextDirection::Ltr,
+        theme.foreground,
+        clip,
+    );
+
+    // 视图切换页签
+    let tab_font = Font::ui(11.5).weight(FontWeight::MEDIUM);
+    let tab_m = frame.metrics(tab_font);
+    for (vr, vname, active) in view_tabs {
+        let tr = Rect::new(ox + vr.x, oy + vr.y, vr.w, vr.h);
+        if *active {
+            frame.rounded(tr, 5.0, theme.accent.alpha(if dark { 0.28 } else { 0.14 }));
+        } else if pointer_local.is_some_and(|(px, py)| vr.contains(px, py)) {
+            frame.rounded(tr, 5.0, theme.muted);
+        }
+        let fg = if *active {
+            theme.accent
+        } else {
+            theme.muted_foreground
+        };
+        let tw = frame.measure_line(tab_font, vname, TextDirection::Ltr);
+        let base = tr.y + (tr.h - tab_m.ascent - tab_m.descent) * 0.5 + tab_m.ascent;
+        frame.text_line(
+            tab_font,
+            (tr.x + (tr.w - tw) * 0.5, base),
+            vname,
+            TextDirection::Ltr,
+            fg,
+            clip,
+        );
+    }
+
+    // "+ 新建行" 与 "列/公式" 按钮
+    for (br, label, primary) in [
+        (add_row_rect, "+ 新建行", true),
+        (inspector_rect, "列/公式", false),
+    ] {
+        let rr = Rect::new(ox + br.x, oy + br.y, br.w, br.h);
+        let hovered = pointer_local.is_some_and(|(px, py)| br.contains(px, py));
+        let bg = if primary {
+            if hovered {
+                theme.accent.alpha(0.24)
+            } else {
+                theme.accent.alpha(if dark { 0.20 } else { 0.11 })
+            }
+        } else if hovered {
+            theme.muted
+        } else {
+            theme.surface
+        };
+        frame.rounded(rr, 5.0, bg);
+        frame.stroke_rounded(
+            rr,
+            5.0,
+            StrokeStyle::new(1.0),
+            if primary {
+                theme.accent.alpha(0.45)
+            } else {
+                theme.border
+            },
+            clip,
+        );
+        let lw = frame.measure_line(tab_font, label, TextDirection::Ltr);
+        let base = rr.y + (rr.h - tab_m.ascent - tab_m.descent) * 0.5 + tab_m.ascent;
+        frame.text_line(
+            tab_font,
+            (rr.x + (rr.w - lw) * 0.5, base),
+            label,
+            TextDirection::Ltr,
+            if primary { theme.accent } else { theme.foreground },
+            clip,
+        );
+    }
+
+    match body {
+        DrawDecorDbBody::Grid {
+            headers,
+            rows,
+            stats,
+        } => {
+            let hdr_font = Font::ui(11.5).weight(FontWeight::SEMIBOLD);
+            let hdr_m = frame.metrics(hdr_font);
+            let hdr_bg = if dark {
+                Color::hex(0x1F2635)
+            } else {
+                Color::hex(0xF1F4F9)
+            };
+            for h in headers {
+                let hr = Rect::new(ox + h.rect.x, oy + h.rect.y, h.rect.w, h.rect.h);
+                frame.rect(hr, hdr_bg);
+                frame.stroke_rounded(hr, 0.0, StrokeStyle::new(1.0), theme.border, clip);
+                let label = match h.kind {
+                    DbCellDrawKind::Header { sort_label } => format!("{}{sort_label}", h.text),
+                    _ => h.text.clone(),
+                };
+                let base = hr.y + (hr.h - hdr_m.ascent - hdr_m.descent) * 0.5 + hdr_m.ascent;
+                frame.text_line(
+                    hdr_font,
+                    (hr.x + 6.0, base),
+                    &label,
+                    TextDirection::Ltr,
+                    theme.muted_foreground,
+                    hr,
+                );
+            }
+
+            let cell_font = Font::ui(12.0);
+            let cell_m = frame.metrics(cell_font);
+            for (ri, row) in rows.iter().enumerate() {
+                let row_bg = if ri % 2 == 1 {
+                    theme.muted.alpha(if dark { 0.22 } else { 0.30 })
+                } else {
+                    theme.surface
+                };
+                for c in row {
+                    let cr = Rect::new(ox + c.rect.x, oy + c.rect.y, c.rect.w, c.rect.h);
+                    let hovered = pointer_local.is_some_and(|(px, py)| c.rect.contains(px, py));
+                    frame.rect(
+                        cr,
+                        if hovered {
+                            theme.accent.alpha(if dark { 0.14 } else { 0.06 })
+                        } else {
+                            row_bg
+                        },
+                    );
+                    frame.stroke_rounded(cr, 0.0, StrokeStyle::new(1.0), theme.border, clip);
+                    match c.kind {
+                        DbCellDrawKind::Checkbox { checked } => {
+                            let sz = 14.0;
+                            let bx = Rect::new(
+                                cr.x + (cr.w - sz) * 0.5,
+                                cr.y + (cr.h - sz) * 0.5,
+                                sz,
+                                sz,
+                            );
+                            if checked {
+                                frame.rounded(bx, 3.0, theme.accent);
+                                let strokes = [
+                                    Stroke::Line(bx.x + 3.0, bx.y + 7.2, bx.x + 6.0, bx.y + 10.2),
+                                    Stroke::Line(bx.x + 6.0, bx.y + 10.2, bx.x + 11.0, bx.y + 4.0),
+                                ];
+                                frame.stroke(&strokes, 1.6, theme.accent_foreground, clip);
+                            } else {
+                                frame.rounded(bx, 3.0, theme.surface);
+                                frame.stroke_rounded(
+                                    bx,
+                                    3.0,
+                                    StrokeStyle::new(1.2),
+                                    theme.border_strong,
+                                    clip,
+                                );
+                            }
+                        }
+                        DbCellDrawKind::Pill { color_slot } => {
+                            let col = palette_slot_color(color_slot, dark);
+                            let pf = Font::ui(11.0).weight(FontWeight::MEDIUM);
+                            let pm = frame.metrics(pf);
+                            let pw = (frame.measure_line(pf, &c.text, TextDirection::Ltr) + 12.0)
+                                .min((cr.w - 8.0).max(20.0));
+                            let pr = Rect::new(cr.x + 5.0, cr.y + (cr.h - 20.0) * 0.5, pw, 20.0);
+                            frame.rounded(pr, 10.0, col.alpha(if dark { 0.25 } else { 0.14 }));
+                            let pb = pr.y + (pr.h - pm.ascent - pm.descent) * 0.5 + pm.ascent;
+                            frame.text_line(pf, (pr.x + 6.0, pb), &c.text, TextDirection::Ltr, col, pr);
+                        }
+                        DbCellDrawKind::Progress { ratio } => {
+                            let bar_w = (cr.w - 42.0).max(16.0);
+                            let track = Rect::new(cr.x + 6.0, cr.y + (cr.h - 6.0) * 0.5, bar_w, 6.0);
+                            frame.rounded(track, 3.0, theme.muted);
+                            if ratio > 0.01 {
+                                frame.rounded(
+                                    Rect::new(track.x, track.y, (track.w * ratio).max(4.0), 6.0),
+                                    3.0,
+                                    if ratio >= 1.0 {
+                                        Color::hex(0x10B981)
+                                    } else {
+                                        theme.accent
+                                    },
+                                );
+                            }
+                            let pf = Font::mono(10.5);
+                            let pm = frame.metrics(pf);
+                            let pb = cr.y + (cr.h - pm.ascent - pm.descent) * 0.5 + pm.ascent;
+                            frame.text_line(
+                                pf,
+                                (track.right() + 4.0, pb),
+                                &c.text,
+                                TextDirection::Ltr,
+                                theme.muted_foreground,
+                                cr,
+                            );
+                        }
+                        DbCellDrawKind::Text { muted, is_formula } => {
+                            let fg = if is_formula {
+                                Color::hex(if dark { 0xA5B4FC } else { 0x4338CA })
+                            } else if muted {
+                                theme.muted_foreground
+                            } else {
+                                theme.foreground
+                            };
+                            let f = if is_formula { Font::mono(11.5) } else { cell_font };
+                            let m = if is_formula { frame.metrics(f) } else { cell_m };
+                            let base = cr.y + (cr.h - m.ascent - m.descent) * 0.5 + m.ascent;
+                            frame.text_line(f, (cr.x + 6.0, base), &c.text, TextDirection::Ltr, fg, cr);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let st_font = Font::mono(11.0).weight(FontWeight::MEDIUM);
+            let st_m = frame.metrics(st_font);
+            for s in stats {
+                let sr = Rect::new(ox + s.rect.x, oy + s.rect.y, s.rect.w, s.rect.h);
+                frame.rect(sr, hdr_bg.alpha(0.75));
+                frame.stroke_rounded(sr, 0.0, StrokeStyle::new(1.0), theme.border, clip);
+                if !s.text.is_empty() {
+                    let base = sr.y + (sr.h - st_m.ascent - st_m.descent) * 0.5 + st_m.ascent;
+                    frame.text_line(
+                        st_font,
+                        (sr.x + 6.0, base),
+                        &s.text,
+                        TextDirection::Ltr,
+                        theme.accent,
+                        sr,
+                    );
+                }
+            }
+        }
+        DrawDecorDbBody::Kanban { cols } => {
+            let lane_bg = if dark {
+                Color::hex(0x1E2534)
+            } else {
+                Color::hex(0xF1F4F9)
+            };
+            let hdr_font = Font::ui(11.5).weight(FontWeight::SEMIBOLD);
+            let hdr_m = frame.metrics(hdr_font);
+            let title_font = Font::ui(12.5).weight(FontWeight::MEDIUM);
+            let title_m = frame.metrics(title_font);
+            let meta_font = Font::mono(10.5);
+            let meta_m = frame.metrics(meta_font);
+
+            for col in cols {
+                let cr = Rect::new(ox + col.col_rect.x, oy + col.col_rect.y, col.col_rect.w, col.col_rect.h);
+                frame.rounded(cr, 6.0, lane_bg);
+                let hr = Rect::new(ox + col.header_rect.x, oy + col.header_rect.y, col.header_rect.w, col.header_rect.h);
+                let hlabel = format!("{} ({})", col.title, col.count);
+                let hb = hr.y + (hr.h - hdr_m.ascent - hdr_m.descent) * 0.5 + hdr_m.ascent;
+                frame.text_line(hdr_font, (hr.x + 8.0, hb), &hlabel, TextDirection::Ltr, theme.muted_foreground, hr);
+
+                for card in &col.cards {
+                    let kr = Rect::new(ox + card.rect.x, oy + card.rect.y, card.rect.w, card.rect.h);
+                    frame.rounded(kr, 6.0, theme.surface);
+                    frame.stroke_rounded(kr, 6.0, StrokeStyle::new(1.0), theme.border, clip);
+                    frame.text_line(
+                        title_font,
+                        (kr.x + 8.0, kr.y + 8.0 + title_m.ascent),
+                        &card.title,
+                        TextDirection::Ltr,
+                        theme.foreground,
+                        Rect::new(kr.x, kr.y, (kr.w - 28.0).max(20.0), kr.h),
+                    );
+                    if !card.meta.is_empty() {
+                        frame.text_line(
+                            meta_font,
+                            (kr.x + 8.0, kr.y + kr.h - 10.0 - meta_m.descent + meta_m.ascent * 0.5),
+                            &card.meta,
+                            TextDirection::Ltr,
+                            theme.muted_foreground,
+                            kr,
+                        );
+                    }
+                    let ar = Rect::new(ox + card.advance_rect.x, oy + card.advance_rect.y, card.advance_rect.w, card.advance_rect.h);
+                    let ahov = pointer_local.is_some_and(|(px, py)| card.advance_rect.contains(px, py));
+                    frame.rounded(ar, 4.0, if ahov { theme.accent.alpha(0.24) } else { theme.muted });
+                    frame.text_line(
+                        Font::ui(11.0).weight(FontWeight::BOLD),
+                        (ar.x + 4.0, ar.y + 13.0),
+                        "→",
+                        TextDirection::Ltr,
+                        theme.accent,
+                        ar,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn map_text_color(name: &str, dark: bool) -> Option<Color> {

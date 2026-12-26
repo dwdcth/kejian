@@ -9,11 +9,13 @@
 //! - `ui.file_dialog_result(...)` 在 `App::ui` 顶层每帧无条件轮询；
 //! - 绘制弹窗前记录 `modal_was_open`，任一弹窗打开时禁止 `Esc` 触发关闭/隐藏主窗。
 
-use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::mpsc;
 
 use cpui::{
-    App, AppControl, Appearance, FileDialog, IconName, Key, Options, Sizing, Style,
+    App, AppControl, Appearance, FileDialog, IconName, Key, Options, Shortcut, Sizing, Style,
     ToastPosition, Tone, Ui, Window,
 };
 use cpui_desktop::{Acquired, Event as ShortcutEvent, SingleInstance, Tray, TrayEvent};
@@ -32,6 +34,35 @@ use crate::worker;
 
 const DEFAULT_WIN: (f32, f32) = (1280.0, 800.0);
 const MIN_WIN: (f32, f32) = (980.0, 640.0);
+
+/// 笔记界面按修订号/指纹缓存的派生视图数据，避免 60fps 帧循环重复扫描文档与计算 LCS diff。
+#[derive(Default)]
+pub struct NoteUiCache {
+    pub stats_key: (Option<sjgl_core::Id>, u64),
+    pub stats: sjgl_notes::rich_editor::DocStats,
+    pub outline_key: (Option<sjgl_core::Id>, u64),
+    pub outline: Vec<(sjgl_notes::fdl_core::model::BlockId, u8, String)>,
+    pub wl_fingerprint: u64,
+    pub backlinks_key: (Option<sjgl_core::Id>, u64),
+    pub backlinks: Vec<(sjgl_core::Id, String, String)>,
+    pub mentions: Vec<(sjgl_core::Id, String, String)>,
+    pub rev_diffs_key: (Option<sjgl_core::Id>, usize, usize),
+    pub rev_diffs: HashMap<sjgl_core::Id, sjgl_notes::DocDiff>,
+}
+
+pub fn notes_fingerprint(notes: &[NoteVm]) -> u64 {
+    let mut h = DefaultHasher::new();
+    notes.len().hash(&mut h);
+    for n in notes {
+        n.id.hash(&mut h);
+        n.is_folder.hash(&mut h);
+        n.title.hash(&mut h);
+        n.tags.hash(&mut h);
+        n.body.len().hash(&mut h);
+        n.updated_label.hash(&mut h);
+    }
+    h.finish()
+}
 
 pub struct SjglApp {
     // ── 平台与异步总线 ──
@@ -89,6 +120,16 @@ pub struct SjglApp {
     pub note_tag_draft: String,
     pub selected_revision_id: Option<sjgl_core::Id>,
     pub pending_note_scroll_y: Option<f32>,
+    pub last_notes_scroll_y: f32,
+    pub editing_equation: Option<(sjgl_notes::fdl_core::editor::core::Pos, String)>,
+    pub editing_db_cell: Option<(sjgl_notes::fdl_core::model::BlockId, u64, u64, String, String)>,
+    pub inspecting_db_block: Option<sjgl_notes::fdl_core::model::BlockId>,
+    pub new_db_col_name: String,
+    pub new_db_col_type: String,
+    pub new_db_col_formula: String,
+    pub show_page_style_picker: bool,
+    pub note_find_focus_req: bool,
+    pub note_ui_cache: NoteUiCache,
     pub note_tree_inline_op: Option<crate::state::NoteTreeInlineOp>,
     pub note_tree_inline_draft: String,
     pending_image_insert: bool,
@@ -112,6 +153,9 @@ pub struct SjglApp {
     pub show_conflict_modal: bool,
     pub show_ai_confirm_modal: bool,
     pub show_help_modal: bool,
+    pub show_command_palette: bool,
+    pub palette_query: String,
+    pub palette_selected_idx: usize,
     pending_toasts: Vec<(ToastTone, String)>,
 }
 
@@ -218,6 +262,16 @@ impl SjglApp {
             note_tag_draft: String::new(),
             selected_revision_id: None,
             pending_note_scroll_y: None,
+            last_notes_scroll_y: 0.0,
+            editing_equation: None,
+            editing_db_cell: None,
+            inspecting_db_block: None,
+            new_db_col_name: String::new(),
+            new_db_col_type: "text".into(),
+            new_db_col_formula: "{工时} * 200".into(),
+            show_page_style_picker: false,
+            note_find_focus_req: false,
+            note_ui_cache: NoteUiCache::default(),
             note_tree_inline_op: None,
             note_tree_inline_draft: String::new(),
             pending_image_insert: false,
@@ -239,6 +293,9 @@ impl SjglApp {
             show_conflict_modal: false,
             show_ai_confirm_modal: false,
             show_help_modal: false,
+            show_command_palette: false,
+            palette_query: String::new(),
+            palette_selected_idx: 0,
             pending_toasts: Vec::new(),
         }
     }
@@ -438,6 +495,14 @@ impl SjglApp {
         }
     }
 
+    pub fn toggle_primary_timer(&mut self) {
+        if let Some(id) = self.snap.running_timers.first().map(|t| t.id) {
+            self.stop_timer(id);
+        } else {
+            self.start_quick_timer("专注计时");
+        }
+    }
+
     pub fn start_note_timer(&mut self, note: &NoteVm) {
         let title = format!("笔记：{}", note.title);
         self.send_cmd(WorkerCmd::StartTimer {
@@ -526,6 +591,11 @@ impl SjglApp {
         }
         self.note_canvas.open_block_menu = None;
         self.note_canvas.slash_selected_idx = 0;
+        self.last_notes_scroll_y = 0.0;
+        self.editing_equation = None;
+        self.editing_db_cell = None;
+        self.inspecting_db_block = None;
+        self.show_page_style_picker = false;
     }
 
     pub fn can_nav_back(&self) -> bool {
@@ -1982,6 +2052,55 @@ impl App for SjglApp {
 
         // Esc 守卫：仅当弹窗、树内联输入与富文本浮层均未打开时，才允许 Esc 触发关闭主窗至托盘
         let modal_is_open = views::modals::any_open(ui);
+
+        // 全局键盘快捷键（模态框打开期间屏蔽，避免误切页面或触发保存）
+        if !modal_was_open && !modal_is_open {
+            if ui.shortcut_pressed(Shortcut::command('k'))
+                || ui.shortcut_pressed(Shortcut::command('p'))
+            {
+                self.show_command_palette = true;
+                self.palette_query.clear();
+                self.palette_selected_idx = 0;
+            } else if ui.shortcut_pressed(Shortcut::command('\\').shift()) {
+                self.right_panel_open = !self.right_panel_open;
+            } else if ui.shortcut_pressed(Shortcut::command('\\')) && self.active_tab == Tab::Notes
+            {
+                self.notes_sidebar_open = !self.notes_sidebar_open;
+            } else if ui.shortcut_pressed(Shortcut::command('n'))
+                && self.active_tab == Tab::Notes
+                && !self.note_read_only
+            {
+                self.create_note_in_folder(self.selected_folder_id);
+            } else if ui.shortcut_pressed(Shortcut::command('s'))
+                && self.active_tab == Tab::Notes
+                && !self.note_canvas.is_focused()
+            {
+                self.save_active_note();
+            } else if ui.shortcut_pressed(Shortcut::command('f')) && self.active_tab == Tab::Notes {
+                self.note_find_open = true;
+                self.note_find_focus_req = true;
+            } else if ui.shortcut_pressed(Shortcut::command('/')) {
+                self.show_help_modal = true;
+            } else {
+                const TAB_KEYS: [(char, Tab); 8] = [
+                    ('1', Tab::Timeline),
+                    ('2', Tab::Tasks),
+                    ('3', Tab::Schedule),
+                    ('4', Tab::Notes),
+                    ('5', Tab::Reports),
+                    ('6', Tab::Ai),
+                    ('7', Tab::SyncConflicts),
+                    ('8', Tab::Settings),
+                ];
+                for (ch, tab) in TAB_KEYS {
+                    if ui.shortcut_pressed(Shortcut::new(ch).alt()) {
+                        self.active_tab = tab;
+                        break;
+                    }
+                }
+            }
+        }
+
         let esc_pressed = ui.key_pressed(Key::Escape);
         if esc_pressed
             && !modal_was_open
@@ -1990,6 +2109,20 @@ impl App for SjglApp {
         {
             self.note_tree_inline_op = None;
             self.note_tree_inline_draft.clear();
+        } else if esc_pressed && !modal_was_open && !modal_is_open && self.editing_equation.is_some()
+        {
+            self.editing_equation = None;
+        } else if esc_pressed && !modal_was_open && !modal_is_open && self.editing_db_cell.is_some()
+        {
+            self.editing_db_cell = None;
+        } else if esc_pressed
+            && !modal_was_open
+            && !modal_is_open
+            && self.inspecting_db_block.is_some()
+        {
+            self.inspecting_db_block = None;
+        } else if esc_pressed && !modal_was_open && !modal_is_open && self.show_page_style_picker {
+            self.show_page_style_picker = false;
         } else if esc_pressed && !modal_was_open && !modal_is_open && self.note_find_open {
             self.note_find_open = false;
             self.note_replace_open = false;

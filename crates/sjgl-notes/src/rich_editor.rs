@@ -18,8 +18,10 @@ use fdl_core::editor::core::{
     EditKind, Pos, Selection, TITLE,
 };
 use fdl_core::editor::table_ops::{CellSel, CellSelKind};
-pub use fdl_core::model::Align;
-use fdl_core::model::{Block, BlockId, BlockKind, ColorName, Document, Marks, RichText, Table, TableCell};
+pub use fdl_core::model::{Align, Countdown};
+use fdl_core::model::{
+    Block, BlockId, BlockKind, ColorName, Cover, Document, Marks, RichText, Table, TableCell,
+};
 
 use crate::engine;
 
@@ -47,12 +49,19 @@ pub enum SlashCommand {
     Todo,
     Bullet,
     Ordered,
+    Toggle,
     Quote,
     Callout,
     Code,
+    Equation,
+    InlineEquation,
+    Database,
+    Kanban,
     Table,
     Columns2,
+    Toc,
     Divider,
+    Countdown,
     TimeEntry,
     Image,
 }
@@ -64,6 +73,7 @@ pub struct SlashItem {
     pub label: &'static str,
     pub shortcut: &'static str,
     pub keywords: &'static str,
+    pub category: &'static str,
 }
 
 const SLASH_ITEMS: &[SlashItem] = &[
@@ -72,90 +82,154 @@ const SLASH_ITEMS: &[SlashItem] = &[
         label: "正文",
         shortcut: "",
         keywords: "paragraph text p 正文 段落",
+        category: "基础块",
     },
     SlashItem {
         cmd: SlashCommand::Heading1,
         label: "一级标题",
         shortcut: "# ",
         keywords: "h1 heading1 title 标题 一级标题",
+        category: "基础块",
     },
     SlashItem {
         cmd: SlashCommand::Heading2,
         label: "二级标题",
         shortcut: "## ",
         keywords: "h2 heading2 标题 二级标题",
+        category: "基础块",
     },
     SlashItem {
         cmd: SlashCommand::Heading3,
         label: "三级标题",
         shortcut: "### ",
         keywords: "h3 heading3 标题 三级标题",
+        category: "基础块",
     },
     SlashItem {
         cmd: SlashCommand::Todo,
         label: "待办事项",
         shortcut: "[] ",
         keywords: "todo task checkbox check 待办 任务",
+        category: "基础块",
     },
     SlashItem {
         cmd: SlashCommand::Bullet,
         label: "无序列表",
         shortcut: "- ",
         keywords: "bullet ul list 无序 列表",
+        category: "基础块",
     },
     SlashItem {
         cmd: SlashCommand::Ordered,
         label: "有序列表",
         shortcut: "1. ",
         keywords: "ordered ol number list 有序 列表",
+        category: "基础块",
+    },
+    SlashItem {
+        cmd: SlashCommand::Toggle,
+        label: "折叠列表",
+        shortcut: "▸",
+        keywords: "toggle collapse fold 折叠 折叠块",
+        category: "基础块",
     },
     SlashItem {
         cmd: SlashCommand::Quote,
         label: "引用",
         shortcut: "> ",
         keywords: "quote blockquote 引用",
+        category: "基础块",
     },
     SlashItem {
         cmd: SlashCommand::Callout,
         label: "提示框",
         shortcut: "",
         keywords: "callout tip note info 提示",
+        category: "基础块",
     },
     SlashItem {
         cmd: SlashCommand::Code,
         label: "代码块",
         shortcut: "```",
         keywords: "code fence pre 代码 代码块",
+        category: "基础块",
+    },
+    SlashItem {
+        cmd: SlashCommand::Database,
+        label: "内联数据库",
+        shortcut: "/db",
+        keywords: "db database notion table 数据库 多维表格 表格视图",
+        category: "公式与数据库",
+    },
+    SlashItem {
+        cmd: SlashCommand::Kanban,
+        label: "看板数据库",
+        shortcut: "/kanban",
+        keywords: "kanban board database 看板 看板数据库",
+        category: "公式与数据库",
+    },
+    SlashItem {
+        cmd: SlashCommand::Equation,
+        label: "块级公式",
+        shortcut: "$$",
+        keywords: "math latex formula equation 公式 数学 块级公式",
+        category: "公式与数据库",
+    },
+    SlashItem {
+        cmd: SlashCommand::InlineEquation,
+        label: "行内公式",
+        shortcut: "$",
+        keywords: "inline math latex formula 行内公式",
+        category: "公式与数据库",
     },
     SlashItem {
         cmd: SlashCommand::Table,
         label: "表格",
         shortcut: "",
         keywords: "table grid 表格",
+        category: "排版与媒体",
     },
     SlashItem {
         cmd: SlashCommand::Columns2,
         label: "两栏分栏",
         shortcut: "",
         keywords: "col columns grid 2col 分栏 两栏",
+        category: "排版与媒体",
+    },
+    SlashItem {
+        cmd: SlashCommand::Toc,
+        label: "文档目录",
+        shortcut: "/toc",
+        keywords: "toc contents outline 目录 大纲",
+        category: "排版与媒体",
     },
     SlashItem {
         cmd: SlashCommand::Divider,
         label: "分割线",
         shortcut: "---",
         keywords: "hr divider rule line 分割线 分隔线",
-    },
-    SlashItem {
-        cmd: SlashCommand::TimeEntry,
-        label: "工时记录",
-        shortcut: "@time",
-        keywords: "time worklog timer @time 工时",
+        category: "排版与媒体",
     },
     SlashItem {
         cmd: SlashCommand::Image,
         label: "图片",
         shortcut: "",
         keywords: "img image picture photo 图片",
+        category: "排版与媒体",
+    },
+    SlashItem {
+        cmd: SlashCommand::Countdown,
+        label: "倒计时",
+        shortcut: "/countdown",
+        keywords: "countdown deadline timer 倒计时",
+        category: "时间与任务",
+    },
+    SlashItem {
+        cmd: SlashCommand::TimeEntry,
+        label: "工时记录",
+        shortcut: "@time",
+        keywords: "time worklog timer @time 工时",
+        category: "时间与任务",
     },
 ];
 
@@ -617,7 +691,9 @@ impl RichEditorSession {
     }
 
     pub fn enter(&mut self) {
-        if !self.core.markdown_enter_shortcut() {
+        if self.core.markdown_display_equation().is_none()
+            && !self.core.markdown_enter_shortcut()
+        {
             self.core.enter();
         }
         self.bump();
@@ -704,6 +780,196 @@ impl RichEditorSession {
         self.core.replace_in_block(bid, range, with);
         self.bump();
         true
+    }
+
+    /// 插入折叠列表块（Notion Toggle List）。
+    pub fn insert_toggle(&mut self) {
+        let mut blk = Block::new(BlockKind::Bullet, RichText::plain("折叠标题"));
+        blk.folded = true;
+        blk.children.push(Block::text("在此填写折叠内容…"));
+        let id = blk.id;
+        let cur = self.current_block_id();
+        let replace_empty = self
+            .core
+            .block(cur)
+            .is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty());
+        if replace_empty && self.core.doc.blocks.iter().any(|b| b.id == cur) {
+            self.core.insert_after(cur, blk);
+            self.core.delete_block(cur);
+        } else {
+            self.core.insert_block(blk);
+        }
+        self.core.sel = Selection::caret(Pos::new(id, self.core.len_of(id)));
+        self.bump();
+    }
+
+    /// 在当前位置插入行内 LaTeX 公式。
+    pub fn insert_inline_equation(&mut self, latex: &str) -> Option<Pos> {
+        let pos = self.core.insert_equation(latex)?;
+        self.bump();
+        Some(pos)
+    }
+
+    /// 插入居中块级 LaTeX 公式卡片。
+    pub fn insert_display_equation(&mut self, latex: &str) -> Option<Pos> {
+        let cur = self.current_block_id();
+        let use_cur = self
+            .core
+            .block(cur)
+            .is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty());
+        if !use_cur {
+            let p = Block::text("");
+            let pid = p.id;
+            self.core.insert_after(cur, p);
+            self.core.sel = Selection::caret(Pos::new(pid, 0));
+        }
+        let target_id = self.current_block_id();
+        let pos = self.core.insert_equation(latex)?;
+        self.core.set_align(&[target_id], Align::Center);
+        self.bump();
+        Some(pos)
+    }
+
+    pub fn equation_at(&self, pos: Pos) -> Option<String> {
+        self.core.equation_source(pos)
+    }
+
+    pub fn set_equation_at(&mut self, pos: Pos, src: &str) {
+        self.core.set_equation_source(pos, src);
+        self.bump();
+    }
+
+    /// 插入 Notion 风格内联数据库（默认含表格与看板双视图及实时公式列）。
+    pub fn insert_database(&mut self, title: &str, start_kanban: bool) -> BlockId {
+        let base = crate::database::default_notion_db(title, start_kanban);
+        let xml = crate::database::serialize_inline_db(&base);
+        let blk = Block::new(
+            BlockKind::Raw {
+                tag: crate::database::INLINE_DB_TAG.into(),
+                xml,
+            },
+            RichText::default(),
+        );
+        let id = blk.id;
+        let cur = self.current_block_id();
+        let replace_empty = self
+            .core
+            .block(cur)
+            .is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty());
+        if replace_empty && self.core.doc.blocks.iter().any(|b| b.id == cur) {
+            self.core.insert_after(cur, blk);
+            self.core.delete_block(cur);
+        } else {
+            self.core.insert_block(blk);
+        }
+        self.core.ensure_paragraph_after(id);
+        self.bump();
+        id
+    }
+
+    pub fn inline_db(&self, block_id: BlockId) -> Option<crate::database::Base> {
+        let blk = self.core.block(block_id)?;
+        match &blk.kind {
+            BlockKind::Raw { tag, xml } if tag == crate::database::INLINE_DB_TAG => {
+                crate::database::parse_inline_db(xml)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn update_inline_db(&mut self, block_id: BlockId, base: &crate::database::Base) -> bool {
+        let xml = crate::database::serialize_inline_db(base);
+        let Some(blk) = self.core.block_mut(block_id) else {
+            return false;
+        };
+        if !matches!(&blk.kind, BlockKind::Raw { tag, .. } if tag == crate::database::INLINE_DB_TAG)
+        {
+            return false;
+        }
+        blk.kind = BlockKind::Raw {
+            tag: crate::database::INLINE_DB_TAG.into(),
+            xml,
+        };
+        self.bump();
+        true
+    }
+
+    /// 插入实时动态文档目录块（TOC）。
+    pub fn insert_toc(&mut self) {
+        let blk = Block::new(
+            BlockKind::Raw {
+                tag: crate::database::INLINE_TOC_TAG.into(),
+                xml: format!("<{}/>", crate::database::INLINE_TOC_TAG),
+            },
+            RichText::default(),
+        );
+        let id = blk.id;
+        let cur = self.current_block_id();
+        let replace_empty = self
+            .core
+            .block(cur)
+            .is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty());
+        if replace_empty && self.core.doc.blocks.iter().any(|b| b.id == cur) {
+            self.core.insert_after(cur, blk);
+            self.core.delete_block(cur);
+        } else {
+            self.core.insert_block(blk);
+        }
+        self.core.ensure_paragraph_after(id);
+        self.bump();
+    }
+
+    /// 插入倒计时卡片块。
+    pub fn insert_countdown(&mut self) {
+        let mut cd = Countdown::default();
+        let target_date = (chrono::Local::now() + chrono::Duration::days(7))
+            .format("%Y-%m-%d")
+            .to_string();
+        cd.by_date = true;
+        cd.date = target_date;
+        cd.time = "18:00".into();
+        cd.dhms = [7, 0, 0, 0];
+        cd.duration = 7.0 * 86_400.0;
+        let blk = Block::new(BlockKind::Countdown(cd), RichText::default());
+        let id = blk.id;
+        let cur = self.current_block_id();
+        let replace_empty = self
+            .core
+            .block(cur)
+            .is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty());
+        if replace_empty && self.core.doc.blocks.iter().any(|b| b.id == cur) {
+            self.core.insert_after(cur, blk);
+            self.core.delete_block(cur);
+        } else {
+            self.core.insert_block(blk);
+        }
+        self.core.ensure_paragraph_after(id);
+        self.bump();
+    }
+
+    pub fn doc_icon(&self) -> Option<&str> {
+        self.core.doc.icon.as_deref()
+    }
+
+    pub fn set_doc_icon(&mut self, icon: Option<&str>) {
+        self.core.doc.icon = icon.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        self.bump();
+    }
+
+    pub fn doc_cover(&self) -> Option<&str> {
+        self.core.doc.cover.as_ref().map(|c| c.src.as_str())
+    }
+
+    pub fn set_doc_cover(&mut self, cover: Option<&str>) {
+        self.core.doc.cover = cover
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|src| Cover {
+                src: src.to_string(),
+                x: 0.0,
+                y: 0.5,
+            });
+        self.bump();
     }
 
     /// 全文替换（字面量匹配，委托 `fdl_core::editor::find::replace_all`）。
@@ -1361,6 +1627,10 @@ impl RichEditorSession {
                 self.turn_current_into(RichBlockKind::Ordered);
                 false
             }
+            SlashCommand::Toggle => {
+                self.insert_toggle();
+                false
+            }
             SlashCommand::Quote => {
                 self.turn_current_into(RichBlockKind::Quote);
                 false
@@ -1373,6 +1643,22 @@ impl RichEditorSession {
                 self.turn_current_into(RichBlockKind::Code(String::new()));
                 false
             }
+            SlashCommand::Equation => {
+                let _ = self.insert_display_equation(r"\sum_{i=1}^{n} i = \frac{n(n+1)}{2}");
+                false
+            }
+            SlashCommand::InlineEquation => {
+                let _ = self.insert_inline_equation("E = mc^2");
+                false
+            }
+            SlashCommand::Database => {
+                self.insert_database("项目数据库", false);
+                false
+            }
+            SlashCommand::Kanban => {
+                self.insert_database("任务看板", true);
+                false
+            }
             SlashCommand::Table => {
                 self.insert_table(3, 3);
                 false
@@ -1381,8 +1667,16 @@ impl RichEditorSession {
                 self.insert_columns(2);
                 false
             }
+            SlashCommand::Toc => {
+                self.insert_toc();
+                false
+            }
             SlashCommand::Divider => {
                 self.turn_current_into(RichBlockKind::Divider);
+                false
+            }
+            SlashCommand::Countdown => {
+                self.insert_countdown();
                 false
             }
             SlashCommand::TimeEntry => {

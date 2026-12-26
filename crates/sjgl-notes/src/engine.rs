@@ -30,9 +30,62 @@ pub fn doc_to_markdown(body: &str, title: &str, format: NoteFormat) -> String {
         let doc = parse_note_document(body, title, format);
         let raw = render_markdown(&doc);
         let with_anchors = unescape_d13_anchors_md(&raw);
-        unescape_wikilinks_md(&with_anchors)
+        let mut md = unescape_wikilinks_md(&with_anchors);
+        let mut db_mds = Vec::new();
+        collect_inline_db_markdown(&doc.blocks, &mut db_mds);
+        if !db_mds.is_empty() {
+            if !md.trim().is_empty() && !md.ends_with('\n') {
+                md.push('\n');
+            }
+            if !md.trim().is_empty() {
+                md.push('\n');
+            }
+            md.push_str(&db_mds.join("\n\n"));
+            md.push('\n');
+        }
+        md
     } else {
         body.to_string()
+    }
+}
+
+fn collect_inline_db_markdown(blocks: &[Block], out: &mut Vec<String>) {
+    for b in blocks {
+        if let BlockKind::Raw { tag, xml } = &b.kind
+            && tag == crate::database::INLINE_DB_TAG
+            && let Some(base) = crate::database::parse_inline_db(xml)
+        {
+            let table_md = crate::database::db_to_markdown(&base);
+            if !table_md.is_empty() {
+                out.push(table_md);
+            }
+        }
+        collect_inline_db_markdown(&b.children, out);
+        if let BlockKind::Table(t) = &b.kind {
+            for cell in t.rows.iter().flatten() {
+                collect_inline_db_markdown(&cell.blocks, out);
+            }
+        }
+    }
+}
+
+fn collect_inline_db_plain_text(blocks: &[Block], out: &mut Vec<String>) {
+    for b in blocks {
+        if let BlockKind::Raw { tag, xml } = &b.kind
+            && tag == crate::database::INLINE_DB_TAG
+            && let Some(base) = crate::database::parse_inline_db(xml)
+        {
+            let txt = crate::database::db_plain_text(&base);
+            if !txt.trim().is_empty() {
+                out.push(txt);
+            }
+        }
+        collect_inline_db_plain_text(&b.children, out);
+        if let BlockKind::Table(t) = &b.kind {
+            for cell in t.rows.iter().flatten() {
+                collect_inline_db_plain_text(&cell.blocks, out);
+            }
+        }
     }
 }
 
@@ -391,7 +444,16 @@ pub fn plain_text(body: &str, title: &str) -> String {
     if looks_like_docxml(body)
         && let Ok(doc) = fdl_core::docxml::parse(body)
     {
-        return doc.plain_text();
+        let mut text = doc.plain_text();
+        let mut db_texts = Vec::new();
+        collect_inline_db_plain_text(&doc.blocks, &mut db_texts);
+        if !db_texts.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&db_texts.join("\n"));
+        }
+        return text;
     }
     parse_markdown(body, title, None).plain_text()
 }

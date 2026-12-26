@@ -4,26 +4,134 @@
 //! - 一次性 bool 触发器（`show_*_modal`）消费一次后调用 `ui.open_dialog(...)`；
 //! - `App::ui` 在调用本函数前记录 `modal_was_open`，阻止 `Esc` 误隐藏主窗。
 
-use cpui::{Color, IconName, Style, Tone, Ui};
+use cpui::{Color, IconName, Key, Shortcut, Style, Tone, Ui};
 use sjgl_core::{Id, Resolution};
 
 use crate::app::SjglApp;
+use crate::state::Tab;
 use crate::theme::{divider_h, inner_card_style, risk_tone};
 
 pub const DLG_CONFLICT: &str = "sjgl-conflict-modal";
 pub const DLG_AI_CONFIRM: &str = "sjgl-ai-confirm-modal";
 pub const DLG_HELP: &str = "sjgl-help-modal";
+pub const DLG_COMMAND_PALETTE: &str = "sjgl-command-palette";
 
 pub fn any_open(ui: &Ui<'_>) -> bool {
     ui.is_dialog_open(DLG_CONFLICT)
         || ui.is_dialog_open(DLG_AI_CONFIRM)
         || ui.is_dialog_open(DLG_HELP)
+        || ui.is_dialog_open(DLG_COMMAND_PALETTE)
 }
 
 pub fn render_all(app: &mut SjglApp, ui: &mut Ui<'_>) {
     render_conflict_modal(app, ui);
     render_ai_confirm_modal(app, ui);
     render_help_modal(app, ui);
+    render_command_palette(app, ui);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteAction {
+    SwitchTab(Tab),
+    OpenNote(Id),
+    CreateNote(Option<String>),
+    ToggleTimer,
+    ToggleFocus,
+    ToggleDark,
+    SyncNow,
+    ShowHelp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteEntry {
+    pub label: String,
+    pub hint: String,
+    pub badge: &'static str,
+    pub action: PaletteAction,
+}
+
+/// 纯函数：按查询词过滤命令面板条目（快速命令 + 8 大页面 + 笔记标题/标签 + 新建兜底）。
+pub fn build_palette_entries(query: &str, notes: &[(Id, String, Vec<String>)]) -> Vec<PaletteEntry> {
+    let q_trim = query.trim();
+    let q_lower = q_trim.to_lowercase();
+    let matches = |text: &str| q_lower.is_empty() || text.to_lowercase().contains(&q_lower);
+
+    let mut out = Vec::new();
+    let core_commands: [(&str, &str, PaletteAction); 6] = [
+        ("新建笔记", "⌘N", PaletteAction::CreateNote(None)),
+        ("开始 / 停止计时器", "Timer", PaletteAction::ToggleTimer),
+        ("切换专注写作模式", "⌘.", PaletteAction::ToggleFocus),
+        ("切换明暗主题", "Theme", PaletteAction::ToggleDark),
+        ("立即双向同步", "Sync", PaletteAction::SyncNow),
+        ("快捷键与语法速查", "⌘/", PaletteAction::ShowHelp),
+    ];
+    for (label, hint, action) in core_commands {
+        if matches(label) || matches(hint) {
+            out.push(PaletteEntry {
+                label: label.to_string(),
+                hint: hint.to_string(),
+                badge: "命令",
+                action,
+            });
+        }
+    }
+
+    let mut exact_note = false;
+    let mut note_count = 0usize;
+    for (id, title, tags) in notes {
+        if !q_lower.is_empty() && title.to_lowercase() == q_lower {
+            exact_note = true;
+        }
+        let tags_joined = tags.join(" ");
+        if matches(title) || (!q_lower.is_empty() && matches(&tags_joined)) {
+            if note_count < 8 || !q_lower.is_empty() {
+                out.push(PaletteEntry {
+                    label: title.clone(),
+                    hint: if tags.is_empty() {
+                        "打开笔记".into()
+                    } else {
+                        tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ")
+                    },
+                    badge: "笔记",
+                    action: PaletteAction::OpenNote(*id),
+                });
+                note_count += 1;
+            }
+        }
+    }
+
+    let tab_commands: [(&str, &str, PaletteAction); 8] = [
+        ("前往：时间轴", "Alt+1", PaletteAction::SwitchTab(Tab::Timeline)),
+        ("前往：任务与收件箱", "Alt+2", PaletteAction::SwitchTab(Tab::Tasks)),
+        ("前往：项目排班", "Alt+3", PaletteAction::SwitchTab(Tab::Schedule)),
+        ("前往：笔记", "Alt+4", PaletteAction::SwitchTab(Tab::Notes)),
+        ("前往：报表", "Alt+5", PaletteAction::SwitchTab(Tab::Reports)),
+        ("前往：AI 助手", "Alt+6", PaletteAction::SwitchTab(Tab::Ai)),
+        ("前往：同步与冲突", "Alt+7", PaletteAction::SwitchTab(Tab::SyncConflicts)),
+        ("前往：团队与设置", "Alt+8", PaletteAction::SwitchTab(Tab::Settings)),
+    ];
+    for (label, hint, action) in tab_commands {
+        if matches(label) || matches(hint) {
+            out.push(PaletteEntry {
+                label: label.to_string(),
+                hint: hint.to_string(),
+                badge: "页面",
+                action,
+            });
+        }
+    }
+
+    if !q_trim.is_empty() && !exact_note {
+        out.push(PaletteEntry {
+            label: format!("+ 新建笔记「{q_trim}」"),
+            hint: "回车创建并打开".into(),
+            badge: "新建",
+            action: PaletteAction::CreateNote(Some(q_trim.to_string())),
+        });
+    }
+
+    out.truncate(18);
+    out
 }
 
 fn render_conflict_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
@@ -252,7 +360,16 @@ fn render_help_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
                 help_row(ui, "@今天 / @明天 / @周三", "设定日期");
                 help_row(ui, "!2026-12-31 / !周五", "设定硬截止日期");
                 help_row(ui, "@time 09:00-10:30", "直接记录工时区间（笔记与顶栏通用）");
-                help_row(ui, "Esc", "优先关闭当前弹窗；无弹窗时关闭主窗至托盘");
+                divider_h(ui, t.border);
+                help_row(ui, "⌘/Ctrl+K / ⌘/Ctrl+P", "打开全局命令与笔记快速切换面板");
+                help_row(ui, "Alt+1 .. Alt+8", "直达时间轴/任务/排班/笔记/报表/AI/冲突/设置");
+                help_row(ui, "⌘/Ctrl+\\ · ⌘/Ctrl+Shift+\\", "切换笔记目录边栏 · 切换右侧上下文面板");
+                help_row(ui, "⌘/Ctrl+N · ⌘/Ctrl+S · ⌘/Ctrl+F", "新建笔记 · 保存笔记 · 查找（F3 / Shift+F3）");
+                help_row(ui, "⌘/Ctrl+Shift+4..9", "待办/无序/有序/折叠列表/代码块/引用");
+                help_row(ui, "⌘/Ctrl+Shift+M · ⌘/Ctrl+Shift+Enter", "插入 LaTeX 公式卡片 · 折叠/展开当前标题");
+                help_row(ui, "PageUp / PageDown · ⌘/Ctrl+↑/↓", "跨行翻页滚动 · 跳转文档首尾");
+                help_row(ui, "/ 菜单：Tab / Enter / Home / End / Ctrl+N/P", "键盘高速浏览并插入块命令");
+                help_row(ui, "Esc", "优先关闭当前浮层或弹窗；无弹窗时隐藏主窗至托盘");
                 divider_h(ui, t.border);
                 ui.row().w_fill().justify_end().children(|ui| {
                     if ui.button("知道了").primary().small().clicked() {
@@ -266,6 +383,163 @@ fn render_help_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
     }
 }
 
+fn render_command_palette(app: &mut SjglApp, ui: &mut Ui<'_>) {
+    if app.show_command_palette {
+        app.show_command_palette = false;
+        ui.open_dialog(DLG_COMMAND_PALETTE);
+    }
+    if !ui.is_dialog_open(DLG_COMMAND_PALETTE) {
+        return;
+    }
+
+    let notes_summary: Vec<(Id, String, Vec<String>)> = app
+        .snap
+        .notes
+        .iter()
+        .filter(|n| !n.is_folder)
+        .map(|n| (n.id, n.title.clone(), n.tags.clone()))
+        .collect();
+    let entries = build_palette_entries(&app.palette_query, &notes_summary);
+    if entries.is_empty() {
+        app.palette_selected_idx = 0;
+    } else if app.palette_selected_idx >= entries.len() {
+        app.palette_selected_idx = entries.len() - 1;
+    }
+
+    let move_down = ui.key_pressed(Key::Down) || ui.shortcut_pressed(Shortcut::new('n').ctrl());
+    let move_up = ui.key_pressed(Key::Up) || ui.shortcut_pressed(Shortcut::new('p').ctrl());
+    if !entries.is_empty() {
+        if move_down {
+            app.palette_selected_idx = (app.palette_selected_idx + 1) % entries.len();
+        } else if move_up {
+            app.palette_selected_idx = if app.palette_selected_idx == 0 {
+                entries.len() - 1
+            } else {
+                app.palette_selected_idx - 1
+            };
+        }
+    }
+
+    let t = ui.theme();
+    let mut execute_action: Option<PaletteAction> = None;
+    let mut close_now = false;
+
+    ui.dialog(DLG_COMMAND_PALETTE)
+        .title("命令面板与笔记快速跳转 (⌘K)")
+        .children(|ui| {
+            ui.column().w_fill().gap(8).children(|ui| {
+                let inp_resp = ui
+                    .text_input(&mut app.palette_query)
+                    .placeholder("输入命令、页面名称或笔记标题/标签…")
+                    .icon(IconName::Search)
+                    .w_fill()
+                    .response();
+                ui.focus_on_open(&inp_resp);
+                if inp_resp.submitted()
+                    && let Some(entry) = entries.get(app.palette_selected_idx)
+                {
+                    execute_action = Some(entry.action.clone());
+                }
+
+                divider_h(ui, t.border);
+                ui.column().w_fill().gap(3).children(|ui| {
+                    if entries.is_empty() {
+                        ui.text("无匹配结果").text_sm().muted();
+                    }
+                    for (idx, entry) in entries.iter().enumerate() {
+                        let selected = idx == app.palette_selected_idx;
+                        ui.key(format!("pal-{idx}-{}", entry.label), |ui| {
+                            let st = if selected {
+                                Style::row()
+                                    .w_fill()
+                                    .px(10)
+                                    .py(7)
+                                    .rounded(t.radius_sm)
+                                    .bg(t.accent.alpha(0.14))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(8)
+                            } else {
+                                Style::row()
+                                    .w_fill()
+                                    .px(10)
+                                    .py(7)
+                                    .rounded(t.radius_sm)
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(8)
+                            };
+                            let ((), r) = ui.container(st).children_with_response(|ui| {
+                                ui.row().gap(6).items_center().children(|ui| {
+                                    ui.badge(entry.badge).tone(if entry.badge == "笔记" {
+                                        Tone::Accent
+                                    } else if entry.badge == "新建" {
+                                        Tone::Success
+                                    } else {
+                                        Tone::Neutral
+                                    });
+                                    ui.text(&entry.label).text_sm().font_medium().truncate();
+                                });
+                                ui.text(&entry.hint).text_size(11).muted().mono();
+                            });
+                            if r.clicked() {
+                                execute_action = Some(entry.action.clone());
+                            }
+                        });
+                    }
+                });
+
+                divider_h(ui, t.border);
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .children(|ui| {
+                        ui.text("↑/↓ 或 Ctrl+N/P 选择 · Enter 执行 · Esc 关闭")
+                            .text_size(11)
+                            .muted();
+                        if ui.button("关闭").ghost().small().clicked() {
+                            close_now = true;
+                        }
+                    });
+            });
+        });
+
+    if let Some(action) = execute_action {
+        ui.close_dialog(DLG_COMMAND_PALETTE);
+        app.palette_query.clear();
+        app.palette_selected_idx = 0;
+        match action {
+            PaletteAction::SwitchTab(tab) => app.active_tab = tab,
+            PaletteAction::OpenNote(id) => {
+                app.active_tab = Tab::Notes;
+                app.select_note(id);
+            }
+            PaletteAction::CreateNote(Some(title)) => {
+                app.active_tab = Tab::Notes;
+                app.open_or_create_wikilink(&title);
+            }
+            PaletteAction::CreateNote(None) => {
+                app.active_tab = Tab::Notes;
+                app.create_note_in_folder(app.selected_folder_id);
+            }
+            PaletteAction::ToggleTimer => app.toggle_primary_timer(),
+            PaletteAction::ToggleFocus => {
+                app.active_tab = Tab::Notes;
+                app.toggle_note_focus_mode();
+            }
+            PaletteAction::ToggleDark => {
+                app.settings.dark_mode = !app.settings.dark_mode;
+                app.persist_settings();
+            }
+            PaletteAction::SyncNow => app.sync_now(),
+            PaletteAction::ShowHelp => app.show_help_modal = true,
+        }
+    } else if close_now {
+        ui.close_dialog(DLG_COMMAND_PALETTE);
+    }
+}
+
 fn help_row(ui: &mut Ui<'_>, syntax: &str, desc: &str) {
     ui.row()
         .w_fill()
@@ -276,4 +550,36 @@ fn help_row(ui: &mut Ui<'_>, syntax: &str, desc: &str) {
             ui.badge(syntax).tone(Tone::Accent);
             ui.text(desc).text_sm().muted();
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_palette_entries, PaletteAction};
+
+    #[test]
+    fn command_palette_filters_commands_notes_and_create_fallback() {
+        let id1 = uuid::Uuid::new_v4();
+        let id2 = uuid::Uuid::new_v4();
+        let notes = vec![
+            (id1, "产品周报".to_string(), vec!["M6".to_string()]),
+            (id2, "架构设计".to_string(), vec!["rust".to_string()]),
+        ];
+
+        let all = build_palette_entries("", &notes);
+        assert!(all.iter().any(|e| e.action == PaletteAction::ToggleTimer));
+        assert!(all.iter().any(|e| e.action == PaletteAction::OpenNote(id1)));
+
+        let by_tag = build_palette_entries("rust", &notes);
+        assert!(by_tag.iter().any(|e| e.action == PaletteAction::OpenNote(id2)));
+
+        let missing = build_palette_entries("全新思路", &notes);
+        assert!(missing
+            .iter()
+            .any(|e| e.action == PaletteAction::CreateNote(Some("全新思路".into()))));
+
+        let exact = build_palette_entries("产品周报", &notes);
+        assert!(!exact
+            .iter()
+            .any(|e| matches!(e.action, PaletteAction::CreateNote(Some(_)))));
+    }
 }

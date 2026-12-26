@@ -73,10 +73,10 @@ impl App for HarnessApp {
         let resp = ui
             .custom_area(NOTE_CANVAS_TAG, Sizing::FILL, h)
             .ime()
-            .keys(&[Key::Tab, Key::Escape])
+            .keys(&[Key::Tab, Key::Escape, Key::PageUp, Key::PageDown])
             .track_pointer()
             .opaque()
-            .revision(self.rev)
+            .revision(self.canvas.paint_rev(self.dark) ^ self.rev)
             .response();
         let emitted = self.canvas.handle_ui(ui, &resp);
         if !emitted.is_empty() {
@@ -326,7 +326,7 @@ fn slash_dropdown_renders_anchored_below_caret_and_flips_near_bottom() {
 
     // 2. 光标靠近可视区域底部：`/` 下拉菜单应自动向上翻转且不超出可视区域
     let mut bottom_app = HarnessApp::new(
-        "# 新笔记 1\n\n- [ ] 待办事项 +项目 30m\n\n## 黄\n\n## ads\n\n第一段文字\n\n第二段文字\n\n第三段文字\n\n第四段文字",
+        "# 新笔记 1\n\n- [ ] 待办事项 +项目 30m\n\n## 黄\n\n## ads\n\n第一段文字\n\n第二段文字\n\n第三段文字\n\n第四段文字\n\n第五段文字\n\n第六段文字\n\n第七段文字\n\n第八段文字\n\n第九段文字",
         false,
     );
     bottom_app.canvas.set_visible_viewport(0.0, 500.0);
@@ -709,4 +709,373 @@ fn quiet_md_columns_align_drag_and_readonly_work() {
     assert_eq!(app.canvas.to_markdown(), before_md);
     assert!(app.canvas.session.toggle_fold(h1_id));
     assert!(app.canvas.session.is_folded(h1_id));
+}
+
+#[test]
+fn slash_menu_stays_below_with_room_and_scrolls_by_wheel_and_keyboard() {
+    use sjgl_notes::fdl_core::editor::core::Pos;
+
+    let shot_dir = std::env::var_os("SJGL_SHOTS_DIR").map(std::path::PathBuf::from);
+    if let Some(ref dir) = shot_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    // 构造足够多行，使光标落在 y≈180..202 附近，视口高 432 -> 下方约 220px 可用空间
+    let md = (1..=8)
+        .map(|i| format!("第 {i} 行内容"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut app = HarnessApp::new(&md, false);
+    app.canvas.set_visible_viewport(0.0, 432.0);
+    let last_id = app.canvas.session.doc().blocks.last().unwrap().id;
+    app.canvas.session.set_caret(Pos::new(last_id, 0));
+
+    let mut target = Offscreen::new(820.0, 432.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(app.theme);
+    ctx.frame(&mut target, &mut app);
+
+    // 点击画布聚焦，然后插入空行并输入 `/`
+    ctx.input.pointer = Some((120.0, 180.0));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+
+    let last_end = app.canvas.session.core().len_of(last_id);
+    app.canvas.session.set_caret(Pos::new(last_id, last_end));
+    ctx.input.keys.push(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.text.push('/');
+    app.rev = app.rev.wrapping_add(1);
+    ctx.frame(&mut target, &mut app);
+    app.rev = app.rev.wrapping_add(1);
+    ctx.frame(&mut target, &mut app);
+
+    let card_slash = app.canvas.slash_overlay_card().expect("slash card visible");
+    let caret_y = app.canvas.caret_rect().map(|r| r.y + r.h).expect("caret rect");
+    assert!(
+        card_slash.y >= caret_y,
+        "expected slash menu BELOW caret when room exists: card={card_slash:?}, caret_bottom={caret_y}"
+    );
+    let slash_x = card_slash.x;
+    assert!(
+        app.canvas.slash_vis_rows() >= 3 && app.canvas.slash_vis_rows() < 22,
+        "expected shrunk scrollable window below caret, got {}",
+        app.canvas.slash_vis_rows()
+    );
+
+    if let Some(ref dir) = shot_dir {
+        save_offscreen_png(target.snapshot(), &dir.join("slash_below_light.png"));
+    }
+
+    // 悬停在第 0 行并保持鼠标不动，连续按 9 次 Down：不得被静止指针拉回第 0 行
+    let row0 = app.canvas.slash_overlay_item_rect(0).expect("row 0");
+    ctx.input.pointer = Some((row0.x + 12.0, row0.y + 8.0));
+    ctx.frame(&mut target, &mut app);
+    for _ in 0..9 {
+        ctx.input.pointer = Some((row0.x + 12.0, row0.y + 8.0));
+        ctx.input.keys.push(Key::Down);
+        ctx.frame(&mut target, &mut app);
+    }
+    assert_eq!(app.canvas.slash_selected_idx, 9);
+    assert!(
+        app.canvas.slash_scroll_top() > 0,
+        "expected keyboard Down to scroll slash list, top={}",
+        app.canvas.slash_scroll_top()
+    );
+
+    // 鼠标滚轮在菜单内向下滚动：应消耗滚轮事件并推进 scroll_top
+    let top_before = app.canvas.slash_scroll_top();
+    let card_now = app.canvas.slash_overlay_card().expect("card still visible");
+    ctx.input.pointer = Some((card_now.x + 40.0, card_now.y + 50.0));
+    ctx.input.scroll = 90.0;
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.canvas.consumed_wheel_this_frame(),
+        "expected wheel over slash menu to be consumed"
+    );
+    assert!(
+        app.canvas.slash_scroll_top() > top_before,
+        "expected wheel to advance slash_scroll_top: before={top_before}, after={}",
+        app.canvas.slash_scroll_top()
+    );
+
+    // 继续输入 `ta` 过滤：横向锚点应保持在 `/` 字符处（不右漂）
+    ctx.input.text.push_str("ta");
+    app.rev = app.rev.wrapping_add(1);
+    ctx.frame(&mut target, &mut app);
+    let card_ta = app.canvas.slash_overlay_card().expect("filtered card");
+    assert!(
+        (card_ta.x - slash_x).abs() < 2.0,
+        "expected slash menu anchored at '/': slash_x={slash_x}, card_ta.x={}",
+        card_ta.x
+    );
+}
+
+#[test]
+fn notion_database_and_equation_render_and_interact() {
+    use sjgl_notes::fdl_core::editor::core::Pos;
+
+    let shot_dir = std::env::var_os("SJGL_SHOTS_DIR").map(std::path::PathBuf::from);
+    if let Some(ref dir) = shot_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let build_app = |dark: bool| -> (HarnessApp, sjgl_notes::fdl_core::model::BlockId) {
+        let mut app = HarnessApp::new("# Notion 块体验验收\n\n正文含行内公式：", dark);
+        let p_id = app.canvas.session.doc().blocks[1].id;
+        app.canvas
+            .session
+            .set_caret(Pos::new(p_id, app.canvas.session.core().len_of(p_id)));
+        app.canvas.session.insert_inline_equation(r"\alpha^2 + \beta^2");
+        app.canvas.session.insert_display_equation(r"\frac{\sum_{i=1}^n x_i}{n} = \mu");
+        app.canvas.session.insert_toc();
+        app.canvas.session.insert_toggle();
+        app.canvas.session.insert_countdown();
+        let db_id = app.canvas.session.insert_database("冲刺任务表", false);
+        app.canvas.invalidate_layout();
+        app.canvas.set_visible_viewport(0.0, 1200.0);
+        (app, db_id)
+    };
+
+    let (mut light_app, db_id) = build_app(false);
+    let mut light_target = Offscreen::new(860.0, 960.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(light_app.theme);
+    ctx.frame(&mut light_target, &mut light_app);
+    light_app.rev = light_app.rev.wrapping_add(1);
+    ctx.frame(&mut light_target, &mut light_app);
+    if let Some(ref dir) = shot_dir {
+        save_offscreen_png(light_target.snapshot(), &dir.join("notion_blocks_light.png"));
+    }
+
+    // 交互 1：点击复选框切换完成态
+    let before_done = light_app
+        .canvas
+        .session
+        .inline_db(db_id)
+        .unwrap()
+        .tables[0]
+        .records[0]
+        .get(
+            light_app
+                .canvas
+                .session
+                .inline_db(db_id)
+                .unwrap()
+                .tables[0]
+                .fields
+                .iter()
+                .find(|f| f.name == "完成")
+                .unwrap()
+                .id,
+        )
+        .clone();
+    let cb_rect = light_app
+        .canvas
+        .db_hit_rect(db_id, "checkbox")
+        .expect("checkbox rect");
+    ctx.input.pointer = Some((cb_rect.x + cb_rect.w * 0.5, cb_rect.y + cb_rect.h * 0.5));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut light_target, &mut light_app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut light_target, &mut light_app);
+    let db_after_cb = light_app.canvas.session.inline_db(db_id).unwrap();
+    let done_fid = db_after_cb.tables[0]
+        .fields
+        .iter()
+        .find(|f| f.name == "完成")
+        .unwrap()
+        .id;
+    assert_ne!(db_after_cb.tables[0].records[0].get(done_fid), &before_done);
+
+    // 交互 2：点击 "+ 新建行" 增加记录数
+    let before_rows = db_after_cb.tables[0].records.len();
+    let add_rect = light_app
+        .canvas
+        .db_hit_rect(db_id, "add_row")
+        .expect("add_row rect");
+    ctx.input.pointer = Some((add_rect.x + add_rect.w * 0.5, add_rect.y + add_rect.h * 0.5));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut light_target, &mut light_app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut light_target, &mut light_app);
+    let after_rows = light_app
+        .canvas
+        .session
+        .inline_db(db_id)
+        .unwrap()
+        .tables[0]
+        .records
+        .len();
+    assert_eq!(after_rows, before_rows + 1);
+
+    // 交互 3：点击看板视图页签切换到 Kanban 视图
+    let kanban_rect = light_app
+        .canvas
+        .db_hit_rect(db_id, "kanban")
+        .expect("kanban tab rect");
+    ctx.input.pointer = Some((
+        kanban_rect.x + kanban_rect.w * 0.5,
+        kanban_rect.y + kanban_rect.h * 0.5,
+    ));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut light_target, &mut light_app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut light_target, &mut light_app);
+    assert!(
+        light_app.canvas.db_hit_rect(db_id, "checkbox").is_none(),
+        "expected Kanban view without Grid checkboxes"
+    );
+
+    // 暗色模式渲染快照
+    let (mut dark_app, _) = build_app(true);
+    let mut dark_target = Offscreen::new(860.0, 960.0, 1.0).expect("offscreen");
+    let mut dctx = Context::new(dark_app.theme);
+    dctx.frame(&mut dark_target, &mut dark_app);
+    dark_app.rev = dark_app.rev.wrapping_add(1);
+    dctx.frame(&mut dark_target, &mut dark_app);
+    if let Some(ref dir) = shot_dir {
+        save_offscreen_png(dark_target.snapshot(), &dir.join("notion_blocks_dark.png"));
+    }
+}
+
+#[test]
+fn keyboard_ergonomics_tab_ctrl_np_page_scroll_and_viewport_culling() {
+    use sjgl_notes::fdl_core::editor::core::Pos;
+
+    // 构造 80 段落长文档，验证视口裁剪、确定性 paint_rev、翻页、块快捷键与自动滚屏事件
+    let md = (1..=80)
+        .map(|i| format!("段落 {i}：用于键盘滚动与视口裁剪验证的长文本行"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut app = HarnessApp::new(&md, false);
+    app.canvas.set_visible_viewport(0.0, 400.0);
+    let b0 = app.canvas.session.doc().blocks[0].id;
+    let mut target = Offscreen::new(820.0, 400.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(app.theme);
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+
+    // 1. 静止帧 paint_rev 完全稳定
+    let rev_idle_1 = app.canvas.paint_rev(false);
+    ctx.frame(&mut target, &mut app);
+    let rev_idle_2 = app.canvas.paint_rev(false);
+    assert_eq!(rev_idle_1, rev_idle_2, "idle frames must keep stable paint_rev");
+
+    // 点击首行聚焦
+    ctx.input.pointer = Some((120.0, 26.0));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+
+    // 2. PageDown 向下跨行跳转并触发 EnsureCaretVisible
+    app.actions.clear();
+    ctx.input.keys.push(Key::PageDown);
+    ctx.frame(&mut target, &mut app);
+    assert_ne!(
+        app.canvas.session.core().sel.head.block, b0,
+        "PageDown should move caret down multiple blocks"
+    );
+    assert!(
+        app.actions
+            .iter()
+            .any(|a| matches!(a, CanvasAction::EnsureCaretVisible { .. })),
+        "expected EnsureCaretVisible after PageDown, got {:?}",
+        app.actions
+    );
+
+    // 3. Cmd+Shift+4 转为待办，Cmd+Shift+M 插入公式卡片并触发 EditEquation
+    app.actions.clear();
+    ctx.input.shortcuts.push(Shortcut::command('4').shift());
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.canvas.session.active_block_kind(),
+        Some(sjgl_notes::RichBlockKind::Todo)
+    );
+    app.actions.clear();
+    ctx.input.shortcuts.push(Shortcut::command('m').shift());
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.actions
+            .iter()
+            .any(|a| matches!(a, CanvasAction::EditEquation { .. })),
+        "expected EditEquation after Cmd+Shift+M, got {:?}",
+        app.actions
+    );
+
+    // 4. 斜杠菜单 Tab / Home / End / Ctrl+N / Ctrl+P 与查询词变化重置
+    let b_cur = app.canvas.session.current_block_id();
+    app.canvas.session.set_caret(Pos::new(b_cur, 0));
+    ctx.input.keys.push(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.text.push('/');
+    ctx.frame(&mut target, &mut app);
+    assert!(app.canvas.slash_menu_visible());
+
+    ctx.input.keys.push(Key::End);
+    ctx.frame(&mut target, &mut app);
+    assert!(app.canvas.slash_selected_idx > 10);
+
+    ctx.input.keys.push(Key::Home);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.canvas.slash_selected_idx, 0);
+
+    ctx.input.shortcuts.push(Shortcut::new('n').ctrl());
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.canvas.slash_selected_idx, 1);
+
+    ctx.input.shortcuts.push(Shortcut::new('p').ctrl());
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.canvas.slash_selected_idx, 0);
+
+    // 查询词变化应重置选中索引回 0
+    ctx.input.shortcuts.push(Shortcut::new('n').ctrl());
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.canvas.slash_selected_idx, 1);
+    ctx.input.text.push_str("to");
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.canvas.slash_selected_idx, 0);
+
+    // Tab 确认插入选中命令
+    ctx.input.keys.push(Key::Tab);
+    ctx.frame(&mut target, &mut app);
+    assert!(!app.canvas.slash_menu_visible());
+
+    // 5. Cmd+Shift+Enter 切换标题折叠
+    let h_blk = sjgl_notes::fdl_core::model::Block::new(
+        BlockKind::Heading {
+            level: 1,
+            seq_auto: false,
+        },
+        sjgl_notes::fdl_core::model::RichText::plain("可折叠标题"),
+    );
+    let h_id = h_blk.id;
+    app.canvas.session.core_mut().doc.blocks.insert(0, h_blk);
+    app.canvas.session.set_caret(Pos::new(h_id, 0));
+    app.canvas.session.bump();
+    app.canvas.invalidate_layout();
+    ctx.frame(&mut target, &mut app);
+    ctx.input.command = true;
+    ctx.input.shift = true;
+    ctx.input.keys.push(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.command = false;
+    ctx.input.shift = false;
+    assert!(app.canvas.session.is_folded(h_id));
+
+    // 视口变更应改变 paint_rev
+    app.canvas.set_visible_viewport(600.0, 1000.0);
+    assert_ne!(rev_idle_2, app.canvas.paint_rev(false));
+    ctx.frame(&mut target, &mut app);
 }

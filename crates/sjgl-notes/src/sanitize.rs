@@ -318,14 +318,65 @@ impl HtmlWriter {
             BlockKind::Table(t) => self.table(t),
             // 容器：无包装，顺序渲染内容。
             BlockKind::Grid | BlockKind::Column { .. } => self.children(b),
-            // 不放行的块：自包含 HTML widget、嵌入、画板、数据表、倒计时、
+            BlockKind::Countdown(c) => {
+                self.push("<p>");
+                let label = if !c.date.trim().is_empty() {
+                    format!("倒计时 · 目标日期 {}", c.date.trim())
+                } else if c.duration > 0.0 {
+                    format!("倒计时 · {} 秒", c.duration.round() as u64)
+                } else {
+                    "倒计时".to_string()
+                };
+                self.text(&label);
+                self.push("</p>");
+            }
+            BlockKind::Raw { tag, xml } if tag == crate::database::INLINE_DB_TAG => {
+                if let Some(base) = crate::database::parse_inline_db(xml)
+                    && let Some(t) = base.tables.first()
+                {
+                    let view = t
+                        .views
+                        .iter()
+                        .find(|v| v.kind == fdl_core::table_model::ViewKind::Grid)
+                        .or_else(|| t.views.first());
+                    self.push("<table>");
+                    self.push("<caption>");
+                    self.text(&t.name);
+                    self.push("</caption>");
+                    if let Some(v) = view {
+                        let fields = t.visible_fields(v);
+                        self.push("<thead><tr>");
+                        for f in &fields {
+                            self.push("<th>");
+                            self.text(&f.name);
+                            self.push("</th>");
+                        }
+                        self.push("</tr></thead><tbody>");
+                        let res = fdl_core::table::query::run(&base, t, v);
+                        for ri in res.records {
+                            let rec = &t.records[ri];
+                            self.push("<tr>");
+                            for f in &fields {
+                                let cell = fdl_core::table::field::display_in(&base, f, rec.get(f.id));
+                                self.push("<td>");
+                                self.text(&cell);
+                                self.push("</td>");
+                            }
+                            self.push("</tr>");
+                        }
+                        self.push("</tbody>");
+                    }
+                    self.push("</table>");
+                }
+            }
+            BlockKind::Raw { tag, .. } if tag == crate::database::INLINE_TOC_TAG => {}
+            // 不放行的块：自包含 HTML widget、嵌入、画板、数据表、
             // 文件附件、子页面列表、未知 Raw 元素——全部剥除（红线：宁可
             // 少显示，绝不放行未过滤标记）。
             BlockKind::Html(_)
             | BlockKind::Embed { .. }
             | BlockKind::Board(_)
             | BlockKind::DataTable(_)
-            | BlockKind::Countdown(_)
             | BlockKind::File(_)
             | BlockKind::SubPageList
             | BlockKind::Raw { .. } => {}
@@ -388,7 +439,9 @@ impl HtmlWriter {
             let text = &t.text[range];
             if marks.inline.is_some() && text.chars().all(|c| c == '\u{fffc}') {
                 if let Some(src) = marks.inline.as_ref().and_then(|i| i.equation()) {
+                    self.push("<code class=\"sjgl-math\">");
                     self.text(src);
+                    self.push("</code>");
                 }
                 continue;
             }

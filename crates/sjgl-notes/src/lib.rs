@@ -18,15 +18,22 @@
 /// 不直接依赖 upstream 快照（单一上游边界，便于升级与审计）。
 pub use fdl_core;
 
+pub mod database;
 pub mod directives;
 pub mod engine;
 pub mod entities;
 pub mod fence;
 pub mod fs_sync;
 pub mod image_store;
+pub mod math_render;
 pub mod rich_editor;
 pub mod sanitize;
 pub mod service;
+
+pub use database::{
+    default_notion_db, parse_inline_db, serialize_inline_db, INLINE_DB_TAG, INLINE_TOC_TAG,
+};
+pub use math_render::render_latex_unicode;
 
 pub use directives::{
     anchor_for, line_hash, parse_note_directives, sync_docxml_directives, sync_note_directives,

@@ -586,3 +586,107 @@ fn quiet_md_columns_align_autolink_move_and_replace_roundtrip() {
     assert!(reloaded.doc().blocks.iter().any(|b| b.align == Align::Center));
     assert!(reloaded.doc().blocks.iter().any(|b| matches!(b.kind, BlockKind::Grid)));
 }
+
+#[test]
+fn notion_math_database_toggle_toc_and_page_cover_roundtrip() {
+    use sjgl_core::enums::NoteFormat;
+    use sjgl_notes::database::{
+        self, db_add_column, db_set_cell_text, FieldType, Value as DbValue,
+    };
+    use sjgl_notes::render_latex_unicode;
+    use sjgl_notes::sanitize::{assert_no_active_payload, note_to_safe_html};
+
+    // 1. Unicode LaTeX renderer handles fractions, roots, Greek, scripts, and unbalanced braces
+    assert_eq!(render_latex_unicode(r"\alpha + \beta \le \sqrt{x}"), "α + β ≤ √x");
+    assert_eq!(render_latex_unicode(r"\sum_{i=1}^n x_i"), "∑ᵢ₌₁ⁿ xᵢ");
+    assert_eq!(render_latex_unicode(r"\frac{a}{b} + x^2 + y_1"), "a/b + x² + y₁");
+    let _ = render_latex_unicode(r"\frac{unclosed{x");
+
+    let mut s = RichEditorSession::from_markdown("# 总览\n\n正文开始\n", "Notion 综合");
+    let h1_id = s.doc().blocks[0].id;
+    let p_id = s.doc().blocks[1].id;
+
+    // 2. Page icon & cover
+    s.set_doc_icon(Some("🚀"));
+    s.set_doc_cover(Some("gradient:ocean"));
+    assert_eq!(s.doc_icon(), Some("🚀"));
+    assert_eq!(s.doc_cover(), Some("gradient:ocean"));
+
+    // 3. Inline & display equations
+    s.set_caret(Pos::new(p_id, s.core().len_of(p_id)));
+    let inline_pos = s
+        .insert_inline_equation(r"\alpha^2 + \beta^2")
+        .expect("inline eq");
+    assert_eq!(s.equation_at(inline_pos).as_deref(), Some(r"\alpha^2 + \beta^2"));
+    let disp_pos = s
+        .insert_display_equation(r"\sum_{i=1}^n x_i^2")
+        .expect("display eq");
+    assert_eq!(s.equation_at(disp_pos).as_deref(), Some(r"\sum_{i=1}^n x_i^2"));
+
+    // 4. Toggle, TOC, Countdown
+    s.insert_toggle();
+    s.insert_toc();
+    s.insert_countdown();
+    assert!(!s.live_outline().is_empty());
+    assert_eq!(s.live_outline()[0].0, h1_id);
+
+    // 5. Inline database + formula recalculation + new formula column
+    let db_id = s.insert_database("冲刺排期表", false);
+    let mut base = s.inline_db(db_id).expect("parse db");
+    let tbl = &base.tables[0];
+    let hours_fid = tbl.fields.iter().find(|f| f.name == "工时").unwrap().id;
+    let cost_fid = tbl.fields.iter().find(|f| f.name == "预估成本").unwrap().id;
+    let rec0 = tbl.records[0].id;
+    assert_eq!(tbl.records[0].get(cost_fid), &DbValue::Number(400.0));
+
+    assert!(db_set_cell_text(&mut base, rec0, hours_fid, "10"));
+    assert_eq!(base.tables[0].records[0].get(cost_fid), &DbValue::Number(2000.0));
+
+    let tax_fid =
+        db_add_column(&mut base, "含税成本", FieldType::Formula, Some("{预估成本} * 1.1"))
+            .expect("add formula column");
+    assert!(matches!(
+        base.tables[0].records[0].get(tax_fid),
+        DbValue::Number(v) if (*v - 2200.0).abs() < 1e-6
+    ));
+
+    // XSS payload stored in database cell must be escaped in HTML output
+    let name_fid = base.tables[0].fields[0].id;
+    assert!(db_set_cell_text(&mut base, rec0, name_fid, "<script>alert(1)</script>"));
+    assert!(s.update_inline_db(db_id, &base));
+
+    // 6. Lossless DocxXML roundtrip
+    let xml = s.to_docxml();
+    assert!(xml.contains("<latex"), "missing <latex> in:\n{xml}");
+    assert!(xml.contains(&format!("<{}>", database::INLINE_DB_TAG)), "missing db tag:\n{xml}");
+    assert!(xml.contains(&format!("<{}/>", database::INLINE_TOC_TAG)) || xml.contains(&format!("<{}>", database::INLINE_TOC_TAG)), "missing toc tag:\n{xml}");
+    assert!(xml.contains("gradient:ocean"), "missing cover:\n{xml}");
+
+    let reloaded = RichEditorSession::from_docxml(&xml, "Notion 综合").expect("reload docxml");
+    assert_eq!(reloaded.doc_icon(), Some("🚀"));
+    assert_eq!(reloaded.doc_cover(), Some("gradient:ocean"));
+    let reloaded_db = reloaded
+        .doc()
+        .blocks
+        .iter()
+        .find_map(|b| reloaded.inline_db(b.id))
+        .expect("reloaded db");
+    assert_eq!(reloaded_db.tables[0].records[0].get(cost_fid), &DbValue::Number(2000.0));
+    assert!(matches!(
+        reloaded_db.tables[0].records[0].get(tax_fid),
+        DbValue::Number(v) if (*v - 2200.0).abs() < 1e-6
+    ));
+
+    // 7. Markdown export, plain text search index, and XSS-safe HTML
+    let md = sjgl_notes::engine::doc_to_markdown(&xml, "Notion 综合", NoteFormat::Docxml);
+    assert!(md.contains("冲刺排期表"), "md missing db title:\n{md}");
+    assert!(md.contains("含税成本"), "md missing formula column:\n{md}");
+
+    let plain = sjgl_notes::engine::plain_text(&xml, "Notion 综合");
+    assert!(plain.contains("2000"), "plain text missing formula value:\n{plain}");
+
+    let html = note_to_safe_html(&xml, "Notion 综合", NoteFormat::Docxml);
+    assert!(html.contains("<table"), "html missing db table:\n{html}");
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "html did not escape script:\n{html}");
+    assert_no_active_payload(&html).expect("safe html");
+}

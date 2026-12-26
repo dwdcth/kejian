@@ -10,7 +10,7 @@
 //! - 所见即所得模式下支持 Word 风格格式栏、选区悬浮条、`/` 斜杠菜单与块级菜单。
 
 use cpui::{Color, IconName, Sizing, Style, Tone, Ui};
-use sjgl_notes::RichBlockKind;
+use sjgl_notes::{database, render_latex_unicode, RichBlockKind};
 
 use crate::app::SjglApp;
 use crate::rich_canvas::{CanvasAction, NOTE_CANVAS_TAG};
@@ -23,6 +23,8 @@ use crate::theme::{card_style, divider_h, empty_state, inner_card_style};
 enum ToolbarOp {
     TurnBlock(RichBlockKind),
     InsertTable,
+    InsertDatabase,
+    InsertEquation,
     InsertImage,
     InsertTimeEntry,
     ToggleBold,
@@ -508,6 +510,7 @@ pub fn render_left_sidebar(app: &mut SjglApp, ui: &mut Ui<'_>) {
 
 pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
+    let dark = app.settings.dark_mode;
     let border = t.border;
     let accent = t.accent;
     let success = t.success;
@@ -518,6 +521,20 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let mut go_forward = false;
     let mut toggle_focus = false;
     let mut toggle_read_only = false;
+    let mut toggle_style_picker = false;
+    let mut pending_icon: Option<Option<&'static str>> = None;
+    let mut pending_cover: Option<Option<&'static str>> = None;
+    let mut apply_eq = false;
+    let mut cancel_eq = false;
+    let mut append_eq_sym: Option<&'static str> = None;
+    let mut apply_db_cell = false;
+    let mut delete_db_row = false;
+    let mut cancel_db_cell = false;
+    let mut close_inspector = false;
+    let mut add_db_col = false;
+    let mut set_new_col_type: Option<&'static str> = None;
+    let mut load_formula_expr: Option<String> = None;
+    let mut update_formula_col: Option<(u64, String)> = None;
     let mut toggle_find = false;
     let mut close_find = false;
     let mut toggle_replace = false;
@@ -537,16 +554,22 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let mut toggle_directive_done: Option<(usize, bool)> = None;
     let mut toolbar_op: Option<ToolbarOp> = None;
     let mut canvas_actions: Vec<CanvasAction> = Vec::new();
+    let mut active_canvas_vp_h = 432.0f32;
+    let mut active_vis_range = (0.0f32, 432.0f32);
 
-    // 同步双链补全候选列表（全部非文件夹笔记）
-    let wl_candidates: Vec<(sjgl_core::Id, String)> = app
-        .snap
-        .notes
-        .iter()
-        .filter(|n| !n.is_folder)
-        .map(|n| (n.id, n.title.clone()))
-        .collect();
-    app.note_canvas.set_wikilink_candidates(wl_candidates);
+    // 仅在笔记集合指纹变化时同步双链补全候选列表
+    let wl_fp = crate::app::notes_fingerprint(&app.snap.notes);
+    if app.note_ui_cache.wl_fingerprint != wl_fp {
+        let wl_candidates: Vec<(sjgl_core::Id, String)> = app
+            .snap
+            .notes
+            .iter()
+            .filter(|n| !n.is_folder)
+            .map(|n| (n.id, n.title.clone()))
+            .collect();
+        app.note_canvas.set_wikilink_candidates(wl_candidates);
+        app.note_ui_cache.wl_fingerprint = wl_fp;
+    }
 
     // 保证尽可能选中一篇非文件夹笔记
     if app
@@ -596,7 +619,14 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let can_fwd = app.can_nav_forward();
     let focus_mode = app.note_focus_mode;
     let read_only = app.note_read_only;
-    let doc_stats = app.note_canvas.session.stats();
+    let doc_icon = app.note_canvas.session.doc_icon().map(str::to_string);
+    let doc_cover = app.note_canvas.session.doc_cover().map(str::to_string);
+    let stats_key = (app.selected_note_id, app.note_canvas.session.revision());
+    if app.note_ui_cache.stats_key != stats_key {
+        app.note_ui_cache.stats = app.note_canvas.session.stats();
+        app.note_ui_cache.stats_key = stats_key;
+    }
+    let doc_stats = app.note_ui_cache.stats.clone();
     let open_tabs: Vec<(sjgl_core::Id, String)> = app
         .open_note_tabs
         .iter()
@@ -608,11 +638,13 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                 .map(|n| (n.id, n.title.clone()))
         })
         .collect();
-    let find_matches = if app.note_find_open && !app.note_find_query.trim().is_empty() {
-        app.note_canvas.session.find_matches(&app.note_find_query)
-    } else {
-        Vec::new()
-    };
+    let find_matches: Vec<(sjgl_notes::fdl_core::model::BlockId, usize, usize)> =
+        if app.note_find_open && !app.note_find_query.trim().is_empty() {
+            let q = app.note_find_query.clone();
+            app.note_canvas.cached_find_matches(&q).to_vec()
+        } else {
+            Vec::new()
+        };
 
     ui.column().w_fill().gap(8).children(|ui| {
         // 已打开文档页签栏（思源多标签页体验）
@@ -696,12 +728,26 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                             go_forward = true;
                         }
                         if let Some(ref crumb) = active_breadcrumb {
-                            ui.text(crumb).text_sm().font_semibold().truncate();
+                            let display_crumb = match doc_icon.as_deref() {
+                                Some(ic) if !ic.is_empty() => format!("{ic} {crumb}"),
+                                _ => crumb.clone(),
+                            };
+                            ui.text(display_crumb).text_sm().font_semibold().truncate();
                         } else {
                             ui.text("笔记工作区").text_sm().font_semibold();
                         }
                     });
                     ui.row().gap(4).items_center().children(|ui| {
+                        if !read_only {
+                            let style_btn = ui.button("外观");
+                            if if app.show_page_style_picker {
+                                style_btn.primary().small().tooltip("收起页面图标与封面设置").clicked()
+                            } else {
+                                style_btn.ghost().small().tooltip("设置 Notion 风格页面图标与封面").clicked()
+                            } {
+                                toggle_style_picker = true;
+                            }
+                        }
                         let focus_btn = ui.button("专注");
                         if if focus_mode {
                             focus_btn.primary().small().tooltip("退出专注模式 (Cmd+.)").clicked()
@@ -784,6 +830,75 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                 });
         });
 
+        // Notion 风格页面封面横幅与图标/封面选择器
+        if let Some(ref cover_src) = doc_cover {
+            let (cover_bg, cover_name) = match cover_src.as_str() {
+                "gradient:ocean" => (Color::hex(0x2563EB).alpha(if dark { 0.36 } else { 0.22 }), "海蓝封面"),
+                "gradient:sunset" => (Color::hex(0xEA580C).alpha(if dark { 0.36 } else { 0.20 }), "落日封面"),
+                "gradient:forest" => (Color::hex(0x059669).alpha(if dark { 0.36 } else { 0.20 }), "森绿封面"),
+                "gradient:lavender" => (Color::hex(0x7C3AED).alpha(if dark { 0.36 } else { 0.20 }), "薰衣草封面"),
+                _ => (Color::hex(0x475569).alpha(if dark { 0.40 } else { 0.22 }), "石板封面"),
+            };
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .h(42)
+                    .px(14)
+                    .rounded(radius_sm)
+                    .bg(cover_bg)
+                    .items_center()
+                    .justify_between(),
+            )
+            .children(|ui| {
+                let heading = match doc_icon.as_deref() {
+                    Some(ic) if !ic.is_empty() => format!("{ic}  {cover_name}"),
+                    _ => cover_name.to_string(),
+                };
+                ui.text(heading).text_sm().font_semibold();
+                if !read_only && ui.button("移除封面").ghost().small().clicked() {
+                    pending_cover = Some(None);
+                }
+            });
+        }
+        if app.show_page_style_picker && !read_only {
+            ui.container(card_style(&t).p(8).gap(6)).children(|ui| {
+                ui.flow().w_fill().gap(4).items_center().children(|ui| {
+                    ui.text("图标").text_size(11).muted();
+                    for ic in ["📝", "📌", "📊", "🚀", "💡", "🧠", "📅"] {
+                        let is_act = doc_icon.as_deref() == Some(ic);
+                        ui.key(format!("ic-{ic}"), |ui| {
+                            if toolbar_btn(ui, ic, is_act) {
+                                pending_icon = Some(Some(ic));
+                            }
+                        });
+                    }
+                    if ui.button("清除图标").ghost().small().clicked() {
+                        pending_icon = Some(None);
+                    }
+                });
+                ui.flow().w_fill().gap(4).items_center().children(|ui| {
+                    ui.text("封面").text_size(11).muted();
+                    for (label, val) in [
+                        ("海蓝", "gradient:ocean"),
+                        ("落日", "gradient:sunset"),
+                        ("森绿", "gradient:forest"),
+                        ("薰衣草", "gradient:lavender"),
+                        ("石板", "gradient:slate"),
+                    ] {
+                        let is_act = doc_cover.as_deref() == Some(val);
+                        ui.key(format!("cv-{val}"), |ui| {
+                            if toolbar_btn(ui, label, is_act) {
+                                pending_cover = Some(Some(val));
+                            }
+                        });
+                    }
+                    if ui.button("无封面").ghost().small().clicked() {
+                        pending_cover = Some(None);
+                    }
+                });
+            });
+        }
+
         // 主编辑区：所见即所得 / Markdown 源码双栏
         if let Some(ref note) = active_note {
             match editor_mode {
@@ -855,6 +970,12 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                             if toolbar_btn(ui, "表格", false) {
                                 toolbar_op = Some(ToolbarOp::InsertTable);
                             }
+                            if toolbar_btn_tip(ui, "数据库", "插入 Notion 内联数据库（表格/看板/公式）", false) {
+                                toolbar_op = Some(ToolbarOp::InsertDatabase);
+                            }
+                            if toolbar_btn_tip(ui, "∑ 公式", "插入块级 LaTeX 公式卡片", false) {
+                                toolbar_op = Some(ToolbarOp::InsertEquation);
+                            }
                             if toolbar_btn(ui, "插图", false) {
                                 toolbar_op = Some(ToolbarOp::InsertImage);
                             }
@@ -899,16 +1020,26 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                         });
 
                         if app.note_find_open {
+                            if ui.shortcut_pressed(cpui::Shortcut::new(cpui::Key::F3).shift()) {
+                                step_find = -1;
+                            } else if ui.key_pressed(cpui::Key::F3) {
+                                step_find = 1;
+                            }
                             divider_h(ui, border);
                             ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                let inp = ui
+                                let inp_resp = ui
                                     .text_input(&mut app.note_find_query)
-                                    .placeholder("在当前笔记中查找…")
+                                    .placeholder("在当前笔记中查找… (F3 / Shift+F3)")
                                     .icon(IconName::Search)
                                     .small()
-                                    .w_fill();
-                                if inp.submitted() {
-                                    step_find = 1;
+                                    .w_fill()
+                                    .response();
+                                if app.note_find_focus_req {
+                                    ui.focus(&inp_resp);
+                                    app.note_find_focus_req = false;
+                                }
+                                if inp_resp.submitted() {
+                                    step_find = if ui.input().shift { -1 } else { 1 };
                                 }
                                 let counter = if find_matches.is_empty() {
                                     "0 / 0".to_string()
@@ -989,34 +1120,258 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                         }
                     });
 
+                    // 内联 LaTeX 公式编辑条（点击公式卡片或行内公式胶囊唤起）
+                    if !read_only && let Some((_pos, ref mut eq_src)) = app.editing_equation {
+                        let preview = render_latex_unicode(eq_src);
+                        ui.container(card_style(&t).p(8).gap(6)).children(|ui| {
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.badge("∑ 公式编辑").tone(Tone::Accent);
+                                let inp = ui
+                                    .text_input(eq_src)
+                                    .placeholder(r"输入 LaTeX 公式，例如 \frac{a+b}{c} = \sqrt{x}")
+                                    .small()
+                                    .w_fill();
+                                if inp.submitted() {
+                                    apply_eq = true;
+                                }
+                                if ui.button("应用").primary().small().clicked() {
+                                    apply_eq = true;
+                                }
+                                if ui.button("取消").ghost().small().clicked() {
+                                    cancel_eq = true;
+                                }
+                            });
+                            ui.row()
+                                .w_fill()
+                                .gap(8)
+                                .items_center()
+                                .justify_between()
+                                .children(|ui| {
+                                    ui.flow().gap(3).items_center().children(|ui| {
+                                        for (lbl, sym) in [
+                                            ("分式", r"\frac{a}{b}"),
+                                            ("求和", r"\sum_{i=1}^n"),
+                                            ("根号", r"\sqrt{x}"),
+                                            ("α", r"\alpha"),
+                                            ("β", r"\beta"),
+                                            ("≤", r"\le"),
+                                        ] {
+                                            ui.key(format!("eq-sym-{lbl}"), |ui| {
+                                                if ui.button(lbl).outline().small().clicked() {
+                                                    append_eq_sym = Some(sym);
+                                                }
+                                            });
+                                        }
+                                    });
+                                    ui.text(format!("预览：{preview}"))
+                                        .text_sm()
+                                        .font_semibold()
+                                        .truncate();
+                                });
+                        });
+                    }
+
+                    // 内联数据库单元格编辑条
+                    if !read_only
+                        && let Some((_bid, _rid, _fid, ref fname, ref mut val_buf)) =
+                            app.editing_db_cell
+                    {
+                        let fname_lbl = fname.clone();
+                        ui.container(card_style(&t).p(8).gap(6)).children(|ui| {
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.badge(format!("编辑列：{fname_lbl}")).tone(Tone::Accent);
+                                let inp = ui
+                                    .text_input(val_buf)
+                                    .placeholder("输入新值并按回车保存…")
+                                    .small()
+                                    .w_fill();
+                                if inp.submitted() {
+                                    apply_db_cell = true;
+                                }
+                                if ui.button("应用").primary().small().clicked() {
+                                    apply_db_cell = true;
+                                }
+                                if ui.button("删除此行").outline().small().clicked() {
+                                    delete_db_row = true;
+                                }
+                                if ui.button("取消").ghost().small().clicked() {
+                                    cancel_db_cell = true;
+                                }
+                            });
+                        });
+                    }
+
+                    // 内联数据库列与公式检查器
+                    if !read_only
+                        && let Some(insp_bid) = app.inspecting_db_block
+                        && let Some(base) = app.note_canvas.session.inline_db(insp_bid)
+                        && let Some(tbl) = base.tables.first()
+                    {
+                        let tbl_name = tbl.name.clone();
+                        let col_infos: Vec<(u64, String, String, Option<String>)> = tbl
+                            .fields
+                            .iter()
+                            .map(|f| {
+                                let ty_lbl = match f.ty {
+                                    database::FieldType::Text => "文本",
+                                    database::FieldType::SingleSelect => "单选",
+                                    database::FieldType::MultiSelect => "多选",
+                                    database::FieldType::Number => "数字",
+                                    database::FieldType::Currency => "货币",
+                                    database::FieldType::Progress => "进度",
+                                    database::FieldType::Checkbox => "复选框",
+                                    database::FieldType::Formula => "公式",
+                                    _ => "字段",
+                                };
+                                let fexpr = (f.ty == database::FieldType::Formula)
+                                    .then(|| f.opts.formula.clone());
+                                (f.id, f.name.clone(), ty_lbl.to_string(), fexpr)
+                            })
+                            .collect();
+                        let formula_err = database::formula::compile(&app.new_db_col_formula, tbl).err();
+                        let is_formula_new = app.new_db_col_type == "formula";
+                        ui.container(card_style(&t).p(9).gap(6)).children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .justify_between()
+                                .children(|ui| {
+                                    ui.row().gap(6).items_center().children(|ui| {
+                                        ui.badge("⊞ 列与公式").tone(Tone::Accent);
+                                        ui.text(tbl_name).text_sm().font_semibold();
+                                    });
+                                    if ui.button("完成").ghost().small().clicked() {
+                                        close_inspector = true;
+                                    }
+                                });
+                            ui.flow().w_fill().gap(4).items_center().children(|ui| {
+                                for (fid, cname, cty, fexpr) in &col_infos {
+                                    ui.key(format!("db-col-{fid}"), |ui| {
+                                        if let Some(expr) = fexpr {
+                                            ui.row().gap(4).items_center().children(|ui| {
+                                                ui.badge(format!("ƒ {cname}: {expr}"))
+                                                    .tone(Tone::Accent);
+                                                if ui
+                                                    .button("载入")
+                                                    .ghost()
+                                                    .small()
+                                                    .tooltip("载入到下方公式框")
+                                                    .clicked()
+                                                {
+                                                    load_formula_expr = Some(expr.clone());
+                                                }
+                                                if ui
+                                                    .button("更新公式")
+                                                    .outline()
+                                                    .small()
+                                                    .disabled(formula_err.is_some())
+                                                    .tooltip("使用下方公式表达式覆盖此列并立即重算")
+                                                    .clicked()
+                                                {
+                                                    update_formula_col =
+                                                        Some((*fid, app.new_db_col_formula.clone()));
+                                                }
+                                            });
+                                        } else {
+                                            ui.badge(format!("{cname} ({cty})")).tone(Tone::Neutral);
+                                        }
+                                    });
+                                }
+                            });
+                            divider_h(ui, border);
+                            ui.flow().w_fill().gap(4).items_center().children(|ui| {
+                                ui.text("新增列类型").text_size(11).muted();
+                                for (lbl, key) in [
+                                    ("文本", "text"),
+                                    ("单选", "single_select"),
+                                    ("多选", "multi_select"),
+                                    ("数字", "number"),
+                                    ("进度", "progress"),
+                                    ("复选框", "checkbox"),
+                                    ("公式", "formula"),
+                                ] {
+                                    let active_ty = app.new_db_col_type == key;
+                                    ui.key(format!("db-ty-{key}"), |ui| {
+                                        if toolbar_btn(ui, lbl, active_ty) {
+                                            set_new_col_type = Some(key);
+                                        }
+                                    });
+                                }
+                            });
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.text_input(&mut app.new_db_col_name)
+                                    .placeholder("新列名，如：含税成本")
+                                    .small()
+                                    .w(180);
+                                ui.text_input(&mut app.new_db_col_formula)
+                                    .placeholder(r"公式表达式，例如 {工时} * 200")
+                                    .small()
+                                    .w_fill();
+                                if let Some(ref err) = formula_err {
+                                    ui.badge(format!("语法错误：{err}")).tone(Tone::Danger);
+                                } else {
+                                    ui.badge("公式有效").tone(Tone::Success);
+                                }
+                                let can_add = !app.new_db_col_name.trim().is_empty()
+                                    && (!is_formula_new || formula_err.is_none());
+                                if ui
+                                    .button("添加列")
+                                    .primary()
+                                    .small()
+                                    .disabled(!can_add)
+                                    .clicked()
+                                {
+                                    add_db_col = true;
+                                }
+                            });
+                        });
+                    }
+
                     // 单一原生所见即所得文档画布（`/` 命令、`[[` 双链下拉、块菜单、图片尺寸条与选区气泡均画布内浮渲染）
                     ui.container(card_style(&t).p(6)).children(|ui| {
+                        let (_, win_h) = ui.window_size();
+                        let canvas_vp_h =
+                            (win_h - if focus_mode { 280.0 } else { 368.0 }).max(432.0);
+                        active_canvas_vp_h = canvas_vp_h;
                         let mut canvas_rect_opt = None;
                         let ((), scroll_resp) =
-                            ui.scroll().w_fill().h(432).children_with_response(|ui| {
+                            ui.scroll().w_fill().h(canvas_vp_h).children_with_response(|ui| {
                                 let resp = ui
                                     .custom_area(
                                         NOTE_CANVAS_TAG,
                                         Sizing::FILL,
-                                        app.note_canvas.content_height(),
+                                        app.note_canvas.content_height().max(canvas_vp_h),
                                     )
                                     .ime()
-                                    .keys(&[cpui::Key::Tab, cpui::Key::Escape])
+                                    .keys(&[
+                                        cpui::Key::Tab,
+                                        cpui::Key::Escape,
+                                        cpui::Key::PageUp,
+                                        cpui::Key::PageDown,
+                                    ])
                                     .track_pointer()
                                     .opaque()
                                     .rounded(radius_sm)
+                                    .revision(app.note_canvas.paint_rev(dark))
                                     .response();
                                 canvas_rect_opt = Some(resp.rect());
                                 canvas_actions = app.note_canvas.handle_ui(ui, &resp);
                             });
                         if let Some(target_y) = app.pending_note_scroll_y.take() {
-                            ui.set_scroll_offset(&scroll_resp, target_y.max(0.0));
+                            let y = target_y.max(0.0);
+                            ui.set_scroll_offset(&scroll_resp, y);
+                            app.last_notes_scroll_y = y;
+                        } else if app.note_canvas.consumed_wheel_this_frame() {
+                            ui.set_scroll_offset(&scroll_resp, app.last_notes_scroll_y);
+                        } else {
+                            app.last_notes_scroll_y = ui.scroll_offset(&scroll_resp);
                         }
                         if let Some(cr) = canvas_rect_opt {
                             let sr = scroll_resp.rect();
                             if sr.h > 1.0 && cr.w > 1.0 {
                                 let top = (sr.y - cr.y).max(0.0);
-                                let bottom = (sr.y + sr.h - cr.y).max(top + 80.0);
+                                let bottom = (sr.y + sr.h - cr.y).min(cr.h).max(top + 80.0);
+                                active_vis_range = (top, bottom);
                                 app.note_canvas.set_visible_viewport(top, bottom);
                             }
                         }
@@ -1040,7 +1395,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                             .text_size(11)
                             .muted()
                             .mono();
-                            ui.text("快捷：/ 命令 · [[ 双链 · ⌘Enter 待办 · ⌘F 查找 · ⌘. 专注")
+                            ui.text("快捷：⌘K 面板 · / 命令 · [[ 双链 · ⌘Enter 待办 · ⌘F 查找 · ⌘\\ 目录")
                                 .text_size(11)
                                 .muted();
                         });
@@ -1292,6 +1647,25 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
         match op {
             ToolbarOp::TurnBlock(kind) => app.note_canvas.session.turn_current_into(kind),
             ToolbarOp::InsertTable => app.note_canvas.session.insert_table(3, 3),
+            ToolbarOp::InsertDatabase => {
+                app.note_canvas.session.insert_database("项目数据库", false);
+            }
+            ToolbarOp::InsertEquation => {
+                if let Some(pos) = app
+                    .note_canvas
+                    .session
+                    .insert_display_equation(r"\sum_{i=1}^n x_i^2")
+                {
+                    let src = app
+                        .note_canvas
+                        .session
+                        .equation_at(pos)
+                        .unwrap_or_default();
+                    app.editing_equation = Some((pos, src));
+                    app.editing_db_cell = None;
+                    app.inspecting_db_block = None;
+                }
+            }
             ToolbarOp::InsertImage => {
                 app.queue_insert_image();
                 edited = false;
@@ -1335,7 +1709,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                 }
             }
             CanvasAction::ToggleTodoChanged | CanvasAction::DocumentEdited => {
-                app.note_body_draft = app.note_canvas.to_markdown();
+                // 延迟同步：保存或切到源码双栏时再调用 to_markdown()，避免每次按键全量序列化。
             }
             CanvasAction::RequestSave => {
                 app.save_active_note();
@@ -1368,7 +1742,152 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
             CanvasAction::CopyText { text } => {
                 app.copy_to_clipboard(&text, "已复制块文本");
             }
+            CanvasAction::EditEquation { pos, source } => {
+                if !app.note_read_only {
+                    app.editing_equation = Some((pos, source));
+                    app.editing_db_cell = None;
+                    app.inspecting_db_block = None;
+                }
+            }
+            CanvasAction::EditDatabaseCell {
+                block_id,
+                rec_id,
+                field_id,
+                field_name,
+                current_value,
+            } => {
+                if !app.note_read_only {
+                    app.editing_db_cell =
+                        Some((block_id, rec_id, field_id, field_name, current_value));
+                    app.editing_equation = None;
+                }
+            }
+            CanvasAction::OpenDatabaseInspector { block_id } => {
+                if !app.note_read_only {
+                    if app.inspecting_db_block == Some(block_id) {
+                        app.inspecting_db_block = None;
+                    } else {
+                        app.inspecting_db_block = Some(block_id);
+                    }
+                    app.editing_equation = None;
+                }
+            }
+            CanvasAction::JumpToBlock { block_id } => {
+                if let Some(y) = app.note_canvas.focus_block_y(block_id) {
+                    app.pending_note_scroll_y = Some((y - 24.0).max(0.0));
+                }
+            }
+            CanvasAction::EnsureCaretVisible { top, bottom } => {
+                let (vis_top, vis_bottom) = active_vis_range;
+                if top < vis_top + 24.0 {
+                    app.pending_note_scroll_y = Some((top - 28.0).max(0.0));
+                } else if bottom > vis_bottom - 24.0 {
+                    app.pending_note_scroll_y = Some((bottom - active_canvas_vp_h + 36.0).max(0.0));
+                }
+            }
             CanvasAction::OpenBlockMenu { .. } => {}
+        }
+    }
+
+    if toggle_style_picker {
+        app.show_page_style_picker = !app.show_page_style_picker;
+    }
+    if !app.note_read_only {
+        if let Some(ic) = pending_icon {
+            app.note_canvas.session.set_doc_icon(ic);
+            app.note_canvas.dirty = true;
+            app.note_canvas.invalidate_layout();
+            app.note_body_draft = app.note_canvas.to_markdown();
+        }
+        if let Some(cv) = pending_cover {
+            app.note_canvas.session.set_doc_cover(cv);
+            app.note_canvas.dirty = true;
+            app.note_canvas.invalidate_layout();
+            app.note_body_draft = app.note_canvas.to_markdown();
+        }
+        if let Some(sym) = append_eq_sym
+            && let Some((_, ref mut src)) = app.editing_equation
+        {
+            if !src.is_empty() && !src.ends_with(' ') {
+                src.push(' ');
+            }
+            src.push_str(sym);
+        }
+        if apply_eq
+            && let Some((pos, src)) = app.editing_equation.take()
+        {
+            app.note_canvas.session.set_equation_at(pos, &src);
+            app.note_canvas.dirty = true;
+            app.note_canvas.invalidate_layout();
+            app.note_body_draft = app.note_canvas.to_markdown();
+        }
+        if cancel_eq {
+            app.editing_equation = None;
+        }
+        if apply_db_cell
+            && let Some((bid, rid, fid, _fname, val)) = app.editing_db_cell.take()
+            && let Some(mut base) = app.note_canvas.session.inline_db(bid)
+            && database::db_set_cell_text(&mut base, rid, fid, &val)
+        {
+            app.note_canvas.session.update_inline_db(bid, &base);
+            app.note_canvas.dirty = true;
+            app.note_canvas.invalidate_layout();
+            app.note_body_draft = app.note_canvas.to_markdown();
+        }
+        if delete_db_row
+            && let Some((bid, rid, _fid, _fname, _val)) = app.editing_db_cell.take()
+            && let Some(mut base) = app.note_canvas.session.inline_db(bid)
+            && database::db_delete_row(&mut base, rid)
+        {
+            app.note_canvas.session.update_inline_db(bid, &base);
+            app.note_canvas.dirty = true;
+            app.note_canvas.invalidate_layout();
+            app.note_body_draft = app.note_canvas.to_markdown();
+        }
+        if cancel_db_cell {
+            app.editing_db_cell = None;
+        }
+        if let Some(ty_key) = set_new_col_type {
+            app.new_db_col_type = ty_key.to_string();
+        }
+        if let Some(expr) = load_formula_expr {
+            app.new_db_col_formula = expr;
+        }
+        if let Some((fid, expr)) = update_formula_col
+            && let Some(bid) = app.inspecting_db_block
+            && let Some(mut base) = app.note_canvas.session.inline_db(bid)
+            && database::db_update_formula(&mut base, fid, &expr).is_ok()
+        {
+            app.note_canvas.session.update_inline_db(bid, &base);
+            app.note_canvas.dirty = true;
+            app.note_canvas.invalidate_layout();
+            app.note_body_draft = app.note_canvas.to_markdown();
+        }
+        if add_db_col
+            && let Some(bid) = app.inspecting_db_block
+            && let Some(mut base) = app.note_canvas.session.inline_db(bid)
+        {
+            let ty = match app.new_db_col_type.as_str() {
+                "single_select" => database::FieldType::SingleSelect,
+                "multi_select" => database::FieldType::MultiSelect,
+                "number" => database::FieldType::Number,
+                "progress" => database::FieldType::Progress,
+                "checkbox" => database::FieldType::Checkbox,
+                "formula" => database::FieldType::Formula,
+                _ => database::FieldType::Text,
+            };
+            let f_opt = (ty == database::FieldType::Formula)
+                .then_some(app.new_db_col_formula.as_str());
+            if database::db_add_column(&mut base, &app.new_db_col_name, ty, f_opt).is_some() {
+                app.note_canvas.session.update_inline_db(bid, &base);
+                app.new_db_col_name.clear();
+                app.note_canvas.dirty = true;
+                app.note_canvas.invalidate_layout();
+                app.note_body_draft = app.note_canvas.to_markdown();
+            }
+        }
+        if close_inspector {
+            app.inspecting_db_block = None;
         }
     }
 
@@ -1544,8 +2063,33 @@ pub fn render_right(app: &mut SjglApp, ui: &mut Ui<'_>) {
         return;
     };
 
-    let live_outline = app.note_canvas.session.live_outline();
-    let (backlinks, mentions) = find_backlinks_and_mentions(&app.snap.notes, &note);
+    let out_key = (Some(note.id), app.note_canvas.session.revision());
+    if app.note_ui_cache.outline_key != out_key {
+        app.note_ui_cache.outline = app.note_canvas.session.live_outline();
+        app.note_ui_cache.outline_key = out_key;
+    }
+    let live_outline = app.note_ui_cache.outline.clone();
+
+    let wl_fp = crate::app::notes_fingerprint(&app.snap.notes);
+    let bl_key = (Some(note.id), wl_fp);
+    if app.note_ui_cache.backlinks_key != bl_key {
+        let (bl, mn) = find_backlinks_and_mentions(&app.snap.notes, &note);
+        app.note_ui_cache.backlinks = bl;
+        app.note_ui_cache.mentions = mn;
+        app.note_ui_cache.backlinks_key = bl_key;
+    }
+    let backlinks = app.note_ui_cache.backlinks.clone();
+    let mentions = app.note_ui_cache.mentions.clone();
+
+    let rd_key = (Some(note.id), note.body.len(), note.revisions.len());
+    if app.note_ui_cache.rev_diffs_key != rd_key {
+        app.note_ui_cache.rev_diffs.clear();
+        for rev in &note.revisions {
+            let diff = sjgl_notes::engine::diff_note_bodies(&rev.body, &note.body, note.format);
+            app.note_ui_cache.rev_diffs.insert(rev.id, diff);
+        }
+        app.note_ui_cache.rev_diffs_key = rd_key;
+    }
 
     let mut toggle_pin = false;
     let mut toggle_vis = false;
@@ -1733,8 +2277,9 @@ pub fn render_right(app: &mut SjglApp, ui: &mut Ui<'_>) {
             });
             for rev in &note.revisions {
                 let expanded = app.selected_revision_id == Some(rev.id);
-                let diff =
-                    sjgl_notes::engine::diff_note_bodies(&rev.body, &note.body, note.format);
+                let Some(diff) = app.note_ui_cache.rev_diffs.get(&rev.id) else {
+                    continue;
+                };
                 ui.key(rev.id, |ui| {
                     ui.container(inner_card_style(&t).p(8).gap(4)).children(|ui| {
                         let ((), hdr) = ui
