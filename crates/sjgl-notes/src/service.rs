@@ -225,6 +225,7 @@ impl NotesService {
     }
 
     /// 更新标题/标记位（不触发 D13；正文一律走 `save_body`）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_meta(
         &self,
         org: Id,
@@ -256,6 +257,68 @@ impl NotesService {
         am.updated_at = Set(Some(now_naive()));
         am.sync_version = Set(note.sync_version + 1);
         Ok(am.update(&self.db).await?)
+    }
+
+    /// 移动笔记或文件夹到目标父节点（`None` 表示根目录）；拒绝自身或后代成环。
+    pub async fn move_note(
+        &self,
+        org: Id,
+        id: Id,
+        parent_note_id: Option<Id>,
+    ) -> SjglResult<notes::Model> {
+        let note = Self::find_active_note(&self.db, org, id).await?;
+        if let Some(pid) = parent_note_id {
+            if pid == id {
+                return Err(SjglError::BadRequest("不能将笔记或文件夹移动到自身下面".into()));
+            }
+            let mut cursor = Some(pid);
+            let mut steps = 0usize;
+            while let Some(cur_id) = cursor {
+                if cur_id == id {
+                    return Err(SjglError::BadRequest("不能将文件夹移动到其子级下面".into()));
+                }
+                if steps > 1024 {
+                    return Err(SjglError::BadRequest("目录层级异常（存在环）".into()));
+                }
+                let anc = Self::find_active_note(&self.db, org, cur_id).await?;
+                cursor = anc.parent_note_id;
+                steps += 1;
+            }
+        }
+        let mut am: notes::ActiveModel = note.clone().into();
+        am.parent_note_id = Set(parent_note_id);
+        am.updated_at = Set(Some(now_naive()));
+        am.sync_version = Set(note.sync_version + 1);
+        Ok(am.update(&self.db).await?)
+    }
+
+    /// 软删笔记或文件夹；若存在活跃直接子节点，统一上移至被删节点的父级以避免孤儿悬空。
+    pub async fn delete_note_or_folder(&self, org: Id, id: Id) -> SjglResult<()> {
+        let tx = self.db.begin().await?;
+        let note = Self::find_active_note(&tx, org, id).await?;
+        let now = Some(now_naive());
+        let children = notes::Entity::find()
+            .filter(notes::Column::OrganizationId.eq(org))
+            .filter(notes::Column::ParentNoteId.eq(id))
+            .filter(notes::Column::DeletedAt.is_null())
+            .all(&tx)
+            .await?;
+        for child in children {
+            let next_ver = child.sync_version + 1;
+            let mut cam: notes::ActiveModel = child.into();
+            cam.parent_note_id = Set(note.parent_note_id);
+            cam.updated_at = Set(now);
+            cam.sync_version = Set(next_ver);
+            cam.update(&tx).await?;
+        }
+        let next_ver = note.sync_version + 1;
+        let mut am: notes::ActiveModel = note.into();
+        am.deleted_at = Set(now);
+        am.updated_at = Set(now);
+        am.sync_version = Set(next_ver);
+        am.update(&tx).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// 软删（墓碑）：列表/读取立即不可见，同步层可见。

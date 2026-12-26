@@ -304,3 +304,121 @@ fn image_store_magic_validation_and_traversal_guards() {
     assert_eq!(storage_rel_from_url("/storage/local/a\\b.png"), None);
     assert_eq!(storage_rel_from_url("/storage/private/a.png"), None);
 }
+
+#[test]
+fn image_width_resize_roundtrip_and_sanitize() {
+    let mut s = RichEditorSession::from_markdown("", "t");
+    let url = "/storage/local/org-1/notes/resize.png";
+    s.insert_image(url, Some("可缩放图"));
+
+    let img_id = s
+        .doc()
+        .blocks
+        .iter()
+        .find_map(|b| matches!(b.kind, BlockKind::Image { .. }).then_some(b.id))
+        .expect("image block");
+
+    assert_eq!(s.image_width_of(img_id), None);
+    assert!(s.set_image_width(img_id, Some(320.4)));
+    assert_eq!(s.image_width_of(img_id), Some(320.0));
+
+    let md = s.to_markdown();
+    assert!(md.contains("width=\"320\""), "expected width attr in markdown:\n{md}");
+    assert!(md.contains(url), "expected url in markdown:\n{md}");
+
+    let reparsed = RichEditorSession::from_markdown(&md, "t");
+    let re_id = reparsed
+        .doc()
+        .blocks
+        .iter()
+        .find_map(|b| matches!(b.kind, BlockKind::Image { .. }).then_some(b.id))
+        .expect("reparsed image block");
+    assert_eq!(reparsed.image_width_of(re_id), Some(320.0));
+
+    let safe_html = sjgl_notes::sanitize::markdown_to_safe_html(&md, "t");
+    assert!(safe_html.contains("width=\"320\""), "expected safe width in html: {safe_html}");
+    sjgl_notes::sanitize::assert_no_active_payload(&safe_html).unwrap();
+
+    // Reject malicious width attributes in sanitize self-check
+    assert!(
+        sjgl_notes::sanitize::assert_no_active_payload("<img src=\"a.png\" width=\"10px;alert(1)\">")
+            .is_err()
+    );
+
+    // Resetting to None emits standard Markdown ![alt](src)
+    assert!(s.set_image_width(img_id, None));
+    assert_eq!(s.image_width_of(img_id), None);
+    let reset_md = s.to_markdown();
+    assert!(reset_md.contains("![可缩放图](/storage/local/org-1/notes/resize.png)"), "got:\n{reset_md}");
+}
+
+#[test]
+fn siyuan_wikilink_fold_colors_outline_stats_and_find() {
+    let md = "# 一级标题\n\n普通段落 Hello 世界 [[目标笔记]]\n\n- [x] 完成\n- [ ] 待办\n\n> [!tip]\n> 提示内容\n\n```rust\nlet x = 1;\n```\n";
+    let mut s = RichEditorSession::from_markdown(md, "t");
+    let h1_id = s.doc().blocks[0].id;
+    let p_id = s.doc().blocks[1].id;
+    let callout_id = s
+        .doc()
+        .blocks
+        .iter()
+        .find_map(|b| matches!(b.kind, BlockKind::Callout { .. }).then_some(b.id))
+        .expect("callout");
+    let code_id = s
+        .doc()
+        .blocks
+        .iter()
+        .find_map(|b| matches!(b.kind, BlockKind::Code { .. }).then_some(b.id))
+        .expect("code");
+
+    // 实时大纲与统计
+    let out = s.live_outline();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0], (h1_id, 1, "一级标题".to_string()));
+    let st = s.stats();
+    assert_eq!(st.todos_done, 1);
+    assert_eq!(st.todos_total, 2);
+    assert_eq!(st.wikilinks, 1);
+    assert!(st.chars > 10 && st.blocks >= 5);
+
+    // 折叠与展开
+    assert!(!s.is_folded(h1_id));
+    assert!(s.toggle_fold(h1_id));
+    assert!(s.is_folded(h1_id));
+    assert!(s.toggle_fold(code_id));
+    assert!(s.is_folded(code_id));
+
+    // 块背景色 / 代码语言 / 提示框类型
+    s.set_block_bg(p_id, Some("light-yellow"));
+    assert_eq!(
+        s.core().block(p_id).and_then(|b| b.bg.as_ref()).map(|c| c.0.as_str()),
+        Some("light-yellow")
+    );
+    assert!(s.set_code_lang(code_id, "python"));
+    assert!(matches!(
+        &s.core().block(code_id).unwrap().kind,
+        BlockKind::Code { lang, .. } if lang == "python"
+    ));
+    assert!(s.set_callout_type(callout_id, "warning"));
+    assert!(matches!(
+        &s.core().block(callout_id).unwrap().kind,
+        BlockKind::Callout { md: Some(m), emoji, .. } if m == "warning" && emoji == "⚠️"
+    ));
+
+    // 文内不区分大小写查找
+    let hits = s.find_matches("hello");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, p_id);
+    assert_eq!(&s.core().block(p_id).unwrap().text.text[hits[0].1..hits[0].2], "Hello");
+
+    // 双链触发与补全
+    s.set_caret(Pos::new(p_id, s.core().len_of(p_id)));
+    s.insert_text(" [[同步");
+    let (bid, open_at, q) = s.wikilink_query().expect("wikilink query active");
+    assert_eq!(bid, p_id);
+    assert_eq!(q, "同步");
+    assert!(open_at > 0);
+    assert!(s.apply_wikilink("同步协议 3-way 合并记录"));
+    assert!(s.wikilink_query().is_none());
+    assert!(s.to_markdown().contains("[[同步协议 3-way 合并记录]]"));
+}

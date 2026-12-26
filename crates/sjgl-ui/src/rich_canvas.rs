@@ -22,7 +22,7 @@ use sjgl_notes::fdl_core::model::{Block, BlockId, BlockKind, Marks, RichText, Ta
 use sjgl_notes::fdl_core::palette;
 use sjgl_notes::image_store::storage_rel_from_url;
 use sjgl_notes::rich_editor::slash_items;
-use sjgl_notes::RichEditorSession;
+use sjgl_notes::{RichBlockKind, RichEditorSession, SlashCommand};
 
 /// `ui.custom_area` / `App::paint` 共享的富文本画布标签。
 pub const NOTE_CANVAS_TAG: u32 = 104;
@@ -32,9 +32,11 @@ const PAD_RIGHT: f32 = 16.0;
 const PAD_TOP: f32 = 16.0;
 const PAD_BOTTOM: f32 = 24.0;
 const INDENT_STEP: f32 = 22.0;
-const MIN_CANVAS_H: f32 = 460.0;
+const MIN_CANVAS_H: f32 = 500.0;
 const MAX_IMG_CACHE: usize = 32;
-const MAX_IMG_HEIGHT: f32 = 320.0;
+const MAX_IMG_DEFAULT_HEIGHT: f32 = 360.0;
+const MAX_IMG_RESIZED_HEIGHT: f32 = 760.0;
+const MIN_IMG_WIDTH: f32 = 80.0;
 const MAX_IMG_PIXELS: u64 = 16_000_000;
 const MAX_CLIPBOARD_PNG_BYTES: usize = 8 * 1024 * 1024;
 const BLOCK_GAP: f32 = 6.0;
@@ -55,6 +57,13 @@ pub enum CanvasAction {
     OpenBlockMenu {
         block_id: BlockId,
     },
+    OpenWikiLink {
+        title: String,
+    },
+    OpenFindBar,
+    CopyText {
+        text: String,
+    },
     DocumentEdited,
 }
 
@@ -65,6 +74,7 @@ pub struct NoteCanvasState {
     pub dirty: bool,
     pub open_block_menu: Option<BlockId>,
     pub slash_selected_idx: usize,
+    pub selected_image: Option<BlockId>,
 
     last_synced_md: String,
     layout_cache: Option<VisualLayout>,
@@ -76,12 +86,58 @@ pub struct NoteCanvasState {
     caret_rect: Option<Rect>,
     pointer_local: Option<(f32, f32)>,
     hovered_block: Option<BlockId>,
+    hovered_image: Option<BlockId>,
+    resizing_image: Option<ImageResizeDrag>,
     pointer_down: bool,
     dragging_selection: bool,
     focused: bool,
     desired_x: Option<f32>,
     slash_dismissed_at: Option<(BlockId, usize)>,
+    slash_scroll_top: usize,
+    visible_viewport: (f32, f32),
+    last_canvas_w: f32,
+    selection_anchor_rect: Option<Rect>,
+    hovered_block_menu_idx: Option<usize>,
+    hovered_bubble_idx: Option<usize>,
+    hovered_img_bar_idx: Option<usize>,
+    wikilink_candidates: Vec<(sjgl_core::Id, String)>,
+    wikilink_selected_idx: usize,
+    wikilink_scroll_top: usize,
+    wikilink_dismissed_at: Option<(BlockId, usize)>,
+    find_query: String,
+    find_active_idx: usize,
     image_cache: ImageCache,
+}
+
+struct WikiLinkHit {
+    rect: Rect,
+    target: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageHandleSide {
+    Left,
+    Right,
+    Corner,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ImageResizeDrag {
+    block_id: BlockId,
+    side: ImageHandleSide,
+    start_x: f32,
+    start_w: f32,
+    avail_w: f32,
+    changed: bool,
+}
+
+struct ImageHit {
+    block_id: BlockId,
+    box_rect: Rect,
+    avail_w: f32,
+    left_handle: Rect,
+    right_handle: Rect,
+    corner_handle: Rect,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +180,19 @@ impl ImageCache {
 
     fn get_cached(&self, url: &str) -> Option<&DecodedImage> {
         self.entries.get(url).and_then(Option::as_ref)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn insert_rgba(&mut self, url: &str, width: u32, height: u32, rgba: Vec<u8>) {
+        self.order.push_back(url.to_string());
+        self.entries.insert(
+            url.to_string(),
+            Some(DecodedImage {
+                width,
+                height,
+                rgba,
+            }),
+        );
     }
 }
 
@@ -249,6 +318,8 @@ struct BlockHit {
     y: f32,
     h: f32,
     gutter_rect: Rect,
+    fold_rect: Option<Rect>,
+    is_folded: bool,
     plain_text: String,
     anchor_id: Option<String>,
     checkbox_rect: Option<Rect>,
@@ -332,6 +403,15 @@ enum DrawDecor {
         rect: Rect,
         label: String,
     },
+    FoldBadge {
+        block_id: BlockId,
+        rect: Rect,
+        label: String,
+    },
+    BlockBgTint {
+        rect: Rect,
+        color_name: String,
+    },
 }
 
 struct VisualLayout {
@@ -341,6 +421,8 @@ struct VisualLayout {
     lines: Vec<VisualLine>,
     decors: Vec<DrawDecor>,
     cells: Vec<CellHit>,
+    images: Vec<ImageHit>,
+    wikilinks: Vec<WikiLinkHit>,
     show_empty_placeholder: bool,
     placeholder_pos: (f32, f32),
 }
@@ -428,6 +510,7 @@ impl NoteCanvasState {
             dirty: false,
             open_block_menu: None,
             slash_selected_idx: 0,
+            selected_image: None,
             last_synced_md: md.to_string(),
             layout_cache: None,
             layout_key: None,
@@ -438,11 +521,26 @@ impl NoteCanvasState {
             caret_rect: None,
             pointer_local: None,
             hovered_block: None,
+            hovered_image: None,
+            resizing_image: None,
             pointer_down: false,
             dragging_selection: false,
             focused: false,
             desired_x: None,
             slash_dismissed_at: None,
+            slash_scroll_top: 0,
+            visible_viewport: (0.0, MIN_CANVAS_H),
+            last_canvas_w: 720.0,
+            selection_anchor_rect: None,
+            hovered_block_menu_idx: None,
+            hovered_bubble_idx: None,
+            hovered_img_bar_idx: None,
+            wikilink_candidates: Vec::new(),
+            wikilink_selected_idx: 0,
+            wikilink_scroll_top: 0,
+            wikilink_dismissed_at: None,
+            find_query: String::new(),
+            find_active_idx: 0,
             image_cache: ImageCache::default(),
         }
     }
@@ -459,7 +557,18 @@ impl NoteCanvasState {
         self.last_synced_md = md.to_string();
         self.open_block_menu = None;
         self.slash_selected_idx = 0;
+        self.selected_image = None;
+        self.hovered_image = None;
+        self.resizing_image = None;
         self.slash_dismissed_at = None;
+        self.slash_scroll_top = 0;
+        self.selection_anchor_rect = None;
+        self.hovered_block_menu_idx = None;
+        self.hovered_bubble_idx = None;
+        self.hovered_img_bar_idx = None;
+        self.wikilink_selected_idx = 0;
+        self.wikilink_scroll_top = 0;
+        self.wikilink_dismissed_at = None;
         self.preedit.clear();
         self.preedit_cursor = None;
         self.caret_rect = None;
@@ -484,6 +593,157 @@ impl NoteCanvasState {
         self.session.has_selection()
     }
 
+    pub fn set_visible_viewport(&mut self, top: f32, bottom: f32) {
+        let t = top.max(0.0);
+        let b = bottom.max(t + 80.0);
+        self.visible_viewport = (t, b);
+    }
+
+    pub fn slash_menu_visible(&self) -> bool {
+        match self.session.slash_query() {
+            Some((bid, slash_at, _)) => self.slash_dismissed_at != Some((bid, slash_at)),
+            None => false,
+        }
+    }
+
+    pub fn dismiss_popovers(&mut self) {
+        if self.open_block_menu.take().is_some() {
+            self.invalidate_layout();
+        }
+        if let Some((bid, slash_at, _)) = self.session.slash_query() {
+            self.slash_dismissed_at = Some((bid, slash_at));
+        }
+        if let Some((bid, open_at, _)) = self.session.wikilink_query() {
+            self.wikilink_dismissed_at = Some((bid, open_at));
+        }
+        self.selected_image = None;
+        self.resizing_image = None;
+        self.hovered_block_menu_idx = None;
+        self.hovered_bubble_idx = None;
+        self.hovered_img_bar_idx = None;
+    }
+
+    pub fn has_active_popover(&self) -> bool {
+        self.open_block_menu.is_some()
+            || self.slash_menu_visible()
+            || self.wikilink_menu_visible()
+            || self.selected_image.is_some()
+            || self.resizing_image.is_some()
+    }
+
+    pub fn set_wikilink_candidates(&mut self, items: Vec<(sjgl_core::Id, String)>) {
+        self.wikilink_candidates = items;
+    }
+
+    pub fn wikilink_menu_visible(&self) -> bool {
+        match self.session.wikilink_query() {
+            Some((bid, open_at, _)) => self.wikilink_dismissed_at != Some((bid, open_at)),
+            None => false,
+        }
+    }
+
+    pub fn wikilink_overlay_card(&self) -> Option<Rect> {
+        self.compute_wikilink_overlay(self.last_canvas_w)
+            .map(|g| g.card)
+    }
+
+    pub fn wikilink_overlay_item_rect(&self, idx: usize) -> Option<Rect> {
+        let g = self.compute_wikilink_overlay(self.last_canvas_w)?;
+        g.items.into_iter().find(|it| it.abs_idx == idx).map(|it| it.rect)
+    }
+
+    pub fn set_find_highlight(&mut self, query: &str, active_idx: usize) {
+        self.find_query = query.trim().to_string();
+        self.find_active_idx = active_idx;
+    }
+
+    /// 聚焦指定块（若所在标题折叠则自动展开）并返回画布局部 Y 偏移供滚动定位。
+    pub fn focus_block_y(&mut self, block_id: BlockId) -> Option<f32> {
+        let doc_blocks = self.session.doc().blocks.clone();
+        let mut to_unfold = Vec::new();
+        let mut folded_level: Option<u8> = None;
+        let mut folded_id: Option<BlockId> = None;
+        for b in &doc_blocks {
+            if let BlockKind::Heading { level, .. } = b.kind {
+                if let Some(fl) = folded_level
+                    && level <= fl
+                {
+                    folded_level = None;
+                    folded_id = None;
+                }
+                if b.id == block_id {
+                    break;
+                }
+                if b.folded && folded_level.is_none() {
+                    folded_level = Some(level);
+                    folded_id = Some(b.id);
+                }
+            } else if b.id == block_id {
+                if let Some(fid) = folded_id {
+                    to_unfold.push(fid);
+                }
+                break;
+            }
+        }
+        for fid in to_unfold {
+            self.session.toggle_fold(fid);
+            self.invalidate_layout();
+        }
+        self.session.set_caret(Pos::new(block_id, 0));
+        self.focused = true;
+        self.layout_cache
+            .as_ref()?
+            .blocks
+            .iter()
+            .find(|b| b.block_id == block_id)
+            .map(|b| b.y)
+    }
+
+    pub fn selected_image_rect(&self) -> Option<Rect> {
+        let sid = self.selected_image?;
+        self.image_rect_of(sid)
+    }
+
+    pub fn image_rect_of(&self, block_id: BlockId) -> Option<Rect> {
+        self.layout_cache
+            .as_ref()?
+            .images
+            .iter()
+            .find(|img| img.block_id == block_id)
+            .map(|img| img.box_rect)
+    }
+
+    pub fn image_right_handle_rect(&self, block_id: BlockId) -> Option<Rect> {
+        self.layout_cache
+            .as_ref()?
+            .images
+            .iter()
+            .find(|img| img.block_id == block_id)
+            .map(|img| img.right_handle)
+    }
+
+    pub fn image_toolbar_button_rect(&self, idx: usize) -> Option<Rect> {
+        let bar = self.compute_image_toolbar_overlay(self.last_canvas_w)?;
+        bar.buttons.get(idx).map(|b| b.rect)
+    }
+
+    /// 供无头测试注入内存 RGBA 图片（无需触碰用户目录）。
+    #[cfg(any(test, debug_assertions))]
+    pub fn seed_test_image(&mut self, url: &str, width: u32, height: u32, rgba: Vec<u8>) {
+        self.image_cache.insert_rgba(url, width, height, rgba);
+        self.invalidate_layout();
+    }
+
+    pub fn slash_overlay_card(&self) -> Option<Rect> {
+        self.compute_slash_overlay(self.last_canvas_w)
+            .map(|g| g.card)
+    }
+
+    pub fn slash_overlay_item_rect(&self, idx: usize) -> Option<Rect> {
+        let g = self.compute_slash_overlay(self.last_canvas_w)?;
+        g.items.into_iter().find(|it| it.abs_idx == idx).map(|it| it.rect)
+    }
+
     pub fn insert_uploaded_image(&mut self, url: &str, caption: Option<&str>) {
         self.session.insert_image(url, caption);
         self.dirty = true;
@@ -500,6 +760,9 @@ impl NoteCanvasState {
         self.focused = resp.focused();
 
         let rect = resp.rect();
+        if rect.w > 1.0 {
+            self.last_canvas_w = rect.w;
+        }
         let local_ptr = ui.pointer().map(|(mx, my)| (mx - rect.x, my - rect.y));
         self.pointer_local = if resp.hovered() || resp.pressed() {
             local_ptr
@@ -507,28 +770,127 @@ impl NoteCanvasState {
             None
         };
 
-        // 悬停块与指针形状
+        // 浮层悬停命中与光标 shapes（优先于正文命中）
         let mut hover_interactive = false;
-        if resp.hovered()
-            && let Some((px, py)) = local_ptr
-            && let Some(layout) = &self.layout_cache
-        {
-            self.hovered_block = layout.hit_block_at(px, py).map(|b| b.block_id);
-            hover_interactive = layout.blocks.iter().any(|b| {
-                b.gutter_rect.contains(px, py)
-                    || b.checkbox_rect.is_some_and(|r| r.contains(px, py))
-                    || b.timer_rect.is_some_and(|r| r.contains(px, py))
+        let mut hover_cursor: Option<CursorIcon> = None;
+        self.hovered_block_menu_idx = None;
+        self.hovered_bubble_idx = None;
+        self.hovered_img_bar_idx = None;
+        self.hovered_image = None;
+        if let Some(drag) = self.resizing_image {
+            hover_cursor = Some(match drag.side {
+                ImageHandleSide::Corner => CursorIcon::ResizeNwse,
+                ImageHandleSide::Left | ImageHandleSide::Right => CursorIcon::ResizeHorizontal,
             });
-            ui.set_cursor(if hover_interactive {
+            ui.set_cursor(hover_cursor.unwrap());
+        } else if resp.hovered()
+            && let Some((px, py)) = local_ptr
+        {
+            let mut over_overlay = false;
+            if let Some(slash) = self.compute_slash_overlay(self.last_canvas_w) {
+                if let Some(item) = slash.items.iter().find(|it| it.rect.contains(px, py)) {
+                    self.slash_selected_idx = item.abs_idx;
+                    hover_interactive = true;
+                    over_overlay = true;
+                } else if slash.card.contains(px, py) {
+                    over_overlay = true;
+                }
+            } else if let Some(wl) = self.compute_wikilink_overlay(self.last_canvas_w) {
+                if let Some(item) = wl.items.iter().find(|it| it.rect.contains(px, py)) {
+                    self.wikilink_selected_idx = item.abs_idx;
+                    hover_interactive = true;
+                    over_overlay = true;
+                } else if wl.card.contains(px, py) {
+                    over_overlay = true;
+                }
+            } else if let Some(bmenu) = self.compute_block_menu_overlay(self.last_canvas_w) {
+                if let Some((idx, _)) = bmenu
+                    .buttons
+                    .iter()
+                    .enumerate()
+                    .find(|(_, b)| b.rect.contains(px, py))
+                {
+                    self.hovered_block_menu_idx = Some(idx);
+                    hover_interactive = true;
+                    over_overlay = true;
+                } else if bmenu.card.contains(px, py) {
+                    over_overlay = true;
+                }
+            } else if let Some(ibar) = self.compute_image_toolbar_overlay(self.last_canvas_w)
+                && let Some((idx, _)) = ibar
+                    .buttons
+                    .iter()
+                    .enumerate()
+                    .find(|(_, b)| b.rect.contains(px, py))
+            {
+                self.hovered_img_bar_idx = Some(idx);
+                hover_interactive = true;
+                over_overlay = true;
+            } else if let Some(ibar) = self.compute_image_toolbar_overlay(self.last_canvas_w)
+                && ibar.card.contains(px, py)
+            {
+                over_overlay = true;
+            } else if let Some(bubble) = self.compute_selection_bubble(self.last_canvas_w) {
+                if let Some((idx, _)) = bubble
+                    .buttons
+                    .iter()
+                    .enumerate()
+                    .find(|(_, b)| b.rect.contains(px, py))
+                {
+                    self.hovered_bubble_idx = Some(idx);
+                    hover_interactive = true;
+                    over_overlay = true;
+                } else if bubble.card.contains(px, py) {
+                    over_overlay = true;
+                }
+            }
+
+            if !over_overlay && let Some(layout) = &self.layout_cache {
+                if let Some(img) = layout.images.iter().rev().find(|im| {
+                    im.corner_handle.contains(px, py)
+                        || im.right_handle.contains(px, py)
+                        || im.left_handle.contains(px, py)
+                        || im.box_rect.contains(px, py)
+                }) {
+                    self.hovered_image = Some(img.block_id);
+                    if img.corner_handle.contains(px, py) {
+                        hover_cursor = Some(CursorIcon::ResizeNwse);
+                        hover_interactive = true;
+                    } else if img.right_handle.contains(px, py)
+                        || img.left_handle.contains(px, py)
+                    {
+                        hover_cursor = Some(CursorIcon::ResizeHorizontal);
+                        hover_interactive = true;
+                    } else {
+                        hover_cursor = Some(CursorIcon::Pointer);
+                        hover_interactive = true;
+                    }
+                }
+                self.hovered_block = layout.hit_block_at(px, py).map(|b| b.block_id);
+                if hover_cursor.is_none() {
+                    hover_interactive = layout.blocks.iter().any(|b| {
+                        b.gutter_rect.contains(px, py)
+                            || b.fold_rect.is_some_and(|r| r.contains(px, py))
+                            || b.checkbox_rect.is_some_and(|r| r.contains(px, py))
+                            || b.timer_rect.is_some_and(|r| r.contains(px, py))
+                    }) || layout.wikilinks.iter().any(|w| w.rect.contains(px, py))
+                        || layout.decors.iter().any(|d| {
+                            matches!(d, DrawDecor::FoldBadge { rect: r, .. } if r.contains(px, py))
+                        });
+                }
+            } else if over_overlay {
+                self.hovered_block = None;
+            }
+            ui.set_cursor(hover_cursor.unwrap_or(if hover_interactive {
                 CursorIcon::Pointer
             } else {
                 CursorIcon::Text
-            });
+            }));
         } else if !resp.pressed() {
             self.hovered_block = None;
         }
 
-        // 1. 指针点击与拖拽选区（优先级：句柄 -> 复选框 -> D13 计时按钮 -> 文本/单元格）
+        // 1. 指针点击、拖拽选区与图片缩放手柄拖拽
         if resp.pressed() {
             if !self.pointer_down {
                 self.pointer_down = true;
@@ -537,6 +899,24 @@ impl NoteCanvasState {
                 if let Some((px, py)) = local_ptr {
                     self.handle_pointer_press(px, py, &mut actions);
                 }
+            } else if let Some(mut drag) = self.resizing_image
+                && let Some((px, _py)) = local_ptr
+            {
+                let dx = px - drag.start_x;
+                let signed_dx = match drag.side {
+                    ImageHandleSide::Left => -dx,
+                    ImageHandleSide::Right | ImageHandleSide::Corner => dx,
+                };
+                let max_w = drag.avail_w.max(MIN_IMG_WIDTH);
+                let next_w = (drag.start_w + signed_dx).clamp(MIN_IMG_WIDTH, max_w).round();
+                if self.session.image_width_of(drag.block_id) != Some(next_w)
+                    && self.session.set_image_width(drag.block_id, Some(next_w))
+                {
+                    drag.changed = true;
+                    self.dirty = true;
+                    self.invalidate_layout();
+                }
+                self.resizing_image = Some(drag);
             } else if self.dragging_selection
                 && let Some((px, py)) = local_ptr
                 && let Some(pos) = self.layout_cache.as_ref().and_then(|l| l.hit_pos(px, py))
@@ -544,6 +924,13 @@ impl NoteCanvasState {
                 self.session.extend_selection_to(pos);
             }
         } else {
+            if let Some(drag) = self.resizing_image.take()
+                && drag.changed
+            {
+                self.dirty = true;
+                self.invalidate_layout();
+                actions.push(CanvasAction::DocumentEdited);
+            }
             self.pointer_down = false;
             self.dragging_selection = false;
         }
@@ -621,42 +1008,288 @@ impl NoteCanvasState {
             self.handle_keyboard(ui, resp, &mut actions);
         }
 
-        // 若斜杠上下文变化或消失，清理 Esc 忽略记录并收拢索引
+        // 若斜杠上下文变化或消失，清理 Esc 忽略记录并收拢索引与滚动窗
         match self.session.slash_query() {
             Some((bid, slash_at, q)) => {
                 if self.slash_dismissed_at.is_some_and(|d| d != (bid, slash_at)) {
                     self.slash_dismissed_at = None;
+                    self.slash_scroll_top = 0;
                 }
                 let count = slash_items(&q).len();
                 if count == 0 {
                     self.slash_selected_idx = 0;
-                } else if self.slash_selected_idx >= count {
-                    self.slash_selected_idx = count - 1;
+                    self.slash_scroll_top = 0;
+                } else {
+                    if self.slash_selected_idx >= count {
+                        self.slash_selected_idx = count - 1;
+                    }
+                    self.sync_slash_scroll(count);
                 }
             }
             None => {
                 self.slash_dismissed_at = None;
                 self.slash_selected_idx = 0;
+                self.slash_scroll_top = 0;
+            }
+        }
+
+        match self.session.wikilink_query() {
+            Some((bid, open_at, q)) => {
+                if self.wikilink_dismissed_at.is_some_and(|d| d != (bid, open_at)) {
+                    self.wikilink_dismissed_at = None;
+                    self.wikilink_scroll_top = 0;
+                }
+                let count = self.filtered_wikilink_items(&q).len();
+                if count == 0 {
+                    self.wikilink_selected_idx = 0;
+                    self.wikilink_scroll_top = 0;
+                } else {
+                    if self.wikilink_selected_idx >= count {
+                        self.wikilink_selected_idx = count - 1;
+                    }
+                    let vis = count.clamp(1, SLASH_MAX_VISIBLE);
+                    if self.wikilink_selected_idx < self.wikilink_scroll_top {
+                        self.wikilink_scroll_top = self.wikilink_selected_idx;
+                    } else if self.wikilink_selected_idx >= self.wikilink_scroll_top + vis {
+                        self.wikilink_scroll_top = self.wikilink_selected_idx + 1 - vis;
+                    }
+                }
+            }
+            None => {
+                self.wikilink_dismissed_at = None;
+                self.wikilink_selected_idx = 0;
+                self.wikilink_scroll_top = 0;
             }
         }
 
         actions
     }
 
+    fn sync_slash_scroll(&mut self, total_count: usize) {
+        let vis = total_count.clamp(1, SLASH_MAX_VISIBLE);
+        if self.slash_selected_idx < self.slash_scroll_top {
+            self.slash_scroll_top = self.slash_selected_idx;
+        } else if self.slash_selected_idx >= self.slash_scroll_top + vis {
+            self.slash_scroll_top = self.slash_selected_idx + 1 - vis;
+        }
+        let max_top = total_count.saturating_sub(vis);
+        self.slash_scroll_top = self.slash_scroll_top.min(max_top);
+    }
+
     fn handle_pointer_press(&mut self, px: f32, py: f32, actions: &mut Vec<CanvasAction>) {
+        // 0. 浮层命中优先：斜杠下拉菜单 -> 块操作菜单 -> 选区格式气泡
+        if let Some(slash) = self.compute_slash_overlay(self.last_canvas_w) {
+            if let Some(item) = slash.items.iter().find(|it| it.rect.contains(px, py)) {
+                let cmd = item.cmd;
+                let needs_image = self.session.apply_slash_command(cmd);
+                self.dirty = true;
+                self.slash_selected_idx = 0;
+                self.slash_scroll_top = 0;
+                self.desired_x = None;
+                self.invalidate_layout();
+                actions.push(CanvasAction::DocumentEdited);
+                if needs_image {
+                    actions.push(CanvasAction::RequestInsertImage);
+                }
+                return;
+            }
+            if slash.card.contains(px, py) {
+                return;
+            }
+            if let Some((bid, slash_at, _)) = self.session.slash_query() {
+                self.slash_dismissed_at = Some((bid, slash_at));
+            }
+        }
+
+        if let Some(wl) = self.compute_wikilink_overlay(self.last_canvas_w) {
+            if let Some(item) = wl.items.iter().find(|it| it.rect.contains(px, py)) {
+                let target = item.target.clone();
+                if self.session.apply_wikilink(&target) {
+                    self.dirty = true;
+                    self.wikilink_selected_idx = 0;
+                    self.wikilink_scroll_top = 0;
+                    self.desired_x = None;
+                    self.invalidate_layout();
+                    actions.push(CanvasAction::DocumentEdited);
+                }
+                return;
+            }
+            if wl.card.contains(px, py) {
+                return;
+            }
+            if let Some((bid, open_at, _)) = self.session.wikilink_query() {
+                self.wikilink_dismissed_at = Some((bid, open_at));
+            }
+        }
+
+        if let Some(bmenu) = self.compute_block_menu_overlay(self.last_canvas_w) {
+            if let Some(btn) = bmenu.buttons.iter().find(|b| b.rect.contains(px, py)) {
+                let mutated = match btn.action.clone() {
+                    BlockMenuAction::Turn(bid, kind) => {
+                        self.session.turn_block_into(bid, kind);
+                        true
+                    }
+                    BlockMenuAction::FoldToggle(bid) => self.session.toggle_fold(bid),
+                    BlockMenuAction::SetBg(bid, col) => {
+                        self.session.set_block_bg(bid, col);
+                        true
+                    }
+                    BlockMenuAction::SetCodeLang(bid, lang) => {
+                        self.session.set_code_lang(bid, lang)
+                    }
+                    BlockMenuAction::SetCallout(bid, ty) => {
+                        self.session.set_callout_type(bid, ty)
+                    }
+                    BlockMenuAction::CopyBlockText(bid) => {
+                        let txt = self
+                            .session
+                            .core()
+                            .block(bid)
+                            .map(|b| b.text.plain_text())
+                            .unwrap_or_default();
+                        actions.push(CanvasAction::CopyText { text: txt });
+                        false
+                    }
+                    BlockMenuAction::MoveUp(bid) => self.session.move_block_up(bid),
+                    BlockMenuAction::MoveDown(bid) => self.session.move_block_down(bid),
+                    BlockMenuAction::Duplicate(bid) => {
+                        self.session.duplicate_block(bid);
+                        true
+                    }
+                    BlockMenuAction::InsertParagraphBelow(bid) => {
+                        self.session.insert_paragraph_below(bid);
+                        true
+                    }
+                    BlockMenuAction::Delete(bid) => {
+                        self.session.delete_block(bid);
+                        true
+                    }
+                };
+                self.open_block_menu = None;
+                self.hovered_block_menu_idx = None;
+                self.invalidate_layout();
+                if mutated {
+                    self.dirty = true;
+                    actions.push(CanvasAction::DocumentEdited);
+                }
+                return;
+            }
+            if bmenu.card.contains(px, py) {
+                return;
+            }
+            self.open_block_menu = None;
+        }
+
+        if let Some(ibar) = self.compute_image_toolbar_overlay(self.last_canvas_w) {
+            if let Some(btn) = ibar.buttons.iter().find(|b| b.rect.contains(px, py)) {
+                let mutated = self.apply_image_toolbar_action(ibar.block_id, btn.action, ibar.avail_w);
+                if mutated {
+                    self.dirty = true;
+                    self.invalidate_layout();
+                    actions.push(CanvasAction::DocumentEdited);
+                }
+                return;
+            }
+            if ibar.card.contains(px, py) {
+                return;
+            }
+        }
+
+        if let Some(layout) = &self.layout_cache
+            && let Some(img) = layout.images.iter().rev().find(|im| {
+                im.corner_handle.contains(px, py)
+                    || im.right_handle.contains(px, py)
+                    || im.left_handle.contains(px, py)
+                    || im.box_rect.contains(px, py)
+            })
+        {
+            self.open_block_menu = None;
+            self.selected_image = Some(img.block_id);
+            if img.corner_handle.contains(px, py) {
+                self.resizing_image = Some(ImageResizeDrag {
+                    block_id: img.block_id,
+                    side: ImageHandleSide::Corner,
+                    start_x: px,
+                    start_w: img.box_rect.w,
+                    avail_w: img.avail_w,
+                    changed: false,
+                });
+            } else if img.right_handle.contains(px, py) {
+                self.resizing_image = Some(ImageResizeDrag {
+                    block_id: img.block_id,
+                    side: ImageHandleSide::Right,
+                    start_x: px,
+                    start_w: img.box_rect.w,
+                    avail_w: img.avail_w,
+                    changed: false,
+                });
+            } else if img.left_handle.contains(px, py) {
+                self.resizing_image = Some(ImageResizeDrag {
+                    block_id: img.block_id,
+                    side: ImageHandleSide::Left,
+                    start_x: px,
+                    start_w: img.box_rect.w,
+                    avail_w: img.avail_w,
+                    changed: false,
+                });
+            }
+            return;
+        }
+
+        if let Some(bubble) = self.compute_selection_bubble(self.last_canvas_w) {
+            if let Some(btn) = bubble.buttons.iter().find(|b| b.rect.contains(px, py)) {
+                match btn.action {
+                    BubbleAction::Bold => self.session.toggle_bold(),
+                    BubbleAction::Italic => self.session.toggle_italic(),
+                    BubbleAction::Underline => self.session.toggle_underline(),
+                    BubbleAction::Strike => self.session.toggle_strike(),
+                    BubbleAction::Code => self.session.toggle_code(),
+                    BubbleAction::Todo => self.session.turn_current_into(RichBlockKind::Todo),
+                    BubbleAction::Clear => self.session.clear_inline_marks(),
+                    BubbleAction::BgColor(c) => self.session.set_bg_color(c),
+                    BubbleAction::TextColor(c) => self.session.set_text_color(c),
+                }
+                self.dirty = true;
+                self.invalidate_layout();
+                actions.push(CanvasAction::DocumentEdited);
+                return;
+            }
+            if bubble.card.contains(px, py) {
+                return;
+            }
+        }
+
+        self.selected_image = None;
+
         enum HitAction {
             Gutter(BlockId),
+            Fold(BlockId),
             Checkbox(BlockId),
             Timer {
                 title: String,
                 anchor_id: Option<String>,
             },
+            WikiLink(String),
             Caret(Pos),
             None,
         }
 
         let hit = if let Some(layout) = &self.layout_cache {
             if let Some(b) = layout
+                .blocks
+                .iter()
+                .rev()
+                .find(|b| b.fold_rect.is_some_and(|r| r.contains(px, py)))
+            {
+                HitAction::Fold(b.block_id)
+            } else if let Some(d) = layout.decors.iter().rev().find_map(|d| match d {
+                DrawDecor::FoldBadge { block_id, rect: r, .. } if r.contains(px, py) => {
+                    Some(*block_id)
+                }
+                _ => None,
+            }) {
+                HitAction::Fold(d)
+            } else if let Some(b) = layout
                 .blocks
                 .iter()
                 .rev()
@@ -680,6 +1313,8 @@ impl NoteCanvasState {
                     title: b.plain_text.trim().to_string(),
                     anchor_id: b.anchor_id.clone(),
                 }
+            } else if let Some(w) = layout.wikilinks.iter().rev().find(|w| w.rect.contains(px, py)) {
+                HitAction::WikiLink(w.target.clone())
             } else if let Some(pos) = layout.hit_pos(px, py) {
                 HitAction::Caret(pos)
             } else {
@@ -690,6 +1325,16 @@ impl NoteCanvasState {
         };
 
         match hit {
+            HitAction::Fold(block_id) => {
+                self.open_block_menu = None;
+                if self.session.toggle_fold(block_id) {
+                    self.invalidate_layout();
+                }
+            }
+            HitAction::WikiLink(title) => {
+                self.open_block_menu = None;
+                actions.push(CanvasAction::OpenWikiLink { title });
+            }
             HitAction::Gutter(block_id) => {
                 if self.open_block_menu == Some(block_id) {
                     self.open_block_menu = None;
@@ -755,9 +1400,11 @@ impl NoteCanvasState {
                     } else {
                         self.slash_selected_idx - 1
                     };
+                    self.sync_slash_scroll(items.len());
                     consumed_up = true;
                 } else if !alt_down && ui.key_pressed_on(resp, Key::Down) {
                     self.slash_selected_idx = (self.slash_selected_idx + 1) % items.len();
+                    self.sync_slash_scroll(items.len());
                     consumed_down = true;
                 } else if ui.key_pressed_on(resp, Key::Enter) {
                     let idx = self.slash_selected_idx.min(items.len() - 1);
@@ -765,6 +1412,7 @@ impl NoteCanvasState {
                     let needs_image = self.session.apply_slash_command(cmd);
                     self.dirty = true;
                     self.slash_selected_idx = 0;
+                    self.slash_scroll_top = 0;
                     self.desired_x = None;
                     actions.push(CanvasAction::DocumentEdited);
                     if needs_image {
@@ -775,11 +1423,55 @@ impl NoteCanvasState {
             }
         }
 
-        // 若块菜单处于打开态，优先用 Escape 收起它
+        if !consumed_escape
+            && !consumed_enter
+            && let Some((bid, open_at, query)) = self.session.wikilink_query()
+            && self.wikilink_dismissed_at != Some((bid, open_at))
+        {
+            let items = self.filtered_wikilink_items(&query);
+            if ui.key_pressed_on(resp, Key::Escape) {
+                ui.take_key(Key::Escape);
+                self.wikilink_dismissed_at = Some((bid, open_at));
+                consumed_escape = true;
+            } else if !items.is_empty() {
+                if !alt_up && ui.key_pressed_on(resp, Key::Up) {
+                    self.wikilink_selected_idx = if self.wikilink_selected_idx == 0 {
+                        items.len() - 1
+                    } else {
+                        self.wikilink_selected_idx - 1
+                    };
+                    consumed_up = true;
+                } else if !alt_down && ui.key_pressed_on(resp, Key::Down) {
+                    self.wikilink_selected_idx = (self.wikilink_selected_idx + 1) % items.len();
+                    consumed_down = true;
+                } else if ui.key_pressed_on(resp, Key::Enter) {
+                    let idx = self.wikilink_selected_idx.min(items.len() - 1);
+                    let target = items[idx].0.clone();
+                    if self.session.apply_wikilink(&target) {
+                        self.dirty = true;
+                        self.wikilink_selected_idx = 0;
+                        self.wikilink_scroll_top = 0;
+                        self.desired_x = None;
+                        self.invalidate_layout();
+                        actions.push(CanvasAction::DocumentEdited);
+                    }
+                    consumed_enter = true;
+                }
+            }
+        }
+
+        // 若块菜单或图片选中态打开，优先用 Escape 收起它
         if !consumed_escape && self.open_block_menu.is_some() && ui.key_pressed_on(resp, Key::Escape)
         {
             ui.take_key(Key::Escape);
             self.open_block_menu = None;
+            consumed_escape = true;
+        }
+        if !consumed_escape && self.selected_image.is_some() && ui.key_pressed_on(resp, Key::Escape)
+        {
+            ui.take_key(Key::Escape);
+            self.selected_image = None;
+            self.resizing_image = None;
         }
 
         // 富文本 / Word 快捷键（直接读取 input.shortcuts，避免被 KeySet::EDITING 吞掉）
@@ -810,6 +1502,35 @@ impl NoteCanvasState {
             self.session.toggle_code();
             self.dirty = true;
             actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('1')) {
+            self.session.turn_current_into(RichBlockKind::Heading(1));
+            self.dirty = true;
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('2')) {
+            self.session.turn_current_into(RichBlockKind::Heading(2));
+            self.dirty = true;
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('3')) {
+            self.session.turn_current_into(RichBlockKind::Heading(3));
+            self.dirty = true;
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('0')) {
+            self.session.turn_current_into(RichBlockKind::Paragraph);
+            self.dirty = true;
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('d')) {
+            let cur = self.session.current_block_id();
+            self.session.duplicate_block(cur);
+            self.dirty = true;
+            actions.push(CanvasAction::DocumentEdited);
+        }
+        if has_shortcut(&shortcuts, Shortcut::command('f')) {
+            actions.push(CanvasAction::OpenFindBar);
         }
         if alt_up {
             let cur = self.session.current_block_id();
@@ -866,6 +1587,15 @@ impl NoteCanvasState {
             actions.push(CanvasAction::DocumentEdited);
         }
         if ui.key_pressed_on(resp, Key::Backspace) {
+            if let Some(img_id) = self.selected_image.take() {
+                self.resizing_image = None;
+                self.session.delete_block(img_id);
+                self.dirty = true;
+                self.desired_x = None;
+                self.invalidate_layout();
+                actions.push(CanvasAction::DocumentEdited);
+                return;
+            }
             let word_back = command_held
                 || alt_held
                 || shortcuts.iter().any(|s| {
@@ -882,6 +1612,15 @@ impl NoteCanvasState {
             actions.push(CanvasAction::DocumentEdited);
         }
         if ui.key_pressed_on(resp, Key::Delete) {
+            if let Some(img_id) = self.selected_image.take() {
+                self.resizing_image = None;
+                self.session.delete_block(img_id);
+                self.dirty = true;
+                self.desired_x = None;
+                self.invalidate_layout();
+                actions.push(CanvasAction::DocumentEdited);
+                return;
+            }
             self.session.delete_forward();
             self.dirty = true;
             self.desired_x = None;
@@ -1012,6 +1751,7 @@ impl NoteCanvasState {
         if rect.w <= 1.0 || rect.h <= 1.0 {
             return;
         }
+        self.last_canvas_w = rect.w;
 
         let key = LayoutKey {
             revision: self.session.revision(),
@@ -1047,6 +1787,7 @@ impl NoteCanvasState {
         let units = self.session.core().units();
 
         let mut computed_caret: Option<Rect> = None;
+        let mut first_sel_rect: Option<Rect> = None;
 
         frame.within(rect, |frame| {
             // 1. 底层画布背景
@@ -1059,6 +1800,15 @@ impl NoteCanvasState {
             // 2. 装饰容器层（引用/提示框/代码块/表格底色/分割线/标题底线）
             for decor in &layout.decors {
                 match decor {
+                    DrawDecor::BlockBgTint {
+                        rect: br,
+                        color_name,
+                    } => {
+                        if let Some(bg_col) = map_block_bg(color_name, dark) {
+                            let r = Rect::new(ox + br.x, oy + br.y, br.w, br.h);
+                            frame.rounded(r, 6.0, bg_col);
+                        }
+                    }
                     DrawDecor::QuoteBox { bg_rect, bar_rect } => {
                         let bg = Rect::new(ox + bg_rect.x, oy + bg_rect.y, bg_rect.w, bg_rect.h);
                         let bar =
@@ -1150,6 +1900,22 @@ impl NoteCanvasState {
                             rect,
                         );
                     }
+                    DrawDecor::FoldBadge {
+                        rect: fr,
+                        label,
+                        ..
+                    } => {
+                        let r = Rect::new(ox + fr.x, oy + fr.y, fr.w, fr.h);
+                        draw_pill(
+                            frame,
+                            r,
+                            label,
+                            theme.muted.alpha(if dark { 0.85 } else { 0.95 }),
+                            theme.border,
+                            theme.muted_foreground,
+                            rect,
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -1179,8 +1945,12 @@ impl NoteCanvasState {
                         {
                             let x0 = line.x_for_offset(s);
                             let x1 = line.x_for_offset(e);
+                            let sr_local = Rect::new(x0, line.y + 1.0, (x1 - x0).max(5.0), line.h - 2.0);
+                            if first_sel_rect.is_none() {
+                                first_sel_rect = Some(sr_local);
+                            }
                             frame.rounded(
-                                Rect::new(ox + x0, oy + line.y + 1.0, (x1 - x0).max(5.0), line.h - 2.0),
+                                Rect::new(ox + sr_local.x, oy + sr_local.y, sr_local.w, sr_local.h),
                                 2.0,
                                 sel_color,
                             );
@@ -1395,6 +2165,22 @@ impl NoteCanvasState {
                             );
                         }
                     }
+                    DrawDecor::FoldBadge {
+                        rect: fr,
+                        label,
+                        ..
+                    } => {
+                        let r = Rect::new(ox + fr.x, oy + fr.y, fr.w, fr.h);
+                        draw_pill(
+                            frame,
+                            r,
+                            label,
+                            theme.muted.alpha(if dark { 0.85 } else { 0.95 }),
+                            theme.border,
+                            theme.muted_foreground,
+                            rect,
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -1409,6 +2195,49 @@ impl NoteCanvasState {
                     TextDirection::Ltr,
                     theme.muted_foreground.alpha(0.75),
                     rect,
+                );
+            }
+
+            if !self.find_query.is_empty() {
+                let matches = self.session.find_matches(&self.find_query);
+                for (mi, (bid, bs, be)) in matches.iter().enumerate() {
+                    let is_active = mi == self.find_active_idx;
+                    let fill = if is_active {
+                        Color::hex(0xF59E0B).alpha(if dark { 0.55 } else { 0.45 })
+                    } else {
+                        Color::hex(0xFACC15).alpha(if dark { 0.30 } else { 0.34 })
+                    };
+                    for line in &layout.lines {
+                        if line.block_id != *bid {
+                            continue;
+                        }
+                        if *be <= line.byte_start || *bs >= line.byte_end {
+                            continue;
+                        }
+                        let cs = (*bs).max(line.byte_start);
+                        let ce = (*be).min(line.byte_end);
+                        let x0 = ox + line.x_for_offset(cs);
+                        let x1 = ox + line.x_for_offset(ce);
+                        if x1 > x0 + 0.5 {
+                            frame.rounded(
+                                Rect::new(x0, oy + line.y + 2.0, x1 - x0, line.h - 4.0),
+                                2.0,
+                                fill,
+                            );
+                        }
+                    }
+                }
+            }
+            for wl in &layout.wikilinks {
+                let wr = Rect::new(ox + wl.rect.x, oy + wl.rect.y, wl.rect.w, wl.rect.h);
+                frame.rounded(
+                    wr,
+                    3.0,
+                    theme.accent.alpha(if dark { 0.16 } else { 0.08 }),
+                );
+                frame.rect(
+                    Rect::new(wr.x + 1.0, wr.bottom() - 2.0, (wr.w - 2.0).max(2.0), 1.0),
+                    theme.accent.alpha(0.65),
                 );
             }
 
@@ -1479,11 +2308,30 @@ impl NoteCanvasState {
                 }
             }
 
-            // 7. 左侧 32px 留白区的 `⋮⋮` 块操作句柄
+            // 7. 左侧 32px 留白区的 `⋮⋮` 块操作句柄与 `▾/▸` 折叠按钮
             for b in &layout.blocks {
                 let show_handle = self.hovered_block == Some(b.block_id)
                     || head.block == b.block_id
                     || self.open_block_menu == Some(b.block_id);
+                if let Some(fr) = b.fold_rect
+                    && (b.is_folded || show_handle)
+                {
+                    let fwr = Rect::new(ox + fr.x, oy + fr.y, fr.w, fr.h);
+                    let ffont = Font::ui(11.0).weight(FontWeight::BOLD);
+                    let glyph = if b.is_folded { "▸" } else { "▾" };
+                    frame.text_line(
+                        ffont,
+                        (fwr.x + 2.0, fwr.y + fwr.h * 0.5 + 4.0),
+                        glyph,
+                        TextDirection::Ltr,
+                        if b.is_folded {
+                            theme.accent
+                        } else {
+                            theme.muted_foreground.alpha(0.75)
+                        },
+                        rect,
+                    );
+                }
                 if !show_handle {
                     continue;
                 }
@@ -1588,9 +2436,1192 @@ impl NoteCanvasState {
                     );
                 }
             }
+
+            // 8b. 图片选中框、左右/右下拖拽手柄与宽度角标
+            for img in &layout.images {
+                let is_sel = self.selected_image == Some(img.block_id)
+                    || self
+                        .resizing_image
+                        .is_some_and(|d| d.block_id == img.block_id);
+                let is_hov = self.hovered_image == Some(img.block_id);
+                if !is_sel && !is_hov {
+                    continue;
+                }
+                let br = Rect::new(
+                    ox + img.box_rect.x,
+                    oy + img.box_rect.y,
+                    img.box_rect.w,
+                    img.box_rect.h,
+                );
+                frame.stroke_rounded(
+                    br,
+                    6.0,
+                    StrokeStyle::new(if is_sel { 2.0 } else { 1.0 }),
+                    if is_sel {
+                        theme.accent
+                    } else {
+                        theme.accent.alpha(0.55)
+                    },
+                    rect,
+                );
+                let pill_fill = if is_sel {
+                    theme.accent
+                } else {
+                    theme.muted_foreground.alpha(0.75)
+                };
+                for h_rect in [img.left_handle, img.right_handle] {
+                    let hr = Rect::new(ox + h_rect.x, oy + h_rect.y, h_rect.w, h_rect.h);
+                    let pill = Rect::new(hr.x + (hr.w - 5.0) * 0.5, hr.y, 5.0, hr.h);
+                    frame.rounded(pill, 2.5, pill_fill);
+                    frame.stroke_rounded(
+                        pill,
+                        2.5,
+                        StrokeStyle::new(1.0),
+                        Color::hex(0xFFFFFF).alpha(0.85),
+                        rect,
+                    );
+                }
+                let cr = Rect::new(
+                    ox + img.corner_handle.x,
+                    oy + img.corner_handle.y,
+                    img.corner_handle.w,
+                    img.corner_handle.h,
+                );
+                frame.rounded(cr, 3.0, Color::hex(0xFFFFFF));
+                frame.stroke_rounded(cr, 3.0, StrokeStyle::new(1.8), theme.accent, rect);
+
+                if is_sel {
+                    let label = format!("{} px", img.box_rect.w.round() as u32);
+                    let font = Font::mono(11.0).weight(FontWeight::MEDIUM);
+                    let tw = frame.measure_line(font, &label, TextDirection::Ltr);
+                    let m = frame.metrics(font);
+                    let bw = tw + 12.0;
+                    let badge_r = Rect::new(br.x + 8.0, br.bottom() - 24.0, bw, 18.0);
+                    frame.rounded(badge_r, 4.0, Color::hex(0x0F172A).alpha(0.78));
+                    let ty = badge_r.y + (badge_r.h - m.ascent - m.descent) * 0.5 + m.ascent;
+                    frame.text_line(
+                        font,
+                        (badge_r.x + 6.0, ty),
+                        &label,
+                        TextDirection::Ltr,
+                        Color::hex(0xFFFFFF),
+                        rect,
+                    );
+                }
+            }
         });
 
         self.caret_rect = computed_caret;
+        self.selection_anchor_rect = if has_range_sel { first_sel_rect } else { None };
+
+        // 9. 思源风格浮动层（绘制在正文之上：`/` 下拉菜单、块操作菜单、图片尺寸条、选区格式气泡）
+        frame.within(rect, |frame| {
+            if let Some(slash) = self.compute_slash_overlay(rect.w) {
+                paint_slash_overlay(frame, rect, ox, oy, theme, dark, &slash, self.slash_selected_idx);
+            } else if let Some(wl) = self.compute_wikilink_overlay(rect.w) {
+                paint_wikilink_overlay(frame, rect, ox, oy, theme, dark, &wl, self.wikilink_selected_idx);
+            } else if let Some(bmenu) = self.compute_block_menu_overlay(rect.w) {
+                paint_block_menu_overlay(
+                    frame,
+                    rect,
+                    ox,
+                    oy,
+                    theme,
+                    dark,
+                    &bmenu,
+                    self.hovered_block_menu_idx,
+                );
+            } else if let Some(ibar) = self.compute_image_toolbar_overlay(rect.w) {
+                paint_image_toolbar_overlay(
+                    frame,
+                    rect,
+                    ox,
+                    oy,
+                    theme,
+                    dark,
+                    &ibar,
+                    self.hovered_img_bar_idx,
+                );
+            } else if let Some(bubble) = self.compute_selection_bubble(rect.w) {
+                let marks = self.session.active_marks();
+                let is_todo = self.session.active_block_kind() == Some(RichBlockKind::Todo);
+                paint_selection_bubble(
+                    frame,
+                    rect,
+                    ox,
+                    oy,
+                    theme,
+                    dark,
+                    &bubble,
+                    &marks,
+                    is_todo,
+                    self.hovered_bubble_idx,
+                );
+            }
+        });
+    }
+}
+
+// ── 浮动菜单几何与绘制（SiYuan 下拉 / 块菜单 / 选区格式条） ─────────────────
+
+const SLASH_MENU_W: f32 = 252.0;
+const SLASH_HEADER_H: f32 = 26.0;
+const SLASH_ROW_H: f32 = 30.0;
+const SLASH_PAD: f32 = 6.0;
+const SLASH_MAX_VISIBLE: usize = 8;
+
+struct SlashOverlayItem {
+    rect: Rect,
+    abs_idx: usize,
+    cmd: SlashCommand,
+    label: &'static str,
+    shortcut: &'static str,
+}
+
+struct SlashOverlayGeom {
+    card: Rect,
+    query: String,
+    items: Vec<SlashOverlayItem>,
+    total_count: usize,
+    scroll_top: usize,
+    empty: bool,
+}
+
+#[derive(Clone)]
+enum BlockMenuAction {
+    Turn(BlockId, RichBlockKind),
+    FoldToggle(BlockId),
+    SetBg(BlockId, Option<&'static str>),
+    SetCodeLang(BlockId, &'static str),
+    SetCallout(BlockId, &'static str),
+    CopyBlockText(BlockId),
+    MoveUp(BlockId),
+    MoveDown(BlockId),
+    Duplicate(BlockId),
+    InsertParagraphBelow(BlockId),
+    Delete(BlockId),
+}
+
+struct BlockMenuButton {
+    rect: Rect,
+    label: &'static str,
+    action: BlockMenuAction,
+    is_grid: bool,
+    is_danger: bool,
+    swatch_bg: Option<&'static str>,
+}
+
+struct BlockMenuGeom {
+    card: Rect,
+    dividers_y: Vec<f32>,
+    buttons: Vec<BlockMenuButton>,
+}
+
+#[derive(Clone, Copy)]
+enum BubbleAction {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Code,
+    Todo,
+    Clear,
+    BgColor(Option<&'static str>),
+    TextColor(Option<&'static str>),
+}
+
+struct BubbleButton {
+    rect: Rect,
+    label: &'static str,
+    action: BubbleAction,
+    swatch_kind: Option<(&'static str, bool)>, // (palette_name, is_bg)
+}
+
+struct BubbleGeom {
+    card: Rect,
+    buttons: Vec<BubbleButton>,
+}
+
+struct WikiLinkOverlayItem {
+    rect: Rect,
+    abs_idx: usize,
+    label: String,
+    target: String,
+    is_create: bool,
+}
+
+struct WikiLinkOverlayGeom {
+    card: Rect,
+    query: String,
+    items: Vec<WikiLinkOverlayItem>,
+    total_count: usize,
+    scroll_top: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ImageToolbarAction {
+    Pct(f32),
+    Reset,
+    Step(f32),
+}
+
+struct ImageToolbarButton {
+    rect: Rect,
+    label: &'static str,
+    action: ImageToolbarAction,
+}
+
+struct ImageToolbarGeom {
+    block_id: BlockId,
+    avail_w: f32,
+    card: Rect,
+    buttons: Vec<ImageToolbarButton>,
+}
+
+impl NoteCanvasState {
+    fn compute_image_toolbar_overlay(&self, canvas_w: f32) -> Option<ImageToolbarGeom> {
+        if self.resizing_image.is_some() {
+            return None;
+        }
+        let sid = self.selected_image?;
+        let img = self
+            .layout_cache
+            .as_ref()?
+            .images
+            .iter()
+            .find(|im| im.block_id == sid)?;
+
+        const DEFS: [(&str, f32, ImageToolbarAction); 7] = [
+            ("25%", 38.0, ImageToolbarAction::Pct(0.25)),
+            ("50%", 38.0, ImageToolbarAction::Pct(0.50)),
+            ("75%", 38.0, ImageToolbarAction::Pct(0.75)),
+            ("100%", 42.0, ImageToolbarAction::Pct(1.0)),
+            ("原始", 40.0, ImageToolbarAction::Reset),
+            ("−", 26.0, ImageToolbarAction::Step(-40.0)),
+            ("+", 26.0, ImageToolbarAction::Step(40.0)),
+        ];
+        let gap = 3.0;
+        let pad = 4.0;
+        let card_w = pad * 2.0
+            + DEFS.iter().map(|d| d.1).sum::<f32>()
+            + gap * (DEFS.len() as f32 - 1.0);
+        let card_h = 32.0;
+        let (vp_top, vp_bot) = self.visible_viewport;
+        let y_above = img.box_rect.y - card_h - 6.0;
+        let y_below = img.box_rect.bottom() + 6.0;
+        let (x, y) = if y_above >= vp_top + 46.0 {
+            (
+                img.box_rect.x.clamp(6.0, (canvas_w - card_w - 6.0).max(6.0)),
+                y_above,
+            )
+        } else if img.box_rect.h >= 90.0 {
+            (
+                (img.box_rect.x + 8.0).clamp(6.0, (canvas_w - card_w - 6.0).max(6.0)),
+                img.box_rect.y + 8.0,
+            )
+        } else if y_below + card_h <= vp_bot - 4.0 {
+            (
+                img.box_rect.x.clamp(6.0, (canvas_w - card_w - 6.0).max(6.0)),
+                y_below,
+            )
+        } else {
+            (
+                img.box_rect.x.clamp(6.0, (canvas_w - card_w - 6.0).max(6.0)),
+                (img.box_rect.y + 8.0).clamp(vp_top + 4.0, (vp_bot - card_h - 4.0).max(vp_top + 4.0)),
+            )
+        };
+        let mut bx = x + pad;
+        let mut buttons = Vec::with_capacity(DEFS.len());
+        for (label, bw, action) in DEFS {
+            buttons.push(ImageToolbarButton {
+                rect: Rect::new(bx, y + pad, bw, card_h - pad * 2.0),
+                label,
+                action,
+            });
+            bx += bw + gap;
+        }
+        Some(ImageToolbarGeom {
+            block_id: sid,
+            avail_w: img.avail_w,
+            card: Rect::new(x, y, card_w, card_h),
+            buttons,
+        })
+    }
+
+    fn apply_image_toolbar_action(
+        &mut self,
+        block_id: BlockId,
+        action: ImageToolbarAction,
+        avail_w: f32,
+    ) -> bool {
+        let max_w = avail_w.max(MIN_IMG_WIDTH);
+        match action {
+            ImageToolbarAction::Pct(pct) => {
+                let target = (max_w * pct).clamp(MIN_IMG_WIDTH, max_w).round();
+                self.session.set_image_width(block_id, Some(target))
+            }
+            ImageToolbarAction::Reset => self.session.set_image_width(block_id, None),
+            ImageToolbarAction::Step(delta) => {
+                let cur = self
+                    .image_rect_of(block_id)
+                    .map_or(max_w * 0.5, |r| r.w);
+                let target = (cur + delta).clamp(MIN_IMG_WIDTH, max_w).round();
+                self.session.set_image_width(block_id, Some(target))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_image_toolbar_overlay(
+    frame: &mut Frame<'_>,
+    clip: Rect,
+    ox: f32,
+    oy: f32,
+    theme: &Theme,
+    dark: bool,
+    bar: &ImageToolbarGeom,
+    hovered_idx: Option<usize>,
+) {
+    let card = Rect::new(ox + bar.card.x, oy + bar.card.y, bar.card.w, bar.card.h);
+    paint_float_card(frame, card, 7.0, theme, dark);
+    let font = Font::ui(11.5).weight(FontWeight::MEDIUM);
+    for (idx, btn) in bar.buttons.iter().enumerate() {
+        let r = Rect::new(ox + btn.rect.x, oy + btn.rect.y, btn.rect.w, btn.rect.h);
+        let is_hover = hovered_idx == Some(idx);
+        if is_hover {
+            frame.rounded(r, 5.0, theme.accent.alpha(if dark { 0.25 } else { 0.14 }));
+        }
+        let fg = if is_hover {
+            theme.accent
+        } else {
+            theme.foreground
+        };
+        let lw = frame.measure_line(font, btn.label, TextDirection::Ltr);
+        frame.text_line(
+            font,
+            (r.x + (r.w - lw) * 0.5, r.y + r.h * 0.5 + 4.0),
+            btn.label,
+            TextDirection::Ltr,
+            fg,
+            clip,
+        );
+    }
+}
+
+fn slash_cmd_icon(cmd: SlashCommand) -> &'static str {
+    match cmd {
+        SlashCommand::Paragraph => "T",
+        SlashCommand::Heading1 => "H1",
+        SlashCommand::Heading2 => "H2",
+        SlashCommand::Heading3 => "H3",
+        SlashCommand::Todo => "☐",
+        SlashCommand::Bullet => "•",
+        SlashCommand::Ordered => "1.",
+        SlashCommand::Quote => ">",
+        SlashCommand::Callout => "!",
+        SlashCommand::Code => "</>",
+        SlashCommand::Table => "田",
+        SlashCommand::Divider => "—",
+        SlashCommand::TimeEntry => "⏱",
+        SlashCommand::Image => "图",
+    }
+}
+
+fn place_vertical_float(
+    anchor_top: f32,
+    anchor_bottom: f32,
+    menu_h: f32,
+    vis_top: f32,
+    vis_bottom: f32,
+    prefer_above: bool,
+) -> f32 {
+    let gap = 6.0;
+    let room_below = (vis_bottom - anchor_bottom - gap).max(0.0);
+    let room_above = (anchor_top - vis_top - gap).max(0.0);
+    let y = if prefer_above {
+        if room_above >= menu_h || room_above >= room_below {
+            anchor_top - gap - menu_h
+        } else {
+            anchor_bottom + gap
+        }
+    } else if room_below >= menu_h || room_below >= room_above {
+        anchor_bottom + gap
+    } else {
+        anchor_top - gap - menu_h
+    };
+    let min_y = vis_top + 4.0;
+    let max_y = (vis_bottom - menu_h - 4.0).max(min_y);
+    y.clamp(min_y, max_y)
+}
+
+fn paint_float_card(frame: &mut Frame<'_>, card: Rect, radius: f32, theme: &Theme, dark: bool) {
+    let outer_shadow = Color::hex(0x000000).alpha(if dark { 0.28 } else { 0.06 });
+    let inner_shadow = Color::hex(0x000000).alpha(if dark { 0.36 } else { 0.10 });
+    frame.rounded(
+        Rect::new(card.x + 2.0, card.y + 6.0, card.w, card.h),
+        radius,
+        outer_shadow,
+    );
+    frame.rounded(
+        Rect::new(card.x, card.y + 2.0, card.w, card.h),
+        radius,
+        inner_shadow,
+    );
+    let bg = if dark {
+        theme.surface.mix(Color::hex(0xFFFFFF), 0.04)
+    } else {
+        theme.surface
+    };
+    frame.rounded(card, radius, bg);
+    frame.stroke_rounded(
+        card,
+        radius,
+        StrokeStyle::new(1.0),
+        if dark {
+            theme.border.mix(Color::hex(0xFFFFFF), 0.12)
+        } else {
+            theme.border
+        },
+        Rect::new(card.x - 1.0, card.y - 1.0, card.w + 2.0, card.h + 2.0),
+    );
+}
+
+impl NoteCanvasState {
+    fn compute_slash_overlay(&self, canvas_w: f32) -> Option<SlashOverlayGeom> {
+        let (bid, slash_at, query) = self.session.slash_query()?;
+        if self.slash_dismissed_at == Some((bid, slash_at)) {
+            return None;
+        }
+        let all_items = slash_items(&query);
+        let total_count = all_items.len();
+        let vis_rows = total_count.clamp(1, SLASH_MAX_VISIBLE);
+        let menu_h = (SLASH_PAD * 2.0 + SLASH_HEADER_H + vis_rows as f32 * SLASH_ROW_H).min(290.0);
+        let (vis_top, vis_bottom) = self.visible_viewport;
+        let caret = self
+            .caret_rect
+            .unwrap_or(Rect::new(GUTTER_W + 4.0, 48.0, 1.5, 22.0));
+        let max_x = (canvas_w - SLASH_MENU_W - 12.0).max(GUTTER_W);
+        let x = caret.x.clamp(GUTTER_W, max_x);
+        let y = place_vertical_float(caret.y, caret.y + caret.h, menu_h, vis_top, vis_bottom, false);
+        let card = Rect::new(x, y, SLASH_MENU_W, menu_h);
+
+        let max_top = total_count.saturating_sub(vis_rows);
+        let scroll_top = self.slash_scroll_top.min(max_top);
+        let row_w = SLASH_MENU_W - SLASH_PAD * 2.0 - if total_count > SLASH_MAX_VISIBLE { 6.0 } else { 0.0 };
+        let items = all_items
+            .into_iter()
+            .enumerate()
+            .skip(scroll_top)
+            .take(vis_rows)
+            .enumerate()
+            .map(|(slot, (abs_idx, item))| SlashOverlayItem {
+                rect: Rect::new(
+                    x + SLASH_PAD,
+                    y + SLASH_PAD + SLASH_HEADER_H + slot as f32 * SLASH_ROW_H,
+                    row_w,
+                    SLASH_ROW_H - 2.0,
+                ),
+                abs_idx,
+                cmd: item.cmd,
+                label: item.label,
+                shortcut: item.shortcut.trim(),
+            })
+            .collect();
+
+        Some(SlashOverlayGeom {
+            card,
+            query,
+            items,
+            total_count,
+            scroll_top,
+            empty: total_count == 0,
+        })
+    }
+
+    fn filtered_wikilink_items(&self, query: &str) -> Vec<(String, String, bool)> {
+        let q_trim = query.trim();
+        let q_lower = q_trim.to_lowercase();
+        let mut out: Vec<(String, String, bool)> = self
+            .wikilink_candidates
+            .iter()
+            .filter(|(_, title)| q_lower.is_empty() || title.to_lowercase().contains(&q_lower))
+            .take(24)
+            .map(|(_, title)| (title.clone(), title.clone(), false))
+            .collect();
+        let exact = !q_trim.is_empty()
+            && self
+                .wikilink_candidates
+                .iter()
+                .any(|(_, title)| title.to_lowercase() == q_lower);
+        if !q_trim.is_empty() && !exact {
+            out.push((
+                q_trim.to_string(),
+                format!("+ 新建并链接「{q_trim}」"),
+                true,
+            ));
+        }
+        out
+    }
+
+    fn compute_wikilink_overlay(&self, canvas_w: f32) -> Option<WikiLinkOverlayGeom> {
+        let (bid, open_at, query) = self.session.wikilink_query()?;
+        if self.wikilink_dismissed_at == Some((bid, open_at)) || self.slash_menu_visible() {
+            return None;
+        }
+        let all_items = self.filtered_wikilink_items(&query);
+        let total_count = all_items.len();
+        let vis_rows = total_count.clamp(1, SLASH_MAX_VISIBLE);
+        let menu_w = 264.0;
+        let menu_h = (SLASH_PAD * 2.0 + SLASH_HEADER_H + vis_rows as f32 * SLASH_ROW_H).min(290.0);
+        let (vis_top, vis_bottom) = self.visible_viewport;
+        let caret = self
+            .caret_rect
+            .unwrap_or(Rect::new(GUTTER_W + 4.0, 48.0, 1.5, 22.0));
+        let max_x = (canvas_w - menu_w - 12.0).max(GUTTER_W);
+        let x = caret.x.clamp(GUTTER_W, max_x);
+        let y = place_vertical_float(caret.y, caret.y + caret.h, menu_h, vis_top, vis_bottom, false);
+        let card = Rect::new(x, y, menu_w, menu_h);
+
+        let max_top = total_count.saturating_sub(vis_rows);
+        let scroll_top = self.wikilink_scroll_top.min(max_top);
+        let row_w = menu_w - SLASH_PAD * 2.0;
+        let items = all_items
+            .into_iter()
+            .enumerate()
+            .skip(scroll_top)
+            .take(vis_rows)
+            .enumerate()
+            .map(|(slot, (abs_idx, (target, label, is_create)))| WikiLinkOverlayItem {
+                rect: Rect::new(
+                    x + SLASH_PAD,
+                    y + SLASH_PAD + SLASH_HEADER_H + slot as f32 * SLASH_ROW_H,
+                    row_w,
+                    SLASH_ROW_H - 2.0,
+                ),
+                abs_idx,
+                label,
+                target,
+                is_create,
+            })
+            .collect();
+
+        Some(WikiLinkOverlayGeom {
+            card,
+            query,
+            items,
+            total_count,
+            scroll_top,
+        })
+    }
+
+    fn compute_block_menu_overlay(&self, canvas_w: f32) -> Option<BlockMenuGeom> {
+        let bid = self.open_block_menu?;
+        if self.slash_menu_visible() || self.wikilink_menu_visible() {
+            return None;
+        }
+        let gutter = self
+            .layout_cache
+            .as_ref()?
+            .blocks
+            .iter()
+            .find(|b| b.block_id == bid)?
+            .gutter_rect;
+
+        let blk_ref = self.session.core().block(bid);
+        let is_code = blk_ref.is_some_and(|b| matches!(b.kind, BlockKind::Code { .. }));
+        let is_callout = blk_ref.is_some_and(|b| matches!(b.kind, BlockKind::Callout { .. }));
+        let is_folded = blk_ref.is_some_and(|b| b.folded);
+
+        let menu_w = 216.0;
+        let pad = 6.0;
+        let grid_h = 26.0;
+        let swatch_h = 22.0;
+        let row_h = 26.0;
+        let div_gap = 9.0;
+        let extra_ctx_h = if is_code || is_callout { grid_h + 6.0 } else { 0.0 };
+        let menu_h = pad * 2.0
+            + grid_h * 2.0
+            + 4.0
+            + div_gap
+            + swatch_h
+            + 4.0
+            + extra_ctx_h
+            + div_gap
+            + row_h * 6.0
+            + div_gap
+            + row_h;
+
+        let (vis_top, vis_bottom) = self.visible_viewport;
+        let max_x = (canvas_w - menu_w - 12.0).max(GUTTER_W);
+        let x = (gutter.x + gutter.w + 6.0).clamp(GUTTER_W, max_x);
+        let y = place_vertical_float(gutter.y, gutter.y + gutter.h, menu_h, vis_top, vis_bottom, false);
+        let card = Rect::new(x, y, menu_w, menu_h);
+
+        let mut buttons = Vec::with_capacity(24);
+        let mut cy = y + pad;
+        let cell_w = (menu_w - pad * 2.0 - 8.0) / 3.0;
+        let turns: [(&'static str, RichBlockKind); 6] = [
+            ("正文", RichBlockKind::Paragraph),
+            ("H1", RichBlockKind::Heading(1)),
+            ("H2", RichBlockKind::Heading(2)),
+            ("待办", RichBlockKind::Todo),
+            ("引用", RichBlockKind::Quote),
+            ("代码", RichBlockKind::Code(String::new())),
+        ];
+        for (i, (label, kind)) in turns.into_iter().enumerate() {
+            let col = (i % 3) as f32;
+            let row = (i / 3) as f32;
+            buttons.push(BlockMenuButton {
+                rect: Rect::new(
+                    x + pad + col * (cell_w + 4.0),
+                    cy + row * (grid_h + 4.0),
+                    cell_w,
+                    grid_h,
+                ),
+                label,
+                action: BlockMenuAction::Turn(bid, kind),
+                is_grid: true,
+                is_danger: false,
+                swatch_bg: None,
+            });
+        }
+        cy += grid_h * 2.0 + 4.0;
+        let div1 = cy + 4.5;
+        cy += div_gap;
+
+        // 块级背景色板（思源风格）
+        const BG_SWATCHES: [(&str, Option<&str>); 7] = [
+            ("无", None),
+            ("灰", Some("light-gray")),
+            ("蓝", Some("light-blue")),
+            ("绿", Some("light-green")),
+            ("黄", Some("light-yellow")),
+            ("红", Some("light-red")),
+            ("紫", Some("light-purple")),
+        ];
+        let sw_w = (menu_w - pad * 2.0 - 6.0 * 3.0) / 7.0;
+        for (i, (label, col_opt)) in BG_SWATCHES.into_iter().enumerate() {
+            buttons.push(BlockMenuButton {
+                rect: Rect::new(x + pad + i as f32 * (sw_w + 3.0), cy, sw_w, swatch_h),
+                label,
+                action: BlockMenuAction::SetBg(bid, col_opt),
+                is_grid: true,
+                is_danger: false,
+                swatch_bg: col_opt,
+            });
+        }
+        cy += swatch_h + 4.0;
+
+        if is_code {
+            const LANGS: [(&str, &str); 6] = [
+                ("rs", "rust"),
+                ("py", "python"),
+                ("js", "js"),
+                ("sql", "sql"),
+                ("sh", "bash"),
+                ("json", "json"),
+            ];
+            let lw = (menu_w - pad * 2.0 - 5.0 * 3.0) / 6.0;
+            for (i, (lbl, lang)) in LANGS.into_iter().enumerate() {
+                buttons.push(BlockMenuButton {
+                    rect: Rect::new(x + pad + i as f32 * (lw + 3.0), cy + 2.0, lw, grid_h - 2.0),
+                    label: lbl,
+                    action: BlockMenuAction::SetCodeLang(bid, lang),
+                    is_grid: true,
+                    is_danger: false,
+                    swatch_bg: None,
+                });
+            }
+            cy += grid_h + 6.0;
+        } else if is_callout {
+            const TYPES: [(&str, &str); 4] = [
+                ("💡", "tip"),
+                ("📝", "note"),
+                ("⚠️", "warning"),
+                ("❗", "important"),
+            ];
+            let tw = (menu_w - pad * 2.0 - 3.0 * 4.0) / 4.0;
+            for (i, (lbl, ty)) in TYPES.into_iter().enumerate() {
+                buttons.push(BlockMenuButton {
+                    rect: Rect::new(x + pad + i as f32 * (tw + 4.0), cy + 2.0, tw, grid_h - 2.0),
+                    label: lbl,
+                    action: BlockMenuAction::SetCallout(bid, ty),
+                    is_grid: true,
+                    is_danger: false,
+                    swatch_bg: None,
+                });
+            }
+            cy += grid_h + 6.0;
+        }
+
+        let div2 = cy + 4.5;
+        cy += div_gap;
+
+        for (label, action) in [
+            (
+                if is_folded { "展开内容" } else { "折叠内容" },
+                BlockMenuAction::FoldToggle(bid),
+            ),
+            ("复制块文本", BlockMenuAction::CopyBlockText(bid)),
+            ("上移一块", BlockMenuAction::MoveUp(bid)),
+            ("下移一块", BlockMenuAction::MoveDown(bid)),
+            ("复制块", BlockMenuAction::Duplicate(bid)),
+            ("下方插段", BlockMenuAction::InsertParagraphBelow(bid)),
+        ] {
+            buttons.push(BlockMenuButton {
+                rect: Rect::new(x + pad, cy, menu_w - pad * 2.0, row_h - 2.0),
+                label,
+                action,
+                is_grid: false,
+                is_danger: false,
+                swatch_bg: None,
+            });
+            cy += row_h;
+        }
+        let div3 = cy + 4.5;
+        cy += div_gap;
+
+        buttons.push(BlockMenuButton {
+            rect: Rect::new(x + pad, cy, menu_w - pad * 2.0, row_h - 2.0),
+            label: "删除块",
+            action: BlockMenuAction::Delete(bid),
+            is_grid: false,
+            is_danger: true,
+            swatch_bg: None,
+        });
+
+        Some(BlockMenuGeom {
+            card,
+            dividers_y: vec![div1, div2, div3],
+            buttons,
+        })
+    }
+
+    fn compute_selection_bubble(&self, canvas_w: f32) -> Option<BubbleGeom> {
+        if !self.has_text_selection()
+            || self.slash_menu_visible()
+            || self.wikilink_menu_visible()
+            || self.open_block_menu.is_some()
+        {
+            return None;
+        }
+        let sel = self.selection_anchor_rect?;
+        let bubble_w = 274.0;
+        let bubble_h = 62.0;
+        let (vis_top, vis_bottom) = self.visible_viewport;
+        let max_x = (canvas_w - bubble_w - 12.0).max(GUTTER_W);
+        let x = sel.x.clamp(GUTTER_W, max_x);
+        let y = place_vertical_float(sel.y, sel.y + sel.h, bubble_h, vis_top, vis_bottom, true);
+        let card = Rect::new(x, y, bubble_w, bubble_h);
+
+        let items = [
+            ("B", BubbleAction::Bold, 30.0),
+            ("I", BubbleAction::Italic, 30.0),
+            ("U", BubbleAction::Underline, 30.0),
+            ("S", BubbleAction::Strike, 30.0),
+            ("</>", BubbleAction::Code, 38.0),
+            ("待办", BubbleAction::Todo, 44.0),
+            ("清除", BubbleAction::Clear, 44.0),
+        ];
+        let mut bx = x + 6.0;
+        let mut buttons = Vec::with_capacity(items.len() + 6);
+        for (label, action, w) in items {
+            buttons.push(BubbleButton {
+                rect: Rect::new(bx, y + 4.0, w, 24.0),
+                label,
+                action,
+                swatch_kind: None,
+            });
+            bx += w + 2.0;
+        }
+        // 第 2 行：思源高亮底色与文字颜色快捷点
+        let color_defs: [(&str, BubbleAction, Option<(&str, bool)>); 6] = [
+            ("黄", BubbleAction::BgColor(Some("light-yellow")), Some(("light-yellow", true))),
+            ("绿", BubbleAction::BgColor(Some("light-green")), Some(("light-green", true))),
+            ("蓝", BubbleAction::BgColor(Some("light-blue")), Some(("light-blue", true))),
+            ("红字", BubbleAction::TextColor(Some("red")), Some(("red", false))),
+            ("紫字", BubbleAction::TextColor(Some("purple")), Some(("purple", false))),
+            ("×", BubbleAction::BgColor(None), None),
+        ];
+        let cw = (bubble_w - 12.0 - 5.0 * 4.0) / 6.0;
+        for (i, (label, action, sk)) in color_defs.into_iter().enumerate() {
+            buttons.push(BubbleButton {
+                rect: Rect::new(x + 6.0 + i as f32 * (cw + 4.0), y + 32.0, cw, 24.0),
+                label,
+                action,
+                swatch_kind: sk,
+            });
+        }
+        Some(BubbleGeom { card, buttons })
+    }
+}
+
+fn paint_slash_overlay(
+    frame: &mut Frame<'_>,
+    clip: Rect,
+    ox: f32,
+    oy: f32,
+    theme: &Theme,
+    dark: bool,
+    slash: &SlashOverlayGeom,
+    selected_idx: usize,
+) {
+    let card = Rect::new(ox + slash.card.x, oy + slash.card.y, slash.card.w, slash.card.h);
+    paint_float_card(frame, card, 8.0, theme, dark);
+
+    // Header
+    let hdr_font = Font::ui(11.5).weight(FontWeight::SEMIBOLD);
+    let hint_font = Font::mono(10.5);
+    let hdr_text = if slash.query.is_empty() {
+        "/ 插入块或命令".to_string()
+    } else {
+        format!("/{}", slash.query)
+    };
+    let hdr_base = card.y + SLASH_PAD + 15.0;
+    frame.text_line(
+        hdr_font,
+        (card.x + SLASH_PAD + 6.0, hdr_base),
+        &hdr_text,
+        TextDirection::Ltr,
+        theme.accent,
+        clip,
+    );
+    let hint = "↑↓ Enter";
+    let hw = frame.measure_line(hint_font, hint, TextDirection::Ltr);
+    frame.text_line(
+        hint_font,
+        (card.x + card.w - SLASH_PAD - 6.0 - hw, hdr_base),
+        hint,
+        TextDirection::Ltr,
+        theme.muted_foreground.alpha(0.75),
+        clip,
+    );
+    frame.rect(
+        Rect::new(
+            card.x + SLASH_PAD,
+            card.y + SLASH_PAD + SLASH_HEADER_H - 4.0,
+            card.w - SLASH_PAD * 2.0,
+            1.0,
+        ),
+        theme.border.alpha(0.7),
+    );
+
+    if slash.empty {
+        let ef = Font::ui(12.5);
+        let msg = "无匹配命令";
+        let mw = frame.measure_line(ef, msg, TextDirection::Ltr);
+        frame.text_line(
+            ef,
+            (card.x + (card.w - mw) * 0.5, card.y + SLASH_PAD + SLASH_HEADER_H + 19.0),
+            msg,
+            TextDirection::Ltr,
+            theme.muted_foreground,
+            clip,
+        );
+        return;
+    }
+
+    let badge_font = Font::mono(10.5).weight(FontWeight::SEMIBOLD);
+    let label_font = Font::ui(12.5).weight(FontWeight::MEDIUM);
+    let key_font = Font::mono(10.5);
+
+    for item in &slash.items {
+        let r = Rect::new(ox + item.rect.x, oy + item.rect.y, item.rect.w, item.rect.h);
+        let is_sel = item.abs_idx == selected_idx;
+        if is_sel {
+            frame.rounded(
+                r,
+                5.0,
+                theme.accent.alpha(if dark { 0.24 } else { 0.13 }),
+            );
+        }
+
+        let badge = Rect::new(r.x + 5.0, r.y + (r.h - 20.0) * 0.5, 24.0, 20.0);
+        frame.rounded(
+            badge,
+            4.0,
+            if is_sel {
+                theme.accent.alpha(if dark { 0.35 } else { 0.18 })
+            } else {
+                theme.muted.alpha(if dark { 0.9 } else { 0.85 })
+            },
+        );
+        let icon = slash_cmd_icon(item.cmd);
+        let iw = frame.measure_line(badge_font, icon, TextDirection::Ltr);
+        frame.text_line(
+            badge_font,
+            (badge.x + (badge.w - iw) * 0.5, badge.y + 14.0),
+            icon,
+            TextDirection::Ltr,
+            if is_sel {
+                theme.accent
+            } else {
+                theme.foreground.alpha(0.85)
+            },
+            clip,
+        );
+
+        let text_base = r.y + r.h * 0.5 + 4.5;
+        frame.text_line(
+            label_font,
+            (badge.x + badge.w + 8.0, text_base),
+            item.label,
+            TextDirection::Ltr,
+            if is_sel {
+                theme.foreground
+            } else {
+                theme.foreground.alpha(0.92)
+            },
+            clip,
+        );
+
+        if !item.shortcut.is_empty() {
+            let sw = frame.measure_line(key_font, item.shortcut, TextDirection::Ltr);
+            frame.text_line(
+                key_font,
+                (r.x + r.w - 6.0 - sw, text_base - 0.5),
+                item.shortcut,
+                TextDirection::Ltr,
+                theme.muted_foreground.alpha(0.8),
+                clip,
+            );
+        }
+    }
+
+    // Mini scroll indicator when list overflows SLASH_MAX_VISIBLE
+    if slash.total_count > SLASH_MAX_VISIBLE {
+        let track_x = card.x + card.w - 5.0;
+        let track_y = card.y + SLASH_PAD + SLASH_HEADER_H;
+        let track_h = SLASH_MAX_VISIBLE as f32 * SLASH_ROW_H - 4.0;
+        let thumb_h = (track_h * SLASH_MAX_VISIBLE as f32 / slash.total_count as f32).max(20.0);
+        let max_scroll = (slash.total_count - SLASH_MAX_VISIBLE).max(1) as f32;
+        let thumb_y = track_y + (track_h - thumb_h) * (slash.scroll_top as f32 / max_scroll);
+        frame.rounded(
+            Rect::new(track_x, thumb_y, 3.0, thumb_h),
+            1.5,
+            theme.muted_foreground.alpha(0.45),
+        );
+    }
+}
+
+fn paint_wikilink_overlay(
+    frame: &mut Frame<'_>,
+    clip: Rect,
+    ox: f32,
+    oy: f32,
+    theme: &Theme,
+    dark: bool,
+    wl: &WikiLinkOverlayGeom,
+    selected_idx: usize,
+) {
+    let card = Rect::new(ox + wl.card.x, oy + wl.card.y, wl.card.w, wl.card.h);
+    paint_float_card(frame, card, 8.0, theme, dark);
+
+    let hdr_font = Font::ui(11.5).weight(FontWeight::SEMIBOLD);
+    let hdr_text = if wl.query.is_empty() {
+        "[[ 链接到笔记".to_string()
+    } else {
+        format!("[[{}]]", wl.query)
+    };
+    frame.text_line(
+        hdr_font,
+        (card.x + SLASH_PAD + 6.0, card.y + SLASH_PAD + 15.0),
+        &hdr_text,
+        TextDirection::Ltr,
+        theme.accent,
+        clip,
+    );
+    frame.rect(
+        Rect::new(card.x + 8.0, card.y + SLASH_PAD + SLASH_HEADER_H - 3.0, card.w - 16.0, 1.0),
+        theme.border.alpha(0.75),
+    );
+
+    let row_font = Font::ui(12.5).weight(FontWeight::MEDIUM);
+    for it in &wl.items {
+        let r = Rect::new(ox + it.rect.x, oy + it.rect.y, it.rect.w, it.rect.h);
+        let active = it.abs_idx == selected_idx;
+        if active {
+            frame.rounded(r, 5.0, theme.accent.alpha(if dark { 0.28 } else { 0.14 }));
+        }
+        let fg = if it.is_create || active {
+            theme.accent
+        } else {
+            theme.foreground
+        };
+        let label = if it.label.chars().count() > 24 {
+            format!("{}…", it.label.chars().take(23).collect::<String>())
+        } else {
+            it.label.clone()
+        };
+        frame.text_line(
+            row_font,
+            (r.x + 8.0, r.y + r.h * 0.5 + 4.5),
+            &label,
+            TextDirection::Ltr,
+            fg,
+            clip,
+        );
+    }
+    let _ = wl.total_count;
+    let _ = wl.scroll_top;
+}
+
+fn paint_block_menu_overlay(
+    frame: &mut Frame<'_>,
+    clip: Rect,
+    ox: f32,
+    oy: f32,
+    theme: &Theme,
+    dark: bool,
+    menu: &BlockMenuGeom,
+    hovered_idx: Option<usize>,
+) {
+    let card = Rect::new(ox + menu.card.x, oy + menu.card.y, menu.card.w, menu.card.h);
+    paint_float_card(frame, card, 8.0, theme, dark);
+
+    for dy in &menu.dividers_y {
+        frame.rect(
+            Rect::new(card.x + 8.0, oy + dy, card.w - 16.0, 1.0),
+            theme.border.alpha(0.75),
+        );
+    }
+
+    let grid_font = Font::ui(12.0).weight(FontWeight::MEDIUM);
+    let row_font = Font::ui(12.5).weight(FontWeight::MEDIUM);
+
+    for (idx, btn) in menu.buttons.iter().enumerate() {
+        let r = Rect::new(ox + btn.rect.x, oy + btn.rect.y, btn.rect.w, btn.rect.h);
+        let is_hover = hovered_idx == Some(idx);
+        if btn.is_grid {
+            let bg = if let Some(sw) = btn.swatch_bg
+                && let Some(c) = map_block_bg(sw, dark)
+            {
+                c
+            } else if is_hover {
+                theme.accent.alpha(if dark { 0.28 } else { 0.14 })
+            } else {
+                theme.muted.alpha(if dark { 0.75 } else { 0.85 })
+            };
+            frame.rounded(r, 5.0, bg);
+            if btn.swatch_bg.is_some() {
+                frame.stroke_rounded(
+                    r,
+                    5.0,
+                    StrokeStyle::new(if is_hover { 1.5 } else { 1.0 }),
+                    if is_hover { theme.accent } else { theme.border },
+                    clip,
+                );
+            }
+            let lw = frame.measure_line(grid_font, btn.label, TextDirection::Ltr);
+            frame.text_line(
+                grid_font,
+                (r.x + (r.w - lw) * 0.5, r.y + r.h * 0.5 + 4.0),
+                btn.label,
+                TextDirection::Ltr,
+                if is_hover {
+                    theme.accent
+                } else {
+                    theme.foreground
+                },
+                clip,
+            );
+        } else {
+            if is_hover {
+                frame.rounded(
+                    r,
+                    5.0,
+                    if btn.is_danger {
+                        theme.danger.alpha(if dark { 0.24 } else { 0.12 })
+                    } else {
+                        theme.accent.alpha(if dark { 0.22 } else { 0.12 })
+                    },
+                );
+            }
+            let fg = if btn.is_danger {
+                theme.danger
+            } else {
+                theme.foreground
+            };
+            frame.text_line(
+                row_font,
+                (r.x + 8.0, r.y + r.h * 0.5 + 4.5),
+                btn.label,
+                TextDirection::Ltr,
+                fg,
+                clip,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_selection_bubble(
+    frame: &mut Frame<'_>,
+    clip: Rect,
+    ox: f32,
+    oy: f32,
+    theme: &Theme,
+    dark: bool,
+    bubble: &BubbleGeom,
+    marks: &Marks,
+    is_todo: bool,
+    hovered_idx: Option<usize>,
+) {
+    let card = Rect::new(ox + bubble.card.x, oy + bubble.card.y, bubble.card.w, bubble.card.h);
+    paint_float_card(frame, card, 7.0, theme, dark);
+
+    let font = Font::ui(12.0).weight(FontWeight::SEMIBOLD);
+    for (idx, btn) in bubble.buttons.iter().enumerate() {
+        let r = Rect::new(ox + btn.rect.x, oy + btn.rect.y, btn.rect.w, btn.rect.h);
+        let active = match btn.action {
+            BubbleAction::Bold => marks.bold,
+            BubbleAction::Italic => marks.italic,
+            BubbleAction::Underline => marks.underline,
+            BubbleAction::Strike => marks.strike,
+            BubbleAction::Code => marks.code,
+            BubbleAction::Todo => is_todo,
+            BubbleAction::Clear | BubbleAction::BgColor(_) | BubbleAction::TextColor(_) => false,
+        };
+        let is_hover = hovered_idx == Some(idx);
+        if let Some((pname, is_bg)) = btn.swatch_kind {
+            if is_bg && let Some(c) = map_inline_bg(pname, dark) {
+                frame.rounded(r, 5.0, c);
+            } else if is_hover {
+                frame.rounded(r, 5.0, theme.muted);
+            }
+            if is_hover {
+                frame.stroke_rounded(r, 5.0, StrokeStyle::new(1.0), theme.accent, clip);
+            }
+        } else if active || is_hover {
+            frame.rounded(
+                r,
+                5.0,
+                if active {
+                    theme.accent
+                } else {
+                    theme.muted
+                },
+            );
+        }
+        let fg = if active {
+            Color::hex(0xFFFFFF)
+        } else if let Some((pname, false)) = btn.swatch_kind
+            && let Some(c) = map_text_color(pname, dark)
+        {
+            c
+        } else {
+            theme.foreground
+        };
+        let lw = frame.measure_line(font, btn.label, TextDirection::Ltr);
+        frame.text_line(
+            font,
+            (r.x + (r.w - lw) * 0.5, r.y + r.h * 0.5 + 4.0),
+            btn.label,
+            TextDirection::Ltr,
+            fg,
+            clip,
+        );
     }
 }
 
@@ -1603,6 +3634,8 @@ struct LayoutCtx<'a> {
     lines: Vec<VisualLine>,
     decors: Vec<DrawDecor>,
     cells: Vec<CellHit>,
+    images: Vec<ImageHit>,
+    wikilinks: Vec<WikiLinkHit>,
 }
 
 fn build_layout(
@@ -1612,8 +3645,8 @@ fn build_layout(
     image_cache: &mut ImageCache,
 ) -> VisualLayout {
     let width = canvas_w.max(120.0);
-    let content_x = GUTTER_W;
-    let content_w = (width - GUTTER_W - PAD_RIGHT).max(80.0);
+    let content_x = GUTTER_W + 10.0;
+    let content_w = (width - content_x - PAD_RIGHT).max(80.0);
 
     let mut ctx = LayoutCtx {
         session,
@@ -1622,13 +3655,90 @@ fn build_layout(
         lines: Vec::new(),
         decors: Vec::new(),
         cells: Vec::new(),
+        images: Vec::new(),
+        wikilinks: Vec::new(),
     };
 
     let doc_blocks = &session.doc().blocks;
     let mut y = PAD_TOP;
-    for (idx, blk) in doc_blocks.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < doc_blocks.len() {
+        let blk = &doc_blocks[idx];
         y = ctx.layout_block(frame, doc_blocks, idx, blk, content_x, content_w, y, 0, false);
+        // 标题折叠：跳过后续直到同级或更高级标题
+        if let BlockKind::Heading { level, .. } = blk.kind
+            && blk.folded
+        {
+            let mut hidden = 0usize;
+            let mut j = idx + 1;
+            while j < doc_blocks.len() {
+                if let BlockKind::Heading { level: nl, .. } = doc_blocks[j].kind
+                    && nl <= level
+                {
+                    break;
+                }
+                hidden += 1;
+                j += 1;
+            }
+            if hidden > 0 {
+                let badge_w = 88.0;
+                let badge_r = Rect::new(content_x, y, badge_w, 20.0);
+                ctx.decors.push(DrawDecor::FoldBadge {
+                    block_id: blk.id,
+                    rect: badge_r,
+                    label: format!("… 已折叠 {hidden} 块"),
+                });
+                y += 24.0;
+                idx = j;
+                y += BLOCK_GAP;
+                continue;
+            }
+        }
         y += BLOCK_GAP;
+        idx += 1;
+    }
+
+    // 扫描所有非代码视觉行中的 `[[target]]` / `[[target|alias]]` 以支持高亮与点击跳转
+    for line in &ctx.lines {
+        if session
+            .core()
+            .is_code(line.block_id)
+        {
+            continue;
+        }
+        let mut combined = String::new();
+        let mut seg_start_byte = None;
+        for seg in &line.segments {
+            if seg_start_byte.is_none() {
+                seg_start_byte = Some(seg.byte_start);
+            }
+            combined.push_str(&seg.text);
+        }
+        let Some(base_b) = seg_start_byte else {
+            continue;
+        };
+        let mut cursor = 0usize;
+        while let Some(rel_open) = combined[cursor..].find("[[") {
+            let open_i = cursor + rel_open;
+            let after = &combined[open_i + 2..];
+            let Some(rel_close) = after.find("]]") else {
+                break;
+            };
+            let close_i = open_i + 2 + rel_close + 2;
+            let inner = &after[..rel_close];
+            let target = inner.split('|').next().unwrap_or(inner).trim();
+            if !target.is_empty() && !target.contains('\n') {
+                let x0 = line.x_for_offset(base_b + open_i);
+                let x1 = line.x_for_offset(base_b + close_i);
+                if x1 > x0 + 2.0 {
+                    ctx.wikilinks.push(WikiLinkHit {
+                        rect: Rect::new(x0, line.y + 1.0, x1 - x0, line.h - 2.0),
+                        target: target.to_string(),
+                    });
+                }
+            }
+            cursor = close_i;
+        }
     }
 
     let show_empty_placeholder = matches!(
@@ -1647,6 +3757,8 @@ fn build_layout(
         lines: ctx.lines,
         decors: ctx.decors,
         cells: ctx.cells,
+        images: ctx.images,
+        wikilinks: ctx.wikilinks,
         show_empty_placeholder,
         placeholder_pos,
     }
@@ -1669,8 +3781,17 @@ impl<'a> LayoutCtx<'a> {
         let start_y = y;
         let anchor_id = self.session.anchor_of(blk.id).map(str::to_string);
         let plain_text = blk.text.plain_text();
-        let gutter_rect = Rect::new(6.0, y, 20.0, 22.0);
+        let gutter_rect = Rect::new(4.0, y, 18.0, 22.0);
         let mut fallback_offset = 0;
+        let bg_tint_slot = blk.bg.as_ref().map(|c| {
+            let slot = self.decors.len();
+            self.decors.push(DrawDecor::BlockBgTint {
+                rect: Rect::default(),
+                color_name: c.0.clone(),
+            });
+            (slot, c.0.clone())
+        });
+        let bg_start_y = y;
 
         match &blk.kind {
             BlockKind::Heading { level, .. } => {
@@ -1684,7 +3805,8 @@ impl<'a> LayoutCtx<'a> {
                     y += space_top;
                 }
                 let base_font = Font::ui(font_size).weight(weight);
-                let h_gutter = Rect::new(6.0, y + (line_h - 22.0) * 0.5, 20.0, 22.0);
+                let h_gutter = Rect::new(4.0, y + (line_h - 22.0) * 0.5, 18.0, 22.0);
+                let h_fold = Rect::new(23.0, y + (line_h - 22.0) * 0.5, 14.0, 22.0);
                 let lines = wrap_rich_text(
                     frame,
                     blk.id,
@@ -1716,6 +3838,8 @@ impl<'a> LayoutCtx<'a> {
                     y: start_y,
                     h: (y - start_y).max(line_h),
                     gutter_rect: h_gutter,
+                    fold_rect: Some(h_fold),
+                    is_folded: blk.folded,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -1761,6 +3885,8 @@ impl<'a> LayoutCtx<'a> {
                     y: start_y,
                     h: (y - start_y).max(22.0),
                     gutter_rect,
+                    fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
+                    is_folded: blk.folded,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -1811,6 +3937,8 @@ impl<'a> LayoutCtx<'a> {
                     y: start_y,
                     h: (y - start_y).max(line_h),
                     gutter_rect,
+                    fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
+                    is_folded: blk.folded,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -1854,6 +3982,8 @@ impl<'a> LayoutCtx<'a> {
                     y: start_y,
                     h: (y - start_y).max(line_h),
                     gutter_rect,
+                    fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
+                    is_folded: blk.folded,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -1909,6 +4039,8 @@ impl<'a> LayoutCtx<'a> {
                     y: start_y,
                     h: (y - start_y).max(line_h),
                     gutter_rect,
+                    fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
+                    is_folded: blk.folded,
                     plain_text,
                     anchor_id,
                     checkbox_rect: Some(cb),
@@ -1931,6 +4063,8 @@ impl<'a> LayoutCtx<'a> {
                     y: start_y,
                     h: 36.0,
                     gutter_rect,
+                    fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
+                    is_folded: blk.folded,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -1979,6 +4113,12 @@ impl<'a> LayoutCtx<'a> {
                     bar_rect: Rect::new(x + 2.0, start_y + 4.0, 3.0, (h - 8.0).max(28.0)),
                 };
                 self.blocks[bh_slot].h = h;
+                if let Some((slot, col)) = bg_tint_slot {
+                    self.decors[slot] = DrawDecor::BlockBgTint {
+                        rect: Rect::new(x - 4.0, bg_start_y - 2.0, avail_w + 8.0, (start_y + h - bg_start_y + 4.0).max(24.0)),
+                        color_name: col,
+                    };
+                }
                 return start_y + h;
             }
             BlockKind::Callout {
@@ -2005,6 +4145,8 @@ impl<'a> LayoutCtx<'a> {
                     y: start_y,
                     h: 42.0,
                     gutter_rect,
+                    fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
+                    is_folded: blk.folded,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -2057,47 +4199,85 @@ impl<'a> LayoutCtx<'a> {
                     border_name: border.as_ref().map(|c| c.0.clone()),
                 };
                 self.blocks[bh_slot].h = h;
+                if let Some((slot, col)) = bg_tint_slot {
+                    self.decors[slot] = DrawDecor::BlockBgTint {
+                        rect: Rect::new(x - 4.0, bg_start_y - 2.0, avail_w + 8.0, (start_y + h - bg_start_y + 4.0).max(24.0)),
+                        color_name: col,
+                    };
+                }
                 return start_y + h;
             }
             BlockKind::Code { lang, .. } => {
-                let top_pad = if lang.is_empty() { 10.0 } else { 26.0 };
-                let bot_pad = 10.0;
-                let side_pad = 12.0;
-                let code_lines = wrap_rich_text(
-                    frame,
-                    blk.id,
-                    &blk.text,
-                    0,
-                    x + side_pad,
-                    y + top_pad,
-                    (avail_w - side_pad * 2.0).max(60.0),
-                    Font::mono(13.0),
-                    20.0,
-                    false,
-                    false,
-                    false,
-                );
-                let inner_end = code_lines
-                    .last()
-                    .map_or(y + top_pad + 20.0, |l| l.y + l.h);
-                self.lines.extend(code_lines);
-                let card_h = (inner_end + bot_pad - start_y).max(40.0);
-                self.decors.push(DrawDecor::CodeCard {
-                    rect: Rect::new(x, start_y, avail_w, card_h),
-                    lang: lang.clone(),
-                });
-                y = start_y + card_h;
-                self.blocks.push(BlockHit {
-                    block_id: blk.id,
-                    y: start_y,
-                    h: card_h,
-                    gutter_rect,
-                    plain_text,
-                    anchor_id,
-                    checkbox_rect: None,
-                    timer_rect: None,
-                    fallback_offset: 0,
-                });
+                let c_fold = Rect::new(23.0, y + 4.0, 14.0, 22.0);
+                if blk.folded {
+                    let card_h = 34.0;
+                    let line_cnt = blk.text.text.lines().count().max(1);
+                    let lbl = if lang.is_empty() {
+                        format!("代码块 · 已折叠 {line_cnt} 行")
+                    } else {
+                        format!("{lang} · 已折叠 {line_cnt} 行")
+                    };
+                    self.decors.push(DrawDecor::FoldBadge {
+                        block_id: blk.id,
+                        rect: Rect::new(x, y + 4.0, avail_w.min(220.0), 24.0),
+                        label: lbl,
+                    });
+                    y = start_y + card_h;
+                    self.blocks.push(BlockHit {
+                        block_id: blk.id,
+                        y: start_y,
+                        h: card_h,
+                        gutter_rect,
+                        fold_rect: Some(c_fold),
+                        is_folded: true,
+                        plain_text,
+                        anchor_id,
+                        checkbox_rect: None,
+                        timer_rect: None,
+                        fallback_offset: 0,
+                    });
+                } else {
+                    let top_pad = if lang.is_empty() { 10.0 } else { 26.0 };
+                    let bot_pad = 10.0;
+                    let side_pad = 12.0;
+                    let code_lines = wrap_rich_text(
+                        frame,
+                        blk.id,
+                        &blk.text,
+                        0,
+                        x + side_pad,
+                        y + top_pad,
+                        (avail_w - side_pad * 2.0).max(60.0),
+                        Font::mono(13.0),
+                        20.0,
+                        false,
+                        false,
+                        false,
+                    );
+                    let inner_end = code_lines
+                        .last()
+                        .map_or(y + top_pad + 20.0, |l| l.y + l.h);
+                    self.lines.extend(code_lines);
+                    let card_h = (inner_end + bot_pad - start_y).max(40.0);
+                    self.decors.push(DrawDecor::CodeCard {
+                        rect: Rect::new(x, start_y, avail_w, card_h),
+                        lang: lang.clone(),
+                    });
+                    y = start_y + card_h;
+                    self.blocks.push(BlockHit {
+                        block_id: blk.id,
+                        y: start_y,
+                        h: card_h,
+                        gutter_rect,
+                        fold_rect: Some(c_fold),
+                        is_folded: false,
+                        plain_text,
+                        anchor_id,
+                        checkbox_rect: None,
+                        timer_rect: None,
+                        fallback_offset: 0,
+                    });
+                }
             }
             BlockKind::Divider => {
                 let h = 18.0;
@@ -2111,7 +4291,9 @@ impl<'a> LayoutCtx<'a> {
                     block_id: blk.id,
                     y: start_y,
                     h,
-                    gutter_rect: Rect::new(6.0, start_y, 20.0, h),
+                    gutter_rect: Rect::new(4.0, start_y, 18.0, h),
+                    fold_rect: None,
+                    is_folded: false,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -2126,6 +4308,8 @@ impl<'a> LayoutCtx<'a> {
                     y: start_y,
                     h: (y - start_y).max(32.0),
                     gutter_rect,
+                    fold_rect: (!blk.children.is_empty()).then(|| Rect::new(23.0, start_y, 14.0, 22.0)),
+                    is_folded: blk.folded,
                     plain_text,
                     anchor_id,
                     checkbox_rect: None,
@@ -2137,29 +4321,48 @@ impl<'a> LayoutCtx<'a> {
                 src,
                 caption,
                 width,
-                height,
                 ..
             } => {
                 let natural = self.image_cache.get_or_load(src);
+                let max_w = avail_w.max(MIN_IMG_WIDTH);
                 let (box_rect, img_rect) = if let Some((iw, ih)) = natural {
-                    let mut tw = width.unwrap_or(iw as f32).max(16.0);
-                    let mut th = height.unwrap_or(ih as f32).max(16.0);
-                    let max_w = avail_w.max(60.0);
-                    let scale_w = if tw > max_w { max_w / tw } else { 1.0 };
-                    let scale_h = if th > MAX_IMG_HEIGHT {
-                        MAX_IMG_HEIGHT / th
+                    let aspect = ih.max(1) as f32 / iw.max(1) as f32;
+                    let (mut tw, mut th) = if let Some(w) = width {
+                        let cw = w.clamp(MIN_IMG_WIDTH, max_w);
+                        (cw, (cw * aspect).max(24.0))
                     } else {
-                        1.0
+                        let cw = (iw as f32).clamp(MIN_IMG_WIDTH, max_w);
+                        (cw, (cw * aspect).max(24.0))
                     };
-                    let s = scale_w.min(scale_h);
-                    tw *= s;
-                    th *= s;
+                    let max_h = if width.is_some() {
+                        MAX_IMG_RESIZED_HEIGHT
+                    } else {
+                        MAX_IMG_DEFAULT_HEIGHT
+                    };
+                    if th > max_h {
+                        let s = max_h / th;
+                        tw = (tw * s).max(MIN_IMG_WIDTH);
+                        th = max_h;
+                    }
                     let r = Rect::new(x, y + 2.0, tw, th);
                     (r, Some(r))
                 } else {
-                    let ph = Rect::new(x, y + 2.0, avail_w.min(460.0).max(160.0), 72.0);
+                    let pw = width
+                        .unwrap_or_else(|| avail_w.min(460.0))
+                        .clamp(120.0, avail_w.max(120.0));
+                    let ph = Rect::new(x, y + 2.0, pw, 72.0);
                     (ph, None)
                 };
+                let hh = 34.0_f32.min((box_rect.h - 8.0).max(16.0));
+                let hy = box_rect.y + (box_rect.h - hh) * 0.5;
+                self.images.push(ImageHit {
+                    block_id: blk.id,
+                    box_rect,
+                    avail_w: max_w,
+                    left_handle: Rect::new(box_rect.x - 4.0, hy, 12.0, hh),
+                    right_handle: Rect::new(box_rect.right() - 8.0, hy, 12.0, hh),
+                    corner_handle: Rect::new(box_rect.right() - 8.0, box_rect.bottom() - 8.0, 12.0, 12.0),
+                });
                 y = box_rect.bottom() + 4.0;
                 let (caption_x, caption_baseline) = if let Some(cap) = caption
                     && !cap.is_empty()
@@ -2184,6 +4387,8 @@ impl<'a> LayoutCtx<'a> {
                     y: start_y,
                     h: (y - start_y).max(40.0),
                     gutter_rect,
+                    fold_rect: None,
+                    is_folded: false,
                     plain_text: caption.clone().unwrap_or_default(),
                     anchor_id,
                     checkbox_rect: None,
@@ -2233,6 +4438,8 @@ impl<'a> LayoutCtx<'a> {
                     y: start_y,
                     h: 34.0,
                     gutter_rect,
+                    fold_rect: None,
+                    is_folded: false,
                     plain_text: label.to_string(),
                     anchor_id,
                     checkbox_rect: None,
@@ -2243,7 +4450,15 @@ impl<'a> LayoutCtx<'a> {
         }
 
         // 递归渲染嵌套子块（缩进列表、标题折叠子树等）
-        if !blk.folded && !blk.children.is_empty() {
+        if blk.folded && !blk.children.is_empty() {
+            let cnt = blk.children.len();
+            self.decors.push(DrawDecor::FoldBadge {
+                block_id: blk.id,
+                rect: Rect::new(x + INDENT_STEP, y + 2.0, 92.0, 20.0),
+                label: format!("… 已折叠 {cnt} 项"),
+            });
+            y += 24.0;
+        } else if !blk.children.is_empty() {
             let child_depth = if blk.kind.is_list() {
                 list_depth + 1
             } else {
@@ -2265,6 +4480,13 @@ impl<'a> LayoutCtx<'a> {
                     muted,
                 );
             }
+        }
+
+        if let Some((slot, col)) = bg_tint_slot {
+            self.decors[slot] = DrawDecor::BlockBgTint {
+                rect: Rect::new(x - 4.0, bg_start_y - 2.0, avail_w + 8.0, (y - bg_start_y + 4.0).max(24.0)),
+                color_name: col,
+            };
         }
 
         y

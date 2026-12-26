@@ -99,23 +99,68 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
     } else if data.list.is_empty() {
         list_items.push_str("<p class=\"muted\">暂无笔记，先新建一条吧</p>");
     } else {
+        // 按 parent_note_id 构造无环文件夹树顺序（孤儿自动提升至根，文件夹优先）
+        let by_id: HashMap<Uuid, &notes::Model> = data.list.iter().map(|n| (n.id, n)).collect();
+        let mut children: HashMap<Option<Uuid>, Vec<&notes::Model>> = HashMap::new();
         for n in &data.list {
-            let active = data
-                .selected
-                .as_ref()
-                .is_some_and(|s| s.id == n.id);
-            let vis = if n.visibility == "org" {
-                badge("组织", "info").0
-            } else {
-                badge("私密", "default").0
-            };
-            list_items.push_str(&format!(
-                "<div class=\"item-row{cls}\"><div class=\"item-main\"><div class=\"item-title\"><a href=\"/web/notes?selected={id}\">{title}</a></div><div class=\"item-meta\">{vis}</div></div></div>",
-                cls = if active { " inbox" } else { "" },
-                id = esc(&n.id.to_string()),
-                title = esc(&n.title),
-            ));
+            let key = n.parent_note_id.filter(|pid| by_id.contains_key(pid));
+            children.entry(key).or_default().push(n);
         }
+        for kids in children.values_mut() {
+            kids.sort_by(|a, b| {
+                let fa = a.format == "folder";
+                let fb = b.format == "folder";
+                match (fa, fb) {
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (true, true) => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+                    (false, false) => b.pinned.cmp(&a.pinned),
+                }
+            });
+        }
+        fn push_tree(
+            parent: Option<Uuid>,
+            depth: usize,
+            children: &HashMap<Option<Uuid>, Vec<&notes::Model>>,
+            visited: &mut std::collections::HashSet<Uuid>,
+            selected_id: Option<Uuid>,
+            out: &mut String,
+        ) {
+            let Some(kids) = children.get(&parent) else {
+                return;
+            };
+            for n in kids {
+                if !visited.insert(n.id) {
+                    continue;
+                }
+                let is_folder = n.format == "folder";
+                let active = selected_id == Some(n.id);
+                let pad_px = (depth.min(8)) * 14;
+                if is_folder {
+                    out.push_str(&format!(
+                        "<div class=\"item-row note-tree-folder\" style=\"padding-left:{pad_px}px\"><div class=\"item-main\"><div class=\"item-title\">📁 {title}</div><div class=\"item-meta\">{b}</div></div></div>",
+                        title = esc(&n.title),
+                        b = badge("文件夹", "default").0,
+                    ));
+                } else {
+                    let vis = if n.visibility == "org" {
+                        badge("组织", "info").0
+                    } else {
+                        badge("私密", "default").0
+                    };
+                    out.push_str(&format!(
+                        "<div class=\"item-row{cls}\" style=\"padding-left:{pad_px}px\"><div class=\"item-main\"><div class=\"item-title\"><a href=\"/web/notes?selected={id}\">{title}</a></div><div class=\"item-meta\">{vis}</div></div></div>",
+                        cls = if active { " inbox" } else { "" },
+                        id = esc(&n.id.to_string()),
+                        title = esc(&n.title),
+                    ));
+                }
+                push_tree(Some(n.id), depth + 1, children, visited, selected_id, out);
+            }
+        }
+        let mut visited = std::collections::HashSet::new();
+        let selected_id = data.selected.as_ref().map(|s| s.id);
+        push_tree(None, 0, &children, &mut visited, selected_id, &mut list_items);
     }
 
     let sidebar = format!(
@@ -252,6 +297,13 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
         };
 
         let d13_refs_json = json_for_script_tag(&serde_json::Value::Object(d13_refs_map));
+        let note_titles_json = json_for_script_tag(&serde_json::Value::Array(
+            data.list
+                .iter()
+                .filter(|n| n.format != "folder")
+                .map(|n| serde_json::Value::String(n.title.clone()))
+                .collect(),
+        ));
         let checked = if note.auto_extract_tasks { "checked" } else { "" };
         format!(
             r#"<div class="stack-sm">
@@ -318,9 +370,12 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
       <div id="sjgl-wysiwyg-canvas" class="wysiwyg-canvas" aria-label="所见即所得笔记编辑器"></div>
       <div id="sjgl-wysiwyg-bubble" class="wysiwyg-bubble hidden"></div>
       <div id="sjgl-wysiwyg-slash" class="wysiwyg-slash hidden"></div>
+      <div id="sjgl-wysiwyg-wikilink" class="wysiwyg-slash hidden"></div>
       <div id="sjgl-wysiwyg-block-menu" class="wysiwyg-block-menu hidden"></div>
+      <div id="sjgl-wysiwyg-status" class="wysiwyg-status-bar">字数 0 · 块 0 · 快捷：/ 命令 · [[ 双链 · Ctrl+1/2/3/0</div>
     </div>
     <script type="application/json" id="sjgl-d13-refs">{d13_refs_json}</script>
+    <script type="application/json" id="sjgl-note-titles">{note_titles_json}</script>
     <div class="notes-split wysiwyg-source-pane">
       <form id="sjgl-note-save-form" method="post" action="/web/notes/{nid}/save" class="stack-sm">
         <input type="text" name="title" value="{title}" required>

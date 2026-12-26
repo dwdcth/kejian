@@ -237,3 +237,330 @@ fn keyboard_shortcuts_and_slash_nav_via_offscreen() {
     ctx.frame(&mut target, &mut app);
     assert!(app.canvas.to_markdown().contains("第一行"));
 }
+
+fn save_offscreen_png(snapshot: &cpui::Snapshot, path: &std::path::Path) {
+    let mut rgba = Vec::with_capacity(snapshot.pixels.len() * 4);
+    for &px in &snapshot.pixels {
+        rgba.push(((px >> 16) & 0xff) as u8);
+        rgba.push(((px >> 8) & 0xff) as u8);
+        rgba.push((px & 0xff) as u8);
+        rgba.push(255);
+    }
+    image::save_buffer(
+        path,
+        &rgba,
+        snapshot.width,
+        snapshot.height,
+        image::ColorType::Rgba8,
+    )
+    .expect("save slash preview PNG");
+}
+
+#[test]
+fn slash_dropdown_renders_anchored_below_caret_and_flips_near_bottom() {
+    let shot_dir = std::env::var_os("SJGL_SLASH_SHOT_DIR").map(|d| {
+        let p = std::path::PathBuf::from(d);
+        std::fs::create_dir_all(&p).expect("create SJGL_SLASH_SHOT_DIR");
+        p
+    });
+
+    // 1. 光标靠上：`/` 下拉菜单应出现在光标下方（浅色 + 深色渲染校验）
+    for (dark, slug) in [(false, "light"), (true, "dark")] {
+        let mut app = HarnessApp::new("# 新笔记 1\n\n- [ ] 待办事项 +项目 30m\n\n正文草稿", dark);
+        app.canvas.set_visible_viewport(0.0, 500.0);
+        let mut target = Offscreen::new(820.0, 500.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(app.theme);
+        ctx.frame(&mut target, &mut app);
+
+        // 点击第 3 段行尾并回车新建空白段落，再输入 `/`
+        ctx.input.pointer = Some((360.0, 112.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input.text.push('/');
+        ctx.frame(&mut target, &mut app);
+        app.rev = app.rev.wrapping_add(1);
+        ctx.frame(&mut target, &mut app);
+
+        assert!(app.canvas.slash_menu_visible());
+        let card = app.canvas.slash_overlay_card().expect("slash card geom");
+        assert!(
+            card.y >= 112.0 && card.y + card.h <= 500.0,
+            "expected dropdown below top caret within viewport, got {card:?}"
+        );
+        assert!(card.w >= 240.0 && card.h >= 200.0, "unexpected dropdown size: {card:?}");
+
+        if let Some(ref dir) = shot_dir {
+            save_offscreen_png(
+                target.snapshot(),
+                &dir.join(format!("slash_below_{slug}.png")),
+            );
+        }
+
+        // 点击第 3 项（二级标题）应立即应用并收起下拉菜单
+        let item_r = app.canvas.slash_overlay_item_rect(2).expect("item 2 rect");
+        ctx.input.pointer = Some((item_r.x + item_r.w * 0.5, item_r.y + item_r.h * 0.5));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+
+        assert!(!app.canvas.slash_menu_visible());
+        ctx.input.text.push_str("新标题");
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.canvas.to_markdown().contains("## 新标题"),
+            "clicking H2 should transform block: {}",
+            app.canvas.to_markdown()
+        );
+    }
+
+    // 2. 光标靠近可视区域底部：`/` 下拉菜单应自动向上翻转且不超出可视区域
+    let mut bottom_app = HarnessApp::new(
+        "# 新笔记 1\n\n- [ ] 待办事项 +项目 30m\n\n## 黄\n\n## ads\n\n第一段文字\n\n第二段文字\n\n第三段文字\n\n第四段文字",
+        false,
+    );
+    bottom_app.canvas.set_visible_viewport(0.0, 500.0);
+    let mut target = Offscreen::new(820.0, 500.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(bottom_app.theme);
+    ctx.frame(&mut target, &mut bottom_app);
+
+    let last_y = bottom_app.canvas.content_height() - 40.0;
+    ctx.input.pointer = Some((360.0, last_y.min(460.0)));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut bottom_app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut bottom_app);
+
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut bottom_app);
+
+    ctx.input.text.push('/');
+    ctx.frame(&mut target, &mut bottom_app);
+    bottom_app.rev = bottom_app.rev.wrapping_add(1);
+    ctx.frame(&mut target, &mut bottom_app);
+
+    assert!(bottom_app.canvas.slash_menu_visible());
+    let flip_card = bottom_app.canvas.slash_overlay_card().expect("flipped card");
+    assert!(
+        flip_card.y >= 4.0 && flip_card.y + flip_card.h <= 500.0,
+        "flipped dropdown must stay inside viewport: {flip_card:?}"
+    );
+    assert!(
+        flip_card.y < 300.0,
+        "expected dropdown to flip above near-bottom caret, got {flip_card:?}"
+    );
+
+    if let Some(ref dir) = shot_dir {
+        save_offscreen_png(target.snapshot(), &dir.join("slash_flip_light.png"));
+    }
+}
+
+#[test]
+fn image_select_drag_resize_and_presets_work() {
+    let shot_dir = std::env::var_os("SJGL_SLASH_SHOT_DIR").map(|d| {
+        let p = std::path::PathBuf::from(d);
+        std::fs::create_dir_all(&p).expect("create SJGL_SLASH_SHOT_DIR");
+        p
+    });
+
+    let url = "/storage/local/demo-org/notes/sample-grid.png";
+    // 生成一张 480×240 渐变棋盘测试图（纯内存，零磁盘污染）
+    let (iw, ih) = (480u32, 240u32);
+    let mut rgba = Vec::with_capacity((iw * ih * 4) as usize);
+    for y in 0..ih {
+        for x in 0..iw {
+            let checker = ((x / 24) + (y / 24)) % 2 == 0;
+            let r = if checker { 59 + (x * 90 / iw) as u8 } else { 226 };
+            let g = if checker { 99 + (y * 70 / ih) as u8 } else { 232 };
+            let b = if checker { 214 } else { 240 };
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+
+    for (dark, slug) in [(false, "light"), (true, "dark")] {
+        let md = format!("# 图文笔记\n\n![架构示意图]({url})\n\n图片下方正文段落。\n");
+        let mut app = HarnessApp::new(&md, dark);
+        app.canvas.seed_test_image(url, iw, ih, rgba.clone());
+        app.canvas.set_visible_viewport(0.0, 520.0);
+
+        let img_id = app
+            .canvas
+            .session
+            .doc()
+            .blocks
+            .iter()
+            .find_map(|b| matches!(b.kind, BlockKind::Image { .. }).then_some(b.id))
+            .expect("image block");
+
+        let mut target = Offscreen::new(820.0, 520.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(app.theme);
+        ctx.frame(&mut target, &mut app);
+
+        let init_rect = app.canvas.image_rect_of(img_id).expect("initial image rect");
+        assert!(init_rect.w >= 400.0, "expected natural width ~480, got {init_rect:?}");
+
+        // 点击图片选中，应弹出宽度工具栏与手柄
+        ctx.input.pointer = Some((init_rect.x + 80.0, init_rect.y + 80.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.canvas.selected_image, Some(img_id));
+
+        // 拖拽右侧手柄向左缩窄 140px
+        let rh = app
+            .canvas
+            .image_right_handle_rect(img_id)
+            .expect("right handle");
+        let start_x = rh.x + rh.w * 0.5;
+        let mid_y = rh.y + rh.h * 0.5;
+        ctx.input.pointer = Some((start_x, mid_y));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pointer = Some((start_x - 140.0, mid_y));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        app.rev = app.rev.wrapping_add(1);
+        ctx.frame(&mut target, &mut app);
+
+        let resized_rect = app.canvas.image_rect_of(img_id).expect("resized image rect");
+        assert!(
+            resized_rect.w < init_rect.w - 100.0,
+            "expected image narrowed by drag: init={init_rect:?}, after={resized_rect:?}"
+        );
+        assert!(
+            app.canvas.to_markdown().contains("width=\""),
+            "expected width attr in markdown: {}",
+            app.canvas.to_markdown()
+        );
+
+        if let Some(ref dir) = shot_dir {
+            save_offscreen_png(
+                target.snapshot(),
+                &dir.join(format!("image_resize_{slug}.png")),
+            );
+        }
+
+        // 点击「50%」预设按钮（索引 1）
+        let btn50 = app
+            .canvas
+            .image_toolbar_button_rect(1)
+            .expect("50% preset button");
+        ctx.input.pointer = Some((btn50.x + btn50.w * 0.5, btn50.y + btn50.h * 0.5));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+
+        let p50 = app.canvas.session.image_width_of(img_id).expect("50% width set");
+        assert!(
+            (p50 - 386.0).abs() <= 12.0,
+            "expected 50% width around ~386px on 820px canvas, got {p50}"
+        );
+
+        // 点击「原始」按钮（索引 4）应恢复无 width 的 ![alt](src)
+        let btn_reset = app
+            .canvas
+            .image_toolbar_button_rect(4)
+            .expect("reset preset button");
+        ctx.input.pointer = Some((btn_reset.x + btn_reset.w * 0.5, btn_reset.y + btn_reset.h * 0.5));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.canvas.session.image_width_of(img_id), None);
+    }
+}
+
+#[test]
+fn wikilink_dropdown_and_heading_fold_work() {
+    let shot_dir = std::env::var_os("SJGL_SLASH_SHOT_DIR").map(|d| {
+        let p = std::path::PathBuf::from(d);
+        std::fs::create_dir_all(&p).expect("create SJGL_SLASH_SHOT_DIR");
+        p
+    });
+
+    // 1. 输入 `[[同步` 触发思源风格双链下拉菜单并补全
+    let mut app = HarnessApp::new("# 笔记首页\n\n相关文档：\n", false);
+    app.canvas.set_visible_viewport(0.0, 500.0);
+    app.canvas.set_wikilink_candidates(vec![
+        (uuid::Uuid::from_u128(0x4001), "M6 发布与验收清单".into()),
+        (uuid::Uuid::from_u128(0x4002), "同步协议 3-way 合并记录".into()),
+        (uuid::Uuid::from_u128(0x4003), "Quiet.md patch 维护指南".into()),
+    ]);
+    let mut target = Offscreen::new(820.0, 500.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(app.theme);
+    ctx.frame(&mut target, &mut app);
+
+    ctx.input.pointer = Some((160.0, 72.0));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+
+    ctx.input.text.push_str("[[同步");
+    ctx.frame(&mut target, &mut app);
+    app.rev = app.rev.wrapping_add(1);
+    ctx.frame(&mut target, &mut app);
+
+    assert!(app.canvas.wikilink_menu_visible());
+    if let Some(ref dir) = shot_dir {
+        save_offscreen_png(target.snapshot(), &dir.join("wikilink_light.png"));
+    }
+
+    let first_item = app.canvas.wikilink_overlay_item_rect(0).expect("wikilink item 0");
+    ctx.input.pointer = Some((first_item.x + 20.0, first_item.y + first_item.h * 0.5));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+
+    assert!(!app.canvas.wikilink_menu_visible());
+    assert!(
+        app.canvas.to_markdown().contains("[[同步协议 3-way 合并记录]]"),
+        "expected inserted wikilink, got:\n{}",
+        app.canvas.to_markdown()
+    );
+
+    // 2. 折叠标题后应隐藏子节点并渲染「已折叠 N 块」胶囊
+    let mut fold_app = HarnessApp::new(
+        "# 第一章\n\n被折叠的第一段。\n\n被折叠的第二段。\n\n# 第二章\n\n可见章节正文。\n",
+        false,
+    );
+    let h1_id = fold_app.canvas.session.doc().blocks[0].id;
+    assert!(fold_app.canvas.session.toggle_fold(h1_id));
+    fold_app.canvas.invalidate_layout();
+    let mut target2 = Offscreen::new(820.0, 420.0, 1.0).expect("offscreen");
+    let mut ctx2 = Context::new(fold_app.theme);
+    ctx2.frame(&mut target2, &mut fold_app);
+    fold_app.rev = fold_app.rev.wrapping_add(1);
+    ctx2.frame(&mut target2, &mut fold_app);
+    if let Some(ref dir) = shot_dir {
+        save_offscreen_png(target2.snapshot(), &dir.join("fold_light.png"));
+    }
+}

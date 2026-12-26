@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cpui::{Context, Offscreen};
 use sjgl_ui::app::SjglApp;
-use sjgl_ui::state::Tab;
+use sjgl_ui::state::{SettingsSubTab, Tab};
 use sjgl_ui::theme::build_theme;
 
 fn shots_output_dir() -> PathBuf {
@@ -86,6 +86,24 @@ fn render_all_8_views_light_and_dark_plus_modals() {
                 tab_slug(tab)
             );
         }
+    }
+
+    // 1b. 设置 -> 导入与导出子页签（明/暗，校验下拉格式选择布局）
+    for (dark, mode) in [(false, "light"), (true, "dark")] {
+        let mut app = SjglApp::for_demo(Tab::Settings, dark);
+        app.settings_sub_tab = SettingsSubTab::ImportExport;
+        let mut target = Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(build_theme(dark, app.settings.accent_seed, false));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        let out = out_dir.join(format!("08_settings_import_{mode}.png"));
+        let colors = write_snapshot_png(target.snapshot(), &out);
+        assert!(out.is_file() && out.metadata().unwrap().len() > 1024);
+        assert!(
+            colors > 20,
+            "settings import ({mode}) unique colors too low: {colors}"
+        );
     }
 
     // 2. 冲突裁决弹窗 & AI 确认弹窗（先打开并等待淡入动画完成）

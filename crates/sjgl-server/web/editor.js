@@ -557,18 +557,39 @@
         continue;
       }
 
-      /* 单独图片块 ![alt](src) */
+      /* 单独图片块 ![alt](src) 或带 width 的 <img src="..." alt="..." width="320"> */
       var imgMatch = line.match(/^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/);
       if (imgMatch) {
         blocks.push({
           type: "image",
           alt: imgMatch[1] || "",
           src: imgMatch[2] || "",
+          width: null,
           indent: 0,
           anchor: ""
         });
         i += 1;
         continue;
+      }
+      var imgTagMatch = line.match(/^<img\s+([^>]+?)\/?\s*>\s*$/i);
+      if (imgTagMatch) {
+        var attrs = imgTagMatch[1];
+        var srcM = attrs.match(/\bsrc\s*=\s*"([^"]*)"/i) || attrs.match(/\bsrc\s*=\s*'([^']*)'/i);
+        if (srcM) {
+          var altM = attrs.match(/\balt\s*=\s*"([^"]*)"/i) || attrs.match(/\balt\s*=\s*'([^']*)'/i);
+          var wM = attrs.match(/\bwidth\s*=\s*"(\d{2,4})"/i) || attrs.match(/\bwidth\s*=\s*'(\d{2,4})'/i);
+          var parsedW = wM ? Math.max(80, Math.min(1600, parseInt(wM[1], 10))) : null;
+          blocks.push({
+            type: "image",
+            alt: altM ? altM[1].replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&amp;/g, "&") : "",
+            src: srcM[1].replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&amp;/g, "&"),
+            width: parsedW,
+            indent: 0,
+            anchor: ""
+          });
+          i += 1;
+          continue;
+        }
       }
 
       var stripped = stripD13Anchor(line);
@@ -820,16 +841,78 @@
     } else if (type === "image") {
       var src = data.src || "";
       var alt = data.alt || "";
+      var initW = (typeof data.width === "number" && data.width >= 80) ? Math.min(1600, Math.round(data.width)) : null;
       block.dataset.imageAlt = alt;
+      if (initW !== null) {
+        block.dataset.imageWidth = String(initW);
+      }
       var fig = el("figure", "wysiwyg-image-wrap");
       fig.setAttribute("contenteditable", "false");
       if (safeImageSrc(src)) {
         block.dataset.imageSrc = src;
+        var stage = el("div", "wysiwyg-image-stage");
         var img = el("img", "wysiwyg-image-el");
         img.setAttribute("src", src);
         img.setAttribute("alt", alt);
         img.setAttribute("loading", "lazy");
-        fig.appendChild(img);
+        if (initW !== null) {
+          img.style.width = initW + "px";
+        }
+        var handle = el("div", "wysiwyg-image-resize-handle");
+        handle.setAttribute("title", "拖拽调整图片宽度");
+        handle.addEventListener("pointerdown", function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          var startX = ev.clientX;
+          var startW = img.getBoundingClientRect().width || initW || 320;
+          var maxW = Math.max(120, (block.clientWidth || 720) - 24);
+          handle.classList.add("dragging");
+          function onMove(mv) {
+            var nextW = Math.round(Math.max(80, Math.min(maxW, startW + (mv.clientX - startX))));
+            img.style.width = nextW + "px";
+            block.dataset.imageWidth = String(nextW);
+          }
+          function onUp() {
+            handle.classList.remove("dragging");
+            document.removeEventListener("pointermove", onMove);
+            document.removeEventListener("pointerup", onUp);
+            img.dispatchEvent(new CustomEvent("sjgl-image-resized", { bubbles: true }));
+          }
+          document.addEventListener("pointermove", onMove);
+          document.addEventListener("pointerup", onUp);
+        });
+
+        var tools = el("div", "wysiwyg-image-tools");
+        [
+          { label: "25%", val: 0.25 },
+          { label: "50%", val: 0.5 },
+          { label: "75%", val: 0.75 },
+          { label: "100%", val: 1.0 },
+          { label: "原始", val: null }
+        ].forEach(function (preset) {
+          var pbtn = el("button", "wysiwyg-img-btn", preset.label);
+          pbtn.type = "button";
+          pbtn.addEventListener("click", function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (preset.val === null) {
+              img.style.width = "";
+              delete block.dataset.imageWidth;
+            } else {
+              var maxW = Math.max(120, (block.clientWidth || 720) - 24);
+              var target = Math.round(Math.max(80, maxW * preset.val));
+              img.style.width = target + "px";
+              block.dataset.imageWidth = String(target);
+            }
+            img.dispatchEvent(new CustomEvent("sjgl-image-resized", { bubbles: true }));
+          });
+          tools.appendChild(pbtn);
+        });
+
+        stage.appendChild(img);
+        stage.appendChild(handle);
+        fig.appendChild(tools);
+        fig.appendChild(stage);
       } else {
         block.dataset.imageSrcBlocked = src;
         var blocked = el("div", "wysiwyg-image-blocked", "已拦截非本地图片地址（仅允许 /storage/ 路径）");
@@ -933,7 +1016,15 @@
       var alt = (capEl ? capEl.textContent : block.dataset.imageAlt || "")
         .replace(/[\]\r\n]/g, "")
         .trim();
+      var widthNum = parseInt(block.dataset.imageWidth || "", 10);
       if (!src) return "";
+      if (!isNaN(widthNum) && widthNum >= 80 && widthNum <= 1600) {
+        var escAttr = function (v) {
+          return String(v).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+        };
+        var altPart = alt ? ' alt="' + escAttr(alt) + '"' : "";
+        return '<img src="' + escAttr(src) + '"' + altPart + ' width="' + widthNum + '">';
+      }
       return "![" + alt + "](" + src + ")";
     }
 
@@ -2624,6 +2715,19 @@
       toolbar: root.querySelector("#sjgl-wysiwyg-toolbar") || document.getElementById("sjgl-wysiwyg-toolbar"),
       bubble: root.querySelector("#sjgl-wysiwyg-bubble") || document.getElementById("sjgl-wysiwyg-bubble"),
       slash: root.querySelector("#sjgl-wysiwyg-slash") || document.getElementById("sjgl-wysiwyg-slash"),
+      wikilink: root.querySelector("#sjgl-wysiwyg-wikilink") || document.getElementById("sjgl-wysiwyg-wikilink"),
+      statusBar: root.querySelector("#sjgl-wysiwyg-status") || document.getElementById("sjgl-wysiwyg-status"),
+      noteTitles: (function () {
+        var elJson = root.querySelector("#sjgl-note-titles") || document.getElementById("sjgl-note-titles");
+        if (!elJson) return [];
+        try {
+          var arr = JSON.parse(elJson.textContent || "[]");
+          return Array.isArray(arr) ? arr : [];
+        } catch (_e) {
+          return [];
+        }
+      })(),
+      wikiState: null,
       blockMenu: root.querySelector("#sjgl-wysiwyg-block-menu") || document.getElementById("sjgl-wysiwyg-block-menu"),
       fileInput: root.querySelector("#sjgl-img-file-input") || document.getElementById("sjgl-img-file-input"),
       noteId: root.getAttribute("data-note-id") || "",
@@ -2653,6 +2757,136 @@
     resetHistory(state);
     setMode(state, loadMode(), false);
     bindGlobalListeners();
+
+    function updateStatusBar() {
+      if (!state.statusBar) return;
+      var blocks = getBlocks(state);
+      var txt = (state.canvas.textContent || "").replace(/\s+/g, "");
+      var todos = state.canvas.querySelectorAll("[data-block-type='todo']");
+      var done = state.canvas.querySelectorAll("[data-block-type='todo'][data-done='true']");
+      state.statusBar.textContent =
+        "字数 " + txt.length + " · 块 " + blocks.length + " · 待办 " + done.length + "/" + todos.length +
+        " · 快捷：/ 命令 · [[ 双链 · Ctrl+1/2/3/0";
+    }
+
+    function hideWikiMenu() {
+      if (state.wikilink) state.wikilink.classList.add("hidden");
+      state.wikiState = null;
+    }
+
+    function applyWikiTarget(title) {
+      var ws = state.wikiState;
+      if (!ws || !ws.node || !title) {
+        hideWikiMenu();
+        return;
+      }
+      var raw = ws.node.textContent || "";
+      var before = raw.slice(0, ws.openAt);
+      var after = raw.slice(ws.caretAt);
+      var ins = "[[" + title + "]]";
+      ws.node.textContent = before + ins + after;
+      var sel = window.getSelection();
+      if (sel) {
+        var r = document.createRange();
+        r.setStart(ws.node, Math.min(ws.node.textContent.length, before.length + ins.length));
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      }
+      hideWikiMenu();
+      pushUndo(state, true);
+      scheduleSync(state);
+      updateStatusBar();
+    }
+
+    function renderWikiMenu() {
+      var ws = state.wikiState;
+      var box = state.wikilink;
+      if (!ws || !box) return;
+      while (box.firstChild) box.removeChild(box.firstChild);
+      var qLower = ws.query.toLowerCase();
+      var items = state.noteTitles.filter(function (t) {
+        return !qLower || String(t).toLowerCase().indexOf(qLower) !== -1;
+      }).slice(0, 10);
+      if (ws.query && items.every(function (t) { return String(t).toLowerCase() !== qLower; })) {
+        items.push(ws.query);
+      }
+      ws.items = items;
+      if (!items.length) {
+        hideWikiMenu();
+        return;
+      }
+      ws.activeIdx = ((ws.activeIdx % items.length) + items.length) % items.length;
+      items.forEach(function (title, idx) {
+        var btn = el("button", "wysiwyg-slash-item" + (idx === ws.activeIdx ? " is-active" : ""));
+        btn.type = "button";
+        btn.appendChild(el("span", "wysiwyg-slash-icon", "[["));
+        btn.appendChild(el("span", "wysiwyg-slash-label", String(title)));
+        btn.addEventListener("mousedown", function (ev) {
+          ev.preventDefault();
+          applyWikiTarget(String(title));
+        });
+        box.appendChild(btn);
+      });
+      var sel = window.getSelection();
+      if (sel && sel.rangeCount) {
+        var rect = sel.getRangeAt(0).getBoundingClientRect();
+        var top = rect.bottom + 6;
+        if (top + 220 > window.innerHeight) {
+          top = Math.max(8, rect.top - 220);
+        }
+        box.style.left = Math.max(8, Math.min(window.innerWidth - 260, rect.left)) + "px";
+        box.style.top = top + "px";
+      }
+      box.classList.remove("hidden");
+    }
+
+    function maybeTriggerWikiMenu() {
+      var sel = window.getSelection();
+      if (!sel || !sel.rangeCount || !sel.isCollapsed) {
+        hideWikiMenu();
+        return;
+      }
+      var r = sel.getRangeAt(0);
+      var node = r.startContainer;
+      if (!node || node.nodeType !== 3) {
+        hideWikiMenu();
+        return;
+      }
+      var blk = getBlockFromNode(state, node);
+      if (!blk || blk.dataset.blockType === "code") {
+        hideWikiMenu();
+        return;
+      }
+      var before = (node.textContent || "").slice(0, r.startOffset);
+      var openAt = before.lastIndexOf("[[");
+      if (openAt === -1) {
+        hideWikiMenu();
+        return;
+      }
+      var q = before.slice(openAt + 2);
+      if (q.indexOf("]]") !== -1 || q.length > 48) {
+        hideWikiMenu();
+        return;
+      }
+      state.wikiState = { node: node, openAt: openAt, caretAt: r.startOffset, query: q, activeIdx: 0, items: [] };
+      renderWikiMenu();
+    }
+
+    updateStatusBar();
+    state.canvas.addEventListener("input", function () {
+      updateStatusBar();
+      if (!state.isComposing) maybeTriggerWikiMenu();
+    });
+    state.canvas.addEventListener("sjgl-image-resized", function () {
+      pushUndo(state, true);
+      scheduleSync(state);
+    });
+    document.addEventListener("mousedown", function (ev) {
+      if (state.wikilink && !state.wikilink.classList.contains("hidden") && !state.wikilink.contains(ev.target)) {
+        hideWikiMenu();
+      }
+    });
 
     /* 模式切换按钮 */
     root.addEventListener("click", function (ev) {
@@ -2979,9 +3213,45 @@
           doRedo(state);
           return;
         }
+        if (key === "1" || key === "2" || key === "3" || key === "0") {
+          var targetBlk = getBlockFromNode(state, getActiveEditable(state));
+          if (targetBlk) {
+            ev.preventDefault();
+            var nextTy = key === "0" ? "p" : "h" + key;
+            turnBlockInto(state, targetBlk, nextTy);
+            return;
+          }
+        }
       }
 
       if (state.isComposing) return;
+
+      /* 双链 [[ 补全菜单键盘导航 */
+      if (state.wikiState && state.wikilink && !state.wikilink.classList.contains("hidden")) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          state.wikiState.activeIdx += 1;
+          renderWikiMenu();
+          return;
+        }
+        if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          state.wikiState.activeIdx -= 1;
+          renderWikiMenu();
+          return;
+        }
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          var pickWl = state.wikiState.items && state.wikiState.items[state.wikiState.activeIdx];
+          if (pickWl) applyWikiTarget(String(pickWl));
+          return;
+        }
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          hideWikiMenu();
+          return;
+        }
+      }
 
       /* 斜杠菜单键盘导航 */
       if (state.slashState && state.slash && !state.slash.classList.contains("hidden")) {

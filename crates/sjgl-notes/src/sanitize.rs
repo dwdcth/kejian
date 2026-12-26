@@ -40,7 +40,9 @@ pub fn assert_no_active_payload(html: &str) -> SjglResult<()> {
         "hr", "img", "a", "strong", "em", "del", "u", "table", "thead", "tbody", "tr",
     ];
     const ALLOWED_TAGS2: [&str; 3] = ["th", "td", "caption"];
-    const ALLOWED_ATTRS: [&str; 7] = ["class", "rel", "href", "src", "alt", "colspan", "rowspan"];
+    const ALLOWED_ATTRS: [&str; 8] = [
+        "class", "rel", "href", "src", "alt", "width", "colspan", "rowspan",
+    ];
 
     let bad = |msg: String| -> SjglResult<()> {
         Err(SjglError::Internal(format!("sanitize 自检失败：{msg}")))
@@ -96,6 +98,9 @@ pub fn assert_no_active_payload(html: &str) -> SjglResult<()> {
                     return bad(format!("危险 URL 属性 {attr}=\"{value}\""));
                 }
             }
+            if attr == "width" && !is_safe_img_width(value) {
+                return bad(format!("非法 width 属性值 \"{value}\""));
+            }
             attrs = after[endq + 1..].trim();
         }
     }
@@ -105,6 +110,14 @@ pub fn assert_no_active_payload(html: &str) -> SjglResult<()> {
 // ---------------------------------------------------------------------------
 // URL 白名单
 // ---------------------------------------------------------------------------
+
+fn is_safe_img_width(raw: &str) -> bool {
+    let s = raw.trim();
+    if let Some(pct) = s.strip_suffix('%') {
+        return pct.parse::<u32>().is_ok_and(|v| (1..=100).contains(&v));
+    }
+    s.parse::<u32>().is_ok_and(|v| (1..=4096).contains(&v))
+}
 
 /// URL 白名单校验：http/https 显式 scheme，或无 scheme 的相对地址。
 /// 拒绝：空、超长（>2048）、含控制字符、`//` 开头（protocol-relative）、
@@ -272,12 +285,25 @@ impl HtmlWriter {
                 self.push("</blockquote>");
             }
             BlockKind::Divider => self.push("<hr>"),
-            BlockKind::Image { src, caption, .. } => {
+            BlockKind::Image {
+                src,
+                caption,
+                width,
+                ..
+            } => {
                 let Some(url) = safe_url(src) else {
                     return; // 非白名单图片源：剥除
                 };
                 let alt = caption.clone().unwrap_or_default();
-                self.push(&format!("<img src=\"{}\" alt=\"{}\">", esc(&url), esc(&alt)));
+                let w_attr = width
+                    .filter(|w| w.is_finite() && *w >= 1.0)
+                    .map(|w| format!(" width=\"{}\"", w.clamp(80.0, 1600.0).round() as u32))
+                    .unwrap_or_default();
+                self.push(&format!(
+                    "<img src=\"{}\" alt=\"{}\"{w_attr}>",
+                    esc(&url),
+                    esc(&alt)
+                ));
             }
             BlockKind::Table(t) => self.table(t),
             // 容器：无包装，顺序渲染内容。

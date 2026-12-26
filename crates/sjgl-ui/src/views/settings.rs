@@ -143,22 +143,14 @@ fn render_import_export(app: &mut SjglApp, ui: &mut Ui<'_>) {
             });
             divider_h(ui, border);
 
-            // 全部 13 格式选择胶囊
-            ui.flow().w_fill().gap(6).children(|ui| {
-                for d in descs {
-                    let sel = app.import_kind_key == d.key;
-                    ui.key(d.key, |ui| {
-                        let btn = ui.button(d.name);
-                        let clicked = if sel {
-                            btn.primary().small().clicked()
-                        } else {
-                            btn.outline().small().clicked()
-                        };
-                        if clicked {
-                            app.import_kind_key = d.key.to_string();
-                        }
-                    });
-                }
+            // 导入格式下拉选择行（与下方来源路径对齐）
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.row().w(Sizing::Fixed(164.0)).gap(6).items_center().children(|ui| {
+                    ui.text("导入格式").text_sm();
+                    ui.badge(active_desc.input_mode).tone(Tone::Accent);
+                });
+                ui.select(&mut app.import_kind_key, &options).small().w(260);
+                ui.text(active_desc.description).text_sm().muted();
             });
 
             ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -187,10 +179,7 @@ fn render_import_export(app: &mut SjglApp, ui: &mut Ui<'_>) {
             });
 
             ui.row().w_fill().items_center().justify_between().children(|ui| {
-                ui.row().gap(10).items_center().children(|ui| {
-                    ui.select(&mut app.import_kind_key, &options).small().w(240);
-                    ui.switch(&mut app.import_dry_run, "Dry-Run 预览（不写库）");
-                });
+                ui.switch(&mut app.import_dry_run, "Dry-Run 预览（不写库）");
                 if ui.button("执行导入").primary().icon(IconName::Upload).clicked() {
                     run_import = true;
                 }

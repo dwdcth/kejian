@@ -76,6 +76,36 @@ pub enum WorkerCmd {
     CreateNote {
         title: String,
         project_id: Option<Id>,
+        parent_note_id: Option<Id>,
+        is_folder: bool,
+    },
+    RenameNote {
+        note_id: Id,
+        title: String,
+    },
+    MoveNote {
+        note_id: Id,
+        parent_note_id: Option<Id>,
+    },
+    DeleteNote {
+        note_id: Id,
+    },
+    OpenOrCreateDailyNote {
+        date_str: String,
+    },
+    UpdateNoteMeta {
+        note_id: Id,
+        pinned: Option<bool>,
+        tags: Option<Vec<String>>,
+        visibility: Option<String>,
+    },
+    RestoreNoteRevision {
+        note_id: Id,
+        revision_id: Id,
+    },
+    LinkMentionInNote {
+        source_note_id: Id,
+        target_title: String,
     },
     PreviewSchedule,
     ApplySchedule,
@@ -136,6 +166,7 @@ pub enum AppMsg {
     SyncFinished { message: String, ok: bool },
     ConflictResolved(Id),
     NoteSaved { note_id: Id, new_body: String, created_count: usize },
+    NoteCreated { note_id: Id, is_folder: bool },
     NoteImageSaved { url: String, caption: Option<String> },
     AiReply { text: String },
     Error(String),

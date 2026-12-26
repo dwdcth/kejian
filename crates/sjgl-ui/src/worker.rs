@@ -392,28 +392,213 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             bus.toast(ToastTone::Success, format!("任务状态已更新为 {}", status.as_str()));
             reload_and_send(st, bus).await?;
         }
-        WorkerCmd::CreateNote { title, project_id } => {
+        WorkerCmd::CreateNote {
+            title,
+            project_id,
+            parent_note_id,
+            is_folder,
+        } => {
             let (backend, org_id, user_id, _) = require_ctx(st)?;
             let svc = NotesService::new(backend.db().clone());
-            let _ = svc
+            let created = svc
                 .create_note(NewNote {
                     organization_id: org_id,
                     author_id: user_id,
                     visibility: NoteVisibility::Org,
                     title: title.clone(),
-                    format: NoteFormat::Markdown,
-                    body: format!("# {title}\n\n- [ ] 待办事项 +项目 30m\n"),
+                    format: if is_folder {
+                        NoteFormat::Folder
+                    } else {
+                        NoteFormat::Markdown
+                    },
+                    body: if is_folder {
+                        String::new()
+                    } else {
+                        format!("# {title}\n\n- [ ] 待办事项 +项目 30m\n")
+                    },
                     project_id,
                     task_id: None,
                     time_entry_id: None,
-                    parent_note_id: None,
+                    parent_note_id,
                     tags: vec![],
+                    auto_extract_tasks: !is_folder,
+                    device_id: Some(backend.device_id().to_string()),
+                })
+                .await?;
+            bus.send(AppMsg::NoteCreated {
+                note_id: created.id,
+                is_folder,
+            });
+            bus.toast(
+                ToastTone::Success,
+                if is_folder {
+                    format!("已创建文件夹：{title}")
+                } else {
+                    format!("已创建笔记：{title}")
+                },
+            );
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::RenameNote { note_id, title } => {
+            let (backend, org_id, _, _) = require_ctx(st)?;
+            let svc = NotesService::new(backend.db().clone());
+            let _ = svc
+                .update_meta(org_id, note_id, Some(title.clone()), None, None, None, None)
+                .await?;
+            bus.toast(ToastTone::Success, format!("已重命名为：{title}"));
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::MoveNote {
+            note_id,
+            parent_note_id,
+        } => {
+            let (backend, org_id, _, _) = require_ctx(st)?;
+            let svc = NotesService::new(backend.db().clone());
+            let _ = svc.move_note(org_id, note_id, parent_note_id).await?;
+            bus.toast(ToastTone::Success, "已移动位置");
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::DeleteNote { note_id } => {
+            let (backend, org_id, _, _) = require_ctx(st)?;
+            let svc = NotesService::new(backend.db().clone());
+            svc.delete_note_or_folder(org_id, note_id).await?;
+            bus.toast(ToastTone::Info, "已删除（子项已自动上移）");
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::OpenOrCreateDailyNote { date_str } => {
+            let (backend, org_id, user_id, _) = require_ctx(st)?;
+            let svc = NotesService::new(backend.db().clone());
+            let all = svc.list_notes(org_id, user_id, false).await?;
+            if let Some(existing) = all
+                .iter()
+                .find(|n| n.format != "folder" && n.title == date_str)
+            {
+                bus.send(AppMsg::NoteCreated {
+                    note_id: existing.id,
+                    is_folder: false,
+                });
+                reload_and_send(st, bus).await?;
+                return Ok(());
+            }
+            let folder_id = if let Some(f) = all
+                .iter()
+                .find(|n| n.format == "folder" && n.title == "日记")
+            {
+                f.id
+            } else {
+                let f = svc
+                    .create_note(NewNote {
+                        organization_id: org_id,
+                        author_id: user_id,
+                        visibility: NoteVisibility::Private,
+                        title: "日记".into(),
+                        format: NoteFormat::Folder,
+                        body: String::new(),
+                        project_id: None,
+                        task_id: None,
+                        time_entry_id: None,
+                        parent_note_id: None,
+                        tags: vec![],
+                        auto_extract_tasks: false,
+                        device_id: Some(backend.device_id().to_string()),
+                    })
+                    .await?;
+                f.id
+            };
+            let body = format!(
+                "# {date_str}\n\n## 今日重点\n\n- [ ] \n\n## 时间记录\n\n- @time 09:00-09:30 晨间规划\n"
+            );
+            let created = svc
+                .create_note(NewNote {
+                    organization_id: org_id,
+                    author_id: user_id,
+                    visibility: NoteVisibility::Private,
+                    title: date_str.clone(),
+                    format: NoteFormat::Markdown,
+                    body,
+                    project_id: None,
+                    task_id: None,
+                    time_entry_id: None,
+                    parent_note_id: Some(folder_id),
+                    tags: vec!["日记".into()],
                     auto_extract_tasks: true,
                     device_id: Some(backend.device_id().to_string()),
                 })
                 .await?;
-            bus.toast(ToastTone::Success, format!("已创建笔记：{title}"));
+            bus.send(AppMsg::NoteCreated {
+                note_id: created.id,
+                is_folder: false,
+            });
+            bus.toast(ToastTone::Success, format!("已打开今日日记：{date_str}"));
             reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::UpdateNoteMeta {
+            note_id,
+            pinned,
+            tags,
+            visibility,
+        } => {
+            let (backend, org_id, _, _) = require_ctx(st)?;
+            let svc = NotesService::new(backend.db().clone());
+            let _ = svc
+                .update_meta(org_id, note_id, None, pinned, None, None, tags)
+                .await?;
+            if let Some(vis) = visibility {
+                let model = svc.get_note(org_id, note_id).await?;
+                let next_ver = model.sync_version + 1;
+                let mut am: notes::ActiveModel = model.into();
+                am.visibility = Set(vis);
+                am.updated_at = Set(Some(Utc::now().naive_utc()));
+                am.sync_version = Set(next_ver);
+                am.update(backend.db()).await?;
+            }
+            bus.toast(ToastTone::Success, "文档属性已更新");
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::RestoreNoteRevision {
+            note_id,
+            revision_id,
+        } => {
+            let (backend, org_id, user_id, _) = require_ctx(st)?;
+            let svc = NotesService::new(backend.db().clone());
+            let updated = svc
+                .restore_revision(org_id, note_id, revision_id, user_id)
+                .await?;
+            bus.send(AppMsg::NoteSaved {
+                note_id,
+                new_body: updated.body,
+                created_count: 0,
+            });
+            bus.toast(ToastTone::Success, "已恢复到选中历史版本");
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::LinkMentionInNote {
+            source_note_id,
+            target_title,
+        } => {
+            let (backend, org_id, user_id, _) = require_ctx(st)?;
+            let svc = NotesService::new(backend.db().clone());
+            let src = svc.get_note(org_id, source_note_id).await?;
+            if let Some(updated_body) = crate::app::link_first_mention(&src.body, &target_title) {
+                let ctx = local_parse_context();
+                let adapter = CoreSyntaxAdapter::new(&ctx);
+                let syntax = adapter.syntax();
+                let mut sink = BufferingSink::default();
+                let _ = svc
+                    .save_body(
+                        org_id,
+                        source_note_id,
+                        &updated_body,
+                        "潜在提及转双链",
+                        user_id,
+                        Some(backend.device_id()),
+                        &syntax,
+                        &mut sink,
+                    )
+                    .await?;
+                bus.toast(ToastTone::Success, format!("已转为双链：[[{target_title}]]"));
+                reload_and_send(st, bus).await?;
+            }
         }
         WorkerCmd::SaveNote {
             note_id,
@@ -1445,6 +1630,8 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
             project_id: n.project_id,
             project_name: pname,
             task_id: n.task_id,
+            parent_note_id: n.parent_note_id,
+            is_folder: n.format == "folder",
             pinned: n.pinned,
             archived: n.archived,
             auto_extract_tasks: n.auto_extract_tasks,

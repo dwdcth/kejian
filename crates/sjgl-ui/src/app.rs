@@ -9,6 +9,7 @@
 //! - `ui.file_dialog_result(...)` 在 `App::ui` 顶层每帧无条件轮询；
 //! - 绘制弹窗前记录 `modal_was_open`，任一弹窗打开时禁止 `Esc` 触发关闭/隐藏主窗。
 
+use std::collections::HashSet;
 use std::sync::mpsc;
 
 use cpui::{
@@ -55,6 +56,9 @@ pub struct SjglApp {
     pub settings: UiSettings,
     pub active_tab: Tab,
     pub right_panel_open: bool,
+    pub notes_sidebar_open: bool,
+    pub notes_sidebar_mode: crate::state::NotesSidebarMode,
+    pub notes_tag_filter: Option<String>,
     pub timeline_range: TimelineRange,
     pub settings_sub_tab: SettingsSubTab,
 
@@ -66,6 +70,18 @@ pub struct SjglApp {
     pub note_body_draft: String,
     pub note_editor_mode: crate::state::NoteEditorMode,
     pub note_canvas: crate::rich_canvas::NoteCanvasState,
+    pub expanded_note_folders: HashSet<sjgl_core::Id>,
+    known_note_folder_ids: HashSet<sjgl_core::Id>,
+    pub selected_folder_id: Option<sjgl_core::Id>,
+    pub open_note_tabs: Vec<sjgl_core::Id>,
+    pub note_find_open: bool,
+    pub note_find_query: String,
+    pub note_find_idx: usize,
+    pub note_tag_draft: String,
+    pub selected_revision_id: Option<sjgl_core::Id>,
+    pub pending_note_scroll_y: Option<f32>,
+    pub note_tree_inline_op: Option<crate::state::NoteTreeInlineOp>,
+    pub note_tree_inline_draft: String,
     pending_image_insert: bool,
     pub ai_input_draft: String,
     pub selected_task_id: Option<sjgl_core::Id>,
@@ -95,11 +111,18 @@ impl SjglApp {
     pub fn new(settings: UiSettings, instance: Option<SingleInstance>) -> Self {
         let (tx_msg, rx_msg) = mpsc::channel();
         let snap = WorkspaceSnapshot::demo();
-        let (first_note_id, first_note_title, first_note_body) = snap
+        let initial_folders: HashSet<sjgl_core::Id> = snap
             .notes
-            .first()
-            .map(|n| (Some(n.id), n.title.clone(), n.body.clone()))
-            .unwrap_or((None, String::new(), String::new()));
+            .iter()
+            .filter(|n| n.is_folder)
+            .map(|n| n.id)
+            .collect();
+        let (first_note_id, first_note_title, first_note_body, first_folder_id) = snap
+            .notes
+            .iter()
+            .find(|n| !n.is_folder)
+            .map(|n| (Some(n.id), n.title.clone(), n.body.clone(), n.parent_note_id))
+            .unwrap_or((None, String::new(), String::new(), None));
         let note_canvas = crate::rich_canvas::NoteCanvasState::new_from_markdown(
             first_note_id,
             &first_note_title,
@@ -128,6 +151,9 @@ impl SjglApp {
             settings,
             active_tab: Tab::Timeline,
             right_panel_open: true,
+            notes_sidebar_open: true,
+            notes_sidebar_mode: crate::state::NotesSidebarMode::Tree,
+            notes_tag_filter: None,
             timeline_range: TimelineRange::Day,
             settings_sub_tab: SettingsSubTab::ImportExport,
 
@@ -138,6 +164,18 @@ impl SjglApp {
             note_body_draft: first_note_body,
             note_editor_mode: crate::state::NoteEditorMode::Wysiwyg,
             note_canvas,
+            expanded_note_folders: initial_folders.clone(),
+            known_note_folder_ids: initial_folders,
+            selected_folder_id: first_folder_id,
+            open_note_tabs: first_note_id.into_iter().collect(),
+            note_find_open: false,
+            note_find_query: String::new(),
+            note_find_idx: 0,
+            note_tag_draft: String::new(),
+            selected_revision_id: None,
+            pending_note_scroll_y: None,
+            note_tree_inline_op: None,
+            note_tree_inline_draft: String::new(),
             pending_image_insert: false,
             ai_input_draft: String::new(),
             selected_task_id: first_task_id,
@@ -398,16 +436,439 @@ impl SjglApp {
     }
 
     pub fn select_note(&mut self, note_id: sjgl_core::Id) {
-        self.selected_note_id = Some(note_id);
         if let Some(n) = self.snap.notes.iter().find(|x| x.id == note_id) {
-            self.note_body_draft = n.body.clone();
+            if n.is_folder {
+                self.selected_folder_id = Some(note_id);
+                if self.expanded_note_folders.contains(&note_id) {
+                    self.expanded_note_folders.remove(&note_id);
+                } else {
+                    self.expanded_note_folders.insert(note_id);
+                }
+                return;
+            }
+            let title = n.title.clone();
+            let body = n.body.clone();
+            self.selected_folder_id = n.parent_note_id;
+            self.selected_note_id = Some(note_id);
+            if !self.open_note_tabs.contains(&note_id) {
+                self.open_note_tabs.push(note_id);
+            }
+            self.selected_revision_id = None;
+            self.note_find_idx = 0;
+            self.note_body_draft = body.clone();
             self.note_canvas
-                .sync_from_markdown(Some(note_id), &n.title, &n.body);
+                .sync_from_markdown(Some(note_id), &title, &body);
         } else {
+            self.selected_note_id = Some(note_id);
             self.note_canvas.sync_from_markdown(Some(note_id), "", "");
         }
         self.note_canvas.open_block_menu = None;
         self.note_canvas.slash_selected_idx = 0;
+    }
+
+    pub fn close_note_tab(&mut self, note_id: sjgl_core::Id) {
+        let Some(pos) = self.open_note_tabs.iter().position(|&id| id == note_id) else {
+            return;
+        };
+        self.open_note_tabs.remove(pos);
+        if self.selected_note_id == Some(note_id) {
+            let next = if !self.open_note_tabs.is_empty() {
+                self.open_note_tabs
+                    .get(pos.min(self.open_note_tabs.len() - 1))
+                    .copied()
+            } else {
+                self.snap.notes.iter().find(|n| !n.is_folder).map(|n| n.id)
+            };
+            if let Some(nid) = next {
+                self.select_note(nid);
+            } else {
+                self.selected_note_id = None;
+                self.note_body_draft.clear();
+                self.note_canvas.sync_from_markdown(None, "", "");
+            }
+        }
+    }
+
+    pub fn open_or_create_daily_note(&mut self) {
+        let date_str = chrono::Local::now().format("%Y-%m-%d").to_string();
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::OpenOrCreateDailyNote { date_str });
+            return;
+        }
+        if let Some(existing) = self
+            .snap
+            .notes
+            .iter()
+            .find(|n| !n.is_folder && n.title == date_str)
+            .map(|n| n.id)
+        {
+            self.select_note(existing);
+            return;
+        }
+        let folder_id = if let Some(fid) = self
+            .snap
+            .notes
+            .iter()
+            .find(|n| n.is_folder && n.title == "日记")
+            .map(|n| n.id)
+        {
+            fid
+        } else {
+            let fid = uuid::Uuid::new_v4();
+            self.snap.notes.push(NoteVm {
+                id: fid,
+                title: "日记".into(),
+                visibility: "private".into(),
+                body: String::new(),
+                project_id: None,
+                project_name: None,
+                task_id: None,
+                parent_note_id: None,
+                is_folder: true,
+                pinned: false,
+                archived: false,
+                auto_extract_tasks: false,
+                tags: vec![],
+                updated_label: "刚刚".into(),
+                outline: vec![],
+                backlinks: vec![],
+                revisions: vec![],
+            });
+            self.known_note_folder_ids.insert(fid);
+            self.expanded_note_folders.insert(fid);
+            fid
+        };
+        let nid = uuid::Uuid::new_v4();
+        let body = format!("# {date_str}\n\n## 今日重点\n\n- [ ] \n\n## 时间记录\n\n- @time 09:00-09:30 晨间规划\n");
+        self.snap.notes.push(NoteVm {
+            id: nid,
+            title: date_str.clone(),
+            visibility: "private".into(),
+            body: body.clone(),
+            project_id: None,
+            project_name: None,
+            task_id: None,
+            parent_note_id: Some(folder_id),
+            is_folder: false,
+            pinned: false,
+            archived: false,
+            auto_extract_tasks: true,
+            tags: vec!["日记".into()],
+            updated_label: "刚刚".into(),
+            outline: vec![],
+            backlinks: vec![],
+            revisions: vec![],
+        });
+        self.select_note(nid);
+        self.push_toast(ToastTone::Success, format!("已打开今日日记：{date_str}"));
+    }
+
+    pub fn open_or_create_wikilink(&mut self, title: &str) {
+        let clean = title.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let target_lower = clean.to_lowercase();
+        if let Some(existing) = self
+            .snap
+            .notes
+            .iter()
+            .find(|n| !n.is_folder && n.title.to_lowercase() == target_lower)
+            .map(|n| n.id)
+        {
+            self.select_note(existing);
+            return;
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateNote {
+                title: clean.to_string(),
+                project_id: None,
+                parent_note_id: self.selected_folder_id,
+                is_folder: false,
+            });
+        } else {
+            let nid = uuid::Uuid::new_v4();
+            let body = format!("# {clean}\n\n");
+            self.snap.notes.push(NoteVm {
+                id: nid,
+                title: clean.to_string(),
+                visibility: "org".into(),
+                body,
+                project_id: None,
+                project_name: None,
+                task_id: None,
+                parent_note_id: self.selected_folder_id,
+                is_folder: false,
+                pinned: false,
+                archived: false,
+                auto_extract_tasks: true,
+                tags: vec![],
+                updated_label: "刚刚".into(),
+                outline: vec![],
+                backlinks: vec![],
+                revisions: vec![],
+            });
+            self.select_note(nid);
+            self.push_toast(ToastTone::Success, format!("已新建并打开双链笔记：{clean}"));
+        }
+    }
+
+    pub fn update_note_meta(
+        &mut self,
+        note_id: sjgl_core::Id,
+        pinned: Option<bool>,
+        tags: Option<Vec<String>>,
+        visibility: Option<String>,
+    ) {
+        if let Some(n) = self.snap.notes.iter_mut().find(|x| x.id == note_id) {
+            if let Some(p) = pinned {
+                n.pinned = p;
+            }
+            if let Some(ref tg) = tags {
+                n.tags = tg.clone();
+            }
+            if let Some(ref v) = visibility {
+                n.visibility = v.clone();
+            }
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::UpdateNoteMeta {
+                note_id,
+                pinned,
+                tags,
+                visibility,
+            });
+        } else {
+            self.push_toast(ToastTone::Success, "文档属性已更新");
+        }
+    }
+
+    pub fn restore_note_revision(&mut self, note_id: sjgl_core::Id, revision_id: sjgl_core::Id) {
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::RestoreNoteRevision {
+                note_id,
+                revision_id,
+            });
+            self.selected_revision_id = None;
+            return;
+        }
+        if let Some(n) = self.snap.notes.iter_mut().find(|x| x.id == note_id)
+            && let Some(rev_body) = n
+                .revisions
+                .iter()
+                .find(|r| r.id == revision_id)
+                .map(|r| r.body.clone())
+        {
+            let title = n.title.clone();
+            let old_body = std::mem::replace(&mut n.body, rev_body.clone());
+            n.revisions.insert(
+                0,
+                crate::state::NoteRevisionVm {
+                    id: uuid::Uuid::new_v4(),
+                    summary: "恢复前快照".into(),
+                    created_label: "刚刚".into(),
+                    body: old_body,
+                },
+            );
+            n.updated_label = "刚刚".into();
+            self.note_body_draft = rev_body.clone();
+            self.note_canvas
+                .sync_from_markdown(Some(note_id), &title, &rev_body);
+            self.note_canvas.dirty = false;
+            self.selected_revision_id = None;
+            self.push_toast(ToastTone::Success, "已恢复到选中历史版本");
+        }
+    }
+
+    pub fn convert_unlinked_mention(&mut self, source_note_id: sjgl_core::Id, target_title: &str) {
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::LinkMentionInNote {
+                source_note_id,
+                target_title: target_title.to_string(),
+            });
+            return;
+        }
+        if let Some(n) = self.snap.notes.iter_mut().find(|x| x.id == source_note_id)
+            && let Some(updated) = link_first_mention(&n.body, target_title)
+        {
+            n.body = updated;
+            self.push_toast(ToastTone::Success, format!("已转为双链：[[{target_title}]]"));
+        }
+    }
+
+    pub fn toggle_note_folder(&mut self, folder_id: sjgl_core::Id) {
+        self.selected_folder_id = Some(folder_id);
+        if self.expanded_note_folders.contains(&folder_id) {
+            self.expanded_note_folders.remove(&folder_id);
+        } else {
+            self.expanded_note_folders.insert(folder_id);
+        }
+    }
+
+    pub fn create_note_in_folder(&mut self, parent_note_id: Option<sjgl_core::Id>) {
+        let note_count = self.snap.notes.iter().filter(|n| !n.is_folder).count();
+        let title = format!("新笔记 {}", note_count + 1);
+        if let Some(pid) = parent_note_id {
+            self.expanded_note_folders.insert(pid);
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateNote {
+                title,
+                project_id: None,
+                parent_note_id,
+                is_folder: false,
+            });
+        } else {
+            let id = uuid::Uuid::new_v4();
+            let body = format!("# {title}\n\n- [ ] 待办任务 +项目 30m\n");
+            self.snap.notes.insert(
+                0,
+                NoteVm {
+                    id,
+                    title: title.clone(),
+                    visibility: "org".into(),
+                    body: body.clone(),
+                    project_id: None,
+                    project_name: None,
+                    task_id: None,
+                    parent_note_id,
+                    is_folder: false,
+                    pinned: false,
+                    archived: false,
+                    auto_extract_tasks: true,
+                    tags: vec![],
+                    updated_label: "刚刚".into(),
+                    outline: vec![],
+                    backlinks: vec![],
+                    revisions: vec![],
+                },
+            );
+            self.selected_note_id = Some(id);
+            self.selected_folder_id = parent_note_id;
+            self.note_body_draft = body.clone();
+            self.note_canvas.sync_from_markdown(Some(id), &title, &body);
+            self.note_canvas.open_block_menu = None;
+            self.note_canvas.slash_selected_idx = 0;
+        }
+    }
+
+    pub fn create_folder_in(&mut self, parent_note_id: Option<sjgl_core::Id>, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        if let Some(pid) = parent_note_id {
+            self.expanded_note_folders.insert(pid);
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateNote {
+                title: title.to_string(),
+                project_id: None,
+                parent_note_id,
+                is_folder: true,
+            });
+        } else {
+            let id = uuid::Uuid::new_v4();
+            self.snap.notes.push(NoteVm {
+                id,
+                title: title.to_string(),
+                visibility: "org".into(),
+                body: String::new(),
+                project_id: None,
+                project_name: None,
+                task_id: None,
+                parent_note_id,
+                is_folder: true,
+                pinned: false,
+                archived: false,
+                auto_extract_tasks: false,
+                tags: vec![],
+                updated_label: "刚刚".into(),
+                outline: vec![],
+                backlinks: vec![],
+                revisions: vec![],
+            });
+            self.known_note_folder_ids.insert(id);
+            self.expanded_note_folders.insert(id);
+            self.selected_folder_id = Some(id);
+            self.push_toast(ToastTone::Success, format!("已创建文件夹：{title}"));
+        }
+    }
+
+    pub fn rename_note_or_folder(&mut self, note_id: sjgl_core::Id, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        if let Some(n) = self.snap.notes.iter_mut().find(|x| x.id == note_id) {
+            n.title = title.to_string();
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::RenameNote {
+                note_id,
+                title: title.to_string(),
+            });
+        } else {
+            self.push_toast(ToastTone::Success, format!("已重命名为：{title}"));
+        }
+    }
+
+    pub fn move_note_or_folder(
+        &mut self,
+        note_id: sjgl_core::Id,
+        parent_note_id: Option<sjgl_core::Id>,
+    ) {
+        if parent_note_id == Some(note_id) {
+            return;
+        }
+        if let Some(pid) = parent_note_id {
+            self.expanded_note_folders.insert(pid);
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::MoveNote {
+                note_id,
+                parent_note_id,
+            });
+        } else if let Some(n) = self.snap.notes.iter_mut().find(|x| x.id == note_id) {
+            n.parent_note_id = parent_note_id;
+            self.push_toast(ToastTone::Success, "已移动位置");
+        }
+    }
+
+    pub fn delete_note_or_folder(&mut self, note_id: sjgl_core::Id) {
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::DeleteNote { note_id });
+        } else {
+            let parent = self
+                .snap
+                .notes
+                .iter()
+                .find(|x| x.id == note_id)
+                .and_then(|x| x.parent_note_id);
+            for child in self.snap.notes.iter_mut() {
+                if child.parent_note_id == Some(note_id) {
+                    child.parent_note_id = parent;
+                }
+            }
+            self.snap.notes.retain(|x| x.id != note_id);
+            self.open_note_tabs.retain(|&id| id != note_id);
+            self.expanded_note_folders.remove(&note_id);
+            self.known_note_folder_ids.remove(&note_id);
+            if self.selected_folder_id == Some(note_id) {
+                self.selected_folder_id = parent;
+            }
+            if self.selected_note_id == Some(note_id) {
+                let next = self.snap.notes.iter().find(|n| !n.is_folder).cloned();
+                if let Some(n) = next {
+                    self.select_note(n.id);
+                } else {
+                    self.selected_note_id = None;
+                    self.note_body_draft.clear();
+                    self.note_canvas.sync_from_markdown(None, "", "");
+                }
+            }
+            self.push_toast(ToastTone::Info, "已删除（子项已自动上移）");
+        }
     }
 
     pub fn queue_insert_image(&mut self) {
@@ -490,41 +951,7 @@ impl SjglApp {
     }
 
     pub fn create_quick_note(&mut self) {
-        let title = format!("新笔记 {}", self.snap.notes.len() + 1);
-        if self.worker_tx.is_some() {
-            self.send_cmd(WorkerCmd::CreateNote {
-                title,
-                project_id: None,
-            });
-        } else {
-            let id = uuid::Uuid::new_v4();
-            let body = format!("# {title}\n\n- [ ] 待办任务 +项目 30m\n");
-            self.snap.notes.insert(
-                0,
-                NoteVm {
-                    id,
-                    title: title.clone(),
-                    visibility: "org".into(),
-                    body: body.clone(),
-                    project_id: None,
-                    project_name: None,
-                    task_id: None,
-                    pinned: false,
-                    archived: false,
-                    auto_extract_tasks: true,
-                    tags: vec![],
-                    updated_label: "刚刚".into(),
-                    outline: vec![],
-                    backlinks: vec![],
-                    revisions: vec![],
-                },
-            );
-            self.selected_note_id = Some(id);
-            self.note_body_draft = body.clone();
-            self.note_canvas.sync_from_markdown(Some(id), &title, &body);
-            self.note_canvas.open_block_menu = None;
-            self.note_canvas.slash_selected_idx = 0;
-        }
+        self.create_note_in_folder(self.selected_folder_id);
     }
 
     pub fn save_active_note(&mut self) {
@@ -1114,17 +1541,44 @@ impl SjglApp {
                         &self.snap.sync_status.remote_url,
                     );
                 }
-                if prev_note.is_none_or(|id| !self.snap.notes.iter().any(|n| n.id == id))
-                    && let Some(first) = self.snap.notes.first()
+                // 新出现的文件夹默认展开一次（保留用户手动折叠态）
+                for n in &self.snap.notes {
+                    if n.is_folder && self.known_note_folder_ids.insert(n.id) {
+                        self.expanded_note_folders.insert(n.id);
+                    }
+                }
+                if self
+                    .selected_folder_id
+                    .is_some_and(|fid| !self.snap.notes.iter().any(|n| n.id == fid && n.is_folder))
                 {
-                    self.selected_note_id = Some(first.id);
-                    self.note_body_draft = first.body.clone();
-                    self.note_canvas
-                        .sync_from_markdown(Some(first.id), &first.title, &first.body);
-                    self.note_canvas.open_block_menu = None;
-                    self.note_canvas.slash_selected_idx = 0;
+                    self.selected_folder_id = None;
+                }
+                self.open_note_tabs
+                    .retain(|id| self.snap.notes.iter().any(|n| n.id == *id && !n.is_folder));
+                if prev_note.is_none_or(|id| {
+                    !self.snap.notes.iter().any(|n| n.id == id && !n.is_folder)
+                }) {
+                    if let Some(first) = self.snap.notes.iter().find(|n| !n.is_folder) {
+                        self.selected_note_id = Some(first.id);
+                        if !self.open_note_tabs.contains(&first.id) {
+                            self.open_note_tabs.push(first.id);
+                        }
+                        self.note_body_draft = first.body.clone();
+                        self.note_canvas
+                            .sync_from_markdown(Some(first.id), &first.title, &first.body);
+                        self.note_canvas.open_block_menu = None;
+                        self.note_canvas.slash_selected_idx = 0;
+                    } else {
+                        self.selected_note_id = None;
+                        self.note_body_draft.clear();
+                        self.note_canvas.sync_from_markdown(None, "", "");
+                    }
                 } else if let Some(sel_id) = self.selected_note_id
-                    && let Some(note) = self.snap.notes.iter().find(|n| n.id == sel_id)
+                    && let Some(note) = self
+                        .snap
+                        .notes
+                        .iter()
+                        .find(|n| n.id == sel_id && !n.is_folder)
                     && (!self.note_canvas.dirty || self.note_canvas.note_id != Some(sel_id))
                 {
                     if self.note_editor_mode == crate::state::NoteEditorMode::Wysiwyg
@@ -1202,6 +1656,17 @@ impl SjglApp {
                     format!("笔记已保存（D13 新同步 {created_count} 项实体）"),
                 );
             }
+            AppMsg::NoteCreated { note_id, is_folder } => {
+                if is_folder {
+                    self.expanded_note_folders.insert(note_id);
+                    self.selected_folder_id = Some(note_id);
+                } else {
+                    self.selected_note_id = Some(note_id);
+                    if !self.open_note_tabs.contains(&note_id) {
+                        self.open_note_tabs.push(note_id);
+                    }
+                }
+            }
             AppMsg::NoteImageSaved { url, caption } => {
                 self.note_canvas
                     .insert_uploaded_image(&url, caption.as_deref());
@@ -1254,6 +1719,12 @@ impl App for SjglApp {
             self.render_header(ui);
 
             ui.row().fill().children(|ui| {
+                // 仅在「笔记」视图显示左侧文件夹树边栏
+                if self.active_tab == Tab::Notes && self.notes_sidebar_open {
+                    views::notes::render_left_sidebar(self, ui);
+                    divider_v(ui, border);
+                }
+
                 // 主工作区
                 ui.scroll().fill().children(|ui| {
                     ui.column().w_fill().p(16).gap(12).children(|ui| match self.active_tab {
@@ -1301,39 +1772,25 @@ impl App for SjglApp {
             ui.waker().wake();
         }
 
-        // Esc 守卫：仅当弹窗在绘制前后均未打开且富文本浮层未打开时，才允许 Esc 触发关闭主窗至托盘
+        // Esc 守卫：仅当弹窗、树内联输入与富文本浮层均未打开时，才允许 Esc 触发关闭主窗至托盘
         let modal_is_open = views::modals::any_open(ui);
         let esc_pressed = ui.key_pressed(Key::Escape);
         if esc_pressed
             && !modal_was_open
             && !modal_is_open
-            && (self.note_canvas.open_block_menu.is_some()
-                || self.note_canvas.session.slash_query().is_some())
+            && self.note_tree_inline_op.is_some()
         {
-            if self.note_canvas.open_block_menu.take().is_some() {
-                self.note_canvas.invalidate_layout();
-            }
-            if let Some((bid, slash_at, _)) = self.note_canvas.session.slash_query() {
-                let end = self
-                    .note_canvas
-                    .session
-                    .core()
-                    .sel
-                    .head
-                    .offset
-                    .min(self.note_canvas.session.core().len_of(bid));
-                if slash_at <= end {
-                    self.note_canvas
-                        .session
-                        .core_mut()
-                        .replace_in_block(bid, slash_at..end, "");
-                    self.note_canvas.session.bump();
-                    self.note_canvas.dirty = true;
-                    self.note_body_draft = self.note_canvas.to_markdown();
-                }
-                self.note_canvas.slash_selected_idx = 0;
-                self.note_canvas.invalidate_layout();
-            }
+            self.note_tree_inline_op = None;
+            self.note_tree_inline_draft.clear();
+        } else if esc_pressed && !modal_was_open && !modal_is_open && self.note_find_open {
+            self.note_find_open = false;
+            self.note_canvas.set_find_highlight("", 0);
+        } else if esc_pressed
+            && !modal_was_open
+            && !modal_is_open
+            && self.note_canvas.has_active_popover()
+        {
+            self.note_canvas.dismiss_popovers();
         } else if should_escape_hide_window(modal_was_open, modal_is_open, esc_pressed)
             && !self.headless_demo
             && self.settings.close_to_tray
@@ -1510,4 +1967,59 @@ impl App for SjglApp {
             app.quit();
         }
     }
+}
+
+/// 将正文中首个位于代码块之外的未链接 `target_title` 替换为 `[[target_title]]`。
+pub fn link_first_mention(body: &str, target_title: &str) -> Option<String> {
+    let clean = target_title.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let t_lower = clean.to_lowercase();
+    let mut in_fence = false;
+    let mut changed = false;
+    let mut out = Vec::new();
+    for line in body.split('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            out.push(line.to_string());
+            continue;
+        }
+        if !in_fence && !changed {
+            // 按行跳过已有的 [[...]] 区间再匹配
+            let mut cursor = 0usize;
+            let mut replaced = None;
+            while cursor < line.len() {
+                let rest = &line[cursor..];
+                if rest.starts_with("[[")
+                    && let Some(end) = rest.find("]]")
+                {
+                    cursor += end + 2;
+                    continue;
+                }
+                if let Some(sub) = rest.get(..clean.len())
+                    && sub.to_lowercase() == t_lower
+                {
+                    replaced = Some((cursor, cursor + clean.len()));
+                    break;
+                }
+                let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+                cursor += ch_len;
+            }
+            if let Some((s, e)) = replaced {
+                let orig = &line[s..e];
+                let repl = if orig == clean {
+                    format!("[[{clean}]]")
+                } else {
+                    format!("[[{clean}|{orig}]]")
+                };
+                out.push(format!("{}{repl}{}", &line[..s], &line[e..]));
+                changed = true;
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    changed.then(|| out.join("\n"))
 }

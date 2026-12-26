@@ -235,6 +235,45 @@ fn unescape_attached_anchors(md: &str, attached: &HashSet<&str>) -> String {
     lines.join("\n")
 }
 
+/// 在围栏代码块之外还原 `fdl_core::markdown::export` 对有效 `[[目标]]` 双链的转义
+/// （`\[\[...\]\]` → `[[...]]`），避免保存后丢失双链与反向链接扫描。
+fn unescape_wikilinks(md: &str) -> String {
+    if !md.contains(r"\[\[") {
+        return md.to_string();
+    }
+    let outside: HashSet<usize> = crate::fence::lines_outside_fences(md)
+        .into_iter()
+        .map(|(idx, _)| idx)
+        .collect();
+    let mut lines: Vec<String> = md.split('\n').map(str::to_string).collect();
+    for (idx, line) in lines.iter_mut().enumerate() {
+        if !outside.contains(&idx) || !line.contains(r"\[\[") {
+            continue;
+        }
+        let mut out = String::with_capacity(line.len());
+        let mut rest = line.as_str();
+        while let Some(open) = rest.find(r"\[\[") {
+            out.push_str(&rest[..open]);
+            let after_open = &rest[open + 4..];
+            if let Some(close) = after_open.find(r"\]\]") {
+                let inner = &after_open[..close];
+                if !inner.trim().is_empty() && !inner.contains('\n') && !inner.contains(r"\[") {
+                    out.push_str("[[");
+                    out.push_str(inner);
+                    out.push_str("]]");
+                    rest = &after_open[close + 4..];
+                    continue;
+                }
+            }
+            out.push_str(r"\[\[");
+            rest = after_open;
+        }
+        out.push_str(rest);
+        *line = out;
+    }
+    lines.join("\n")
+}
+
 fn default_callout_kind() -> BlockKind {
     BlockKind::Callout {
         emoji: "💡".into(),
@@ -370,7 +409,8 @@ impl RichEditorSession {
 
         restore_anchors(&mut doc.blocks, &self.anchors, &mut attached);
         let rendered = engine::render_markdown(&doc);
-        unescape_attached_anchors(&rendered, &attached)
+        let with_anchors = unescape_attached_anchors(&rendered, &attached);
+        unescape_wikilinks(&with_anchors)
     }
 
     pub fn core(&self) -> &Core {
@@ -756,6 +796,38 @@ impl RichEditorSession {
         let next_id = self.core.ensure_paragraph_after(img_id);
         self.core.sel = Selection::caret(Pos::new(next_id, 0));
         self.bump();
+    }
+
+    pub fn image_width_of(&self, block_id: BlockId) -> Option<f32> {
+        let blk = self.core.block(block_id)?;
+        match &blk.kind {
+            BlockKind::Image { width, .. } => *width,
+            _ => None,
+        }
+    }
+
+    /// 设置图片块显示宽度（像素，夹取 `80.0..=1600.0` 并取整；`None` 恢复原始大小）。
+    ///
+    /// 直接通过 `self.core.block_mut` 更新（不能走 `turn_into`，后者对非文本块直接返回）。
+    pub fn set_image_width(&mut self, block_id: BlockId, width: Option<f32>) -> bool {
+        let Some(blk) = self.core.block_mut(block_id) else {
+            return false;
+        };
+        let BlockKind::Image {
+            width: w,
+            height: h,
+            share,
+            ..
+        } = &mut blk.kind
+        else {
+            return false;
+        };
+        *w = width.map(|v| v.clamp(80.0, 1600.0).round());
+        *h = None;
+        *share = None;
+        blk.align = fdl_core::model::Align::Center;
+        self.bump();
+        true
     }
 
     pub fn insert_time_directive(&mut self, span: &str, desc: &str) {
@@ -1153,4 +1225,252 @@ impl RichEditorSession {
             }
         }
     }
+
+    // ---- 思源对齐：双链补全 / 块折叠 / 块属性 / 大纲统计 / 文内查找 ----
+
+    /// 若当前处于折叠光标且非代码块内、光标前存在未闭合的 `[[<query>`
+    /// （中间无 `]]` 与换行且长度 <= 64 字符），返回 `(block_id, open_byte_offset, query)`。
+    pub fn wikilink_query(&self) -> Option<(BlockId, usize, String)> {
+        if !self.core.sel.is_collapsed()
+            || self.core.in_block_mode()
+            || self.core.cell_sel.is_some()
+        {
+            return None;
+        }
+        let p = self.core.sel.head;
+        if p.block == TITLE || self.core.is_code(p.block) {
+            return None;
+        }
+        let t = self.core.text_of(p.block)?;
+        let end = t.text.floor_char_boundary(p.offset.min(t.len()));
+        let before = &t.text[..end];
+        let open_at = before.rfind("[[")?;
+        let query = &before[open_at + 2..];
+        if query.contains("]]") || query.contains('\n') || query.chars().count() > 64 {
+            return None;
+        }
+        Some((p.block, open_at, query.to_string()))
+    }
+
+    /// 用 `[[target_title]]` 替换当前未闭合的 `[[<query>` 并把光标放在 `]]` 之后。
+    pub fn apply_wikilink(&mut self, target_title: &str) -> bool {
+        let Some((bid, open_at, _)) = self.wikilink_query() else {
+            return false;
+        };
+        let end = self.core.sel.head.offset.min(self.core.len_of(bid));
+        let clean = target_title.replace(['[', ']', '\n', '\r'], "").trim().to_string();
+        if clean.is_empty() {
+            return false;
+        }
+        let replacement = format!("[[{clean}]]");
+        let caret_off = open_at + replacement.len();
+        self.core.replace_in_block(bid, open_at..end, &replacement);
+        self.core.sel = Selection::caret(Pos::new(bid, caret_off));
+        self.bump();
+        true
+    }
+
+    /// 切换指定块（标题 / 列表项 / 引用 / 提示框 / 代码块）的折叠状态。
+    pub fn toggle_fold(&mut self, id: BlockId) -> bool {
+        let Some(blk) = self.core.block(id) else {
+            return false;
+        };
+        let next = !blk.folded;
+        if matches!(blk.kind, BlockKind::Code { .. }) {
+            let changed = self.core.set_code_folded(id, next);
+            if changed {
+                self.bump();
+            }
+            return changed;
+        }
+        self.core.toggle_fold(id);
+        self.bump();
+        true
+    }
+
+    pub fn is_folded(&self, id: BlockId) -> bool {
+        self.core.block(id).is_some_and(|b| b.folded)
+    }
+
+    /// 设置块级背景色（思源色板名或 `None` 清除）。
+    pub fn set_block_bg(&mut self, id: BlockId, color: Option<&str>) {
+        self.core
+            .set_block_bg(&[id], color.map(|c| ColorName(c.to_string())));
+        self.bump();
+    }
+
+    /// 修改代码块语言标签。
+    pub fn set_code_lang(&mut self, id: BlockId, lang: &str) -> bool {
+        let Some(blk) = self.core.block_mut(id) else {
+            return false;
+        };
+        let BlockKind::Code { lang: cur, .. } = &mut blk.kind else {
+            return false;
+        };
+        *cur = lang.trim().to_string();
+        self.bump();
+        true
+    }
+
+    /// 修改提示框（Callout）类型并联动更新 Emoji 图标。
+    pub fn set_callout_type(&mut self, id: BlockId, md_type: &str) -> bool {
+        let Some(blk) = self.core.block_mut(id) else {
+            return false;
+        };
+        let BlockKind::Callout { md, emoji, .. } = &mut blk.kind else {
+            return false;
+        };
+        let (norm, em) = match md_type.trim().to_ascii_lowercase().as_str() {
+            "note" => ("note", "📝"),
+            "warning" | "warn" => ("warning", "⚠️"),
+            "important" | "imp" => ("important", "❗"),
+            "caution" => ("caution", "🔥"),
+            _ => ("tip", "💡"),
+        };
+        *md = Some(norm.to_string());
+        *emoji = em.to_string();
+        self.bump();
+        true
+    }
+
+    /// 清除当前选区（或待输入）的全部行内格式与颜色。
+    pub fn clear_inline_marks(&mut self) {
+        self.apply_or_pending(|m| {
+            *m = Marks::default();
+        });
+    }
+
+    /// 实时文档大纲：按文档顺序返回 `(block_id, level, heading_plain_text)`。
+    pub fn live_outline(&self) -> Vec<(BlockId, u8, String)> {
+        fn walk(blocks: &[Block], out: &mut Vec<(BlockId, u8, String)>) {
+            for b in blocks {
+                if let BlockKind::Heading { level, .. } = b.kind {
+                    out.push((b.id, level.clamp(1, 6), b.text.plain_text()));
+                }
+                walk(&b.children, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.core.doc.blocks, &mut out);
+        out
+    }
+
+    /// 实时文档统计（字数 / 块数 / 待办完成度 / 双链数）。
+    pub fn stats(&self) -> DocStats {
+        fn walk(blocks: &[Block], st: &mut DocStats) {
+            for b in blocks {
+                st.blocks += 1;
+                st.chars += b.text.text.chars().filter(|c| !c.is_whitespace()).count();
+                if let BlockKind::Todo { done } = b.kind {
+                    st.todos_total += 1;
+                    if done {
+                        st.todos_done += 1;
+                    }
+                }
+                if !matches!(b.kind, BlockKind::Code { .. }) {
+                    // 计入 fdl_core 已解析的 `quiet-wiki:` 双链 run
+                    for (_, m) in b.text.spans() {
+                        if m.link
+                            .as_deref()
+                            .is_some_and(|u| u.starts_with("quiet-wiki:"))
+                        {
+                            st.wikilinks += 1;
+                        }
+                    }
+                    // 同时计入编辑中尚未重解析的字面量 `[[...]]`
+                    let s = b.text.text.as_str();
+                    let mut rest = s;
+                    while let Some(a) = rest.find("[[") {
+                        let after = &rest[a + 2..];
+                        if let Some(e) = after.find("]]") {
+                            if !after[..e].trim().is_empty() && !after[..e].contains('\n') {
+                                st.wikilinks += 1;
+                            }
+                            rest = &after[e + 2..];
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                walk(&b.children, st);
+                if let BlockKind::Table(t) = &b.kind {
+                    for cell in t.rows.iter().flatten() {
+                        walk(&cell.blocks, st);
+                    }
+                }
+            }
+        }
+        let mut st = DocStats::default();
+        walk(&self.core.doc.blocks, &mut st);
+        st
+    }
+
+    /// 文内不区分大小写查找，按文档顺序返回 `(block_id, byte_start, byte_end)`。
+    pub fn find_matches(&self, query: &str) -> Vec<(BlockId, usize, usize)> {
+        let q_lower = query.trim().to_lowercase();
+        if q_lower.is_empty() {
+            return Vec::new();
+        }
+        fn scan_text(bid: BlockId, text: &str, q_lower: &str, out: &mut Vec<(BlockId, usize, usize)>) {
+            // 按字符逐一建立 lowercase 字节偏移映射，避免大小写变长导致越界 panic
+            let mut lower = String::with_capacity(text.len());
+            let mut map: Vec<(usize, usize)> = Vec::new();
+            for (bi, ch) in text.char_indices() {
+                let l_start = lower.len();
+                for lc in ch.to_lowercase() {
+                    lower.push(lc);
+                }
+                let l_end = lower.len();
+                map.push((l_start, bi));
+                let _ = l_end;
+            }
+            let total_orig = text.len();
+            let mut offset = 0usize;
+            while let Some(rel) = lower[offset..].find(q_lower) {
+                let l_start = offset + rel;
+                let l_end = l_start + q_lower.len();
+                let o_start = map
+                    .iter()
+                    .find(|(ls, _)| *ls >= l_start)
+                    .map_or(total_orig, |(_, os)| *os);
+                let o_end = map
+                    .iter()
+                    .find(|(ls, _)| *ls >= l_end)
+                    .map_or(total_orig, |(_, os)| *os);
+                if o_start < o_end {
+                    out.push((bid, o_start, o_end));
+                }
+                offset = l_end.max(offset + 1);
+                while offset < lower.len() && !lower.is_char_boundary(offset) {
+                    offset += 1;
+                }
+            }
+        }
+        fn walk(blocks: &[Block], q_lower: &str, out: &mut Vec<(BlockId, usize, usize)>) {
+            for b in blocks {
+                if b.id != TITLE && b.kind.has_text() {
+                    scan_text(b.id, &b.text.text, q_lower, out);
+                }
+                walk(&b.children, q_lower, out);
+                if let BlockKind::Table(t) = &b.kind {
+                    for cell in t.rows.iter().flatten() {
+                        walk(&cell.blocks, q_lower, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.core.doc.blocks, &q_lower, &mut out);
+        out
+    }
+}
+
+/// 实时文档统计快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DocStats {
+    pub chars: usize,
+    pub blocks: usize,
+    pub todos_done: usize,
+    pub todos_total: usize,
+    pub wikilinks: usize,
 }

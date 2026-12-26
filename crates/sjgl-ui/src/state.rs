@@ -1,6 +1,6 @@
 //! 纯 UI 视图模型与可单测的纯逻辑（无 IO、无 DB 依赖，方便离屏 PNG 回归测试）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 use sjgl_core::{AnchorId, Id, RiskLevel, TaskStatus};
@@ -77,6 +77,12 @@ pub enum SettingsSubTab {
 pub enum NoteEditorMode {
     Wysiwyg,
     SourceSplit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotesSidebarMode {
+    Tree,
+    Tags,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +173,8 @@ pub struct NoteVm {
     pub project_id: Option<Id>,
     pub project_name: Option<String>,
     pub task_id: Option<Id>,
+    pub parent_note_id: Option<Id>,
+    pub is_folder: bool,
     pub pinned: bool,
     pub archived: bool,
     pub auto_extract_tasks: bool,
@@ -175,6 +183,323 @@ pub struct NoteVm {
     pub outline: Vec<(u8, String)>,
     pub backlinks: Vec<String>,
     pub revisions: Vec<NoteRevisionVm>,
+}
+
+/// 笔记左侧边栏树行（纯视图模型，供 `views::notes::render_left_sidebar` 渲染）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteTreeRow {
+    pub id: Id,
+    pub depth: usize,
+    pub is_folder: bool,
+    pub has_children: bool,
+    pub expanded: bool,
+    pub child_note_count: usize,
+}
+
+/// 左侧边栏内联操作状态（新建文件夹 / 重命名）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteTreeInlineOp {
+    CreateFolder { parent_id: Option<Id> },
+    Rename { target_id: Id },
+}
+
+/// 构造安全无环的笔记/文件夹树形展平列表。
+///
+/// - 孤儿节点（`parent_note_id` 指向不存在项）自动提升到根节点；
+/// - 同一层文件夹优先（按标题升序），普通笔记置顶优先（保持原有相对顺序）；
+/// - 非空 `search` 时仅保留匹配节点及其全部祖先（祖先强制展开）。
+pub fn build_note_tree_rows(
+    notes: &[NoteVm],
+    expanded: &HashSet<Id>,
+    search: &str,
+) -> Vec<NoteTreeRow> {
+    let by_id: HashMap<Id, &NoteVm> = notes.iter().map(|n| (n.id, n)).collect();
+    let mut children_map: HashMap<Option<Id>, Vec<Id>> = HashMap::new();
+    for n in notes {
+        let key = n.parent_note_id.filter(|pid| by_id.contains_key(pid));
+        children_map.entry(key).or_default().push(n.id);
+    }
+
+    for kids in children_map.values_mut() {
+        kids.sort_by(|a, b| {
+            let na = by_id[a];
+            let nb = by_id[b];
+            match (na.is_folder, nb.is_folder) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                (true, true) => na.title.to_lowercase().cmp(&nb.title.to_lowercase()),
+                (false, false) => nb.pinned.cmp(&na.pinned),
+            }
+        });
+    }
+
+    let q = search.trim().to_ascii_lowercase();
+    let include_set: Option<HashSet<Id>> = if q.is_empty() {
+        None
+    } else {
+        let mut keep = HashSet::new();
+        for n in notes {
+            let matched = n.title.to_ascii_lowercase().contains(&q)
+                || n.body.to_ascii_lowercase().contains(&q)
+                || n.tags
+                    .iter()
+                    .any(|tg| tg.to_ascii_lowercase().contains(&q));
+            if matched {
+                keep.insert(n.id);
+                let mut cur = n.parent_note_id;
+                let mut steps = 0usize;
+                while let Some(pid) = cur {
+                    if steps > 1024 || !by_id.contains_key(&pid) || !keep.insert(pid) {
+                        break;
+                    }
+                    cur = by_id[&pid].parent_note_id;
+                    steps += 1;
+                }
+            }
+        }
+        Some(keep)
+    };
+
+    fn count_desc_notes(
+        id: Id,
+        by_id: &HashMap<Id, &NoteVm>,
+        children_map: &HashMap<Option<Id>, Vec<Id>>,
+        visited: &mut HashSet<Id>,
+    ) -> usize {
+        if !visited.insert(id) {
+            return 0;
+        }
+        let mut total = 0;
+        if let Some(kids) = children_map.get(&Some(id)) {
+            for &kid in kids {
+                if let Some(m) = by_id.get(&kid) {
+                    if !m.is_folder {
+                        total += 1;
+                    }
+                    total += count_desc_notes(kid, by_id, children_map, visited);
+                }
+            }
+        }
+        total
+    }
+
+    fn walk(
+        parent: Option<Id>,
+        depth: usize,
+        by_id: &HashMap<Id, &NoteVm>,
+        children_map: &HashMap<Option<Id>, Vec<Id>>,
+        expanded: &HashSet<Id>,
+        include_set: Option<&HashSet<Id>>,
+        visited: &mut HashSet<Id>,
+        out: &mut Vec<NoteTreeRow>,
+    ) {
+        let Some(kids) = children_map.get(&parent) else {
+            return;
+        };
+        for &id in kids {
+            if include_set.is_some_and(|s| !s.contains(&id)) {
+                continue;
+            }
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(n) = by_id.get(&id) else {
+                continue;
+            };
+            let has_children = children_map
+                .get(&Some(id))
+                .is_some_and(|v| v.iter().any(|kid| include_set.is_none_or(|s| s.contains(kid))));
+            let is_expanded = include_set.is_some() || expanded.contains(&id);
+            let child_note_count = if n.is_folder || has_children {
+                let mut cv = HashSet::new();
+                count_desc_notes(id, by_id, children_map, &mut cv)
+            } else {
+                0
+            };
+            out.push(NoteTreeRow {
+                id,
+                depth,
+                is_folder: n.is_folder,
+                has_children,
+                expanded: is_expanded,
+                child_note_count,
+            });
+            if has_children && is_expanded {
+                walk(
+                    Some(id),
+                    depth + 1,
+                    by_id,
+                    children_map,
+                    expanded,
+                    include_set,
+                    visited,
+                    out,
+                );
+            }
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut out = Vec::with_capacity(notes.len());
+    walk(
+        None,
+        0,
+        &by_id,
+        &children_map,
+        expanded,
+        include_set.as_ref(),
+        &mut visited,
+        &mut out,
+    );
+    out
+}
+
+/// 生成「移至」下拉列表候选目标（排除自身及自身全部子孙节点，防止目录成环）。
+pub fn valid_move_targets(notes: &[NoteVm], moving_id: Id) -> Vec<(String, String)> {
+    let by_id: HashMap<Id, &NoteVm> = notes.iter().map(|n| (n.id, n)).collect();
+    let mut children_map: HashMap<Option<Id>, Vec<Id>> = HashMap::new();
+    for n in notes {
+        let key = n.parent_note_id.filter(|pid| by_id.contains_key(pid));
+        children_map.entry(key).or_default().push(n.id);
+    }
+
+    let mut forbidden = HashSet::new();
+    let mut stack = vec![moving_id];
+    while let Some(cur) = stack.pop() {
+        if !forbidden.insert(cur) {
+            continue;
+        }
+        if let Some(kids) = children_map.get(&Some(cur)) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+
+    let mut targets = vec![(String::new(), "根目录".to_string())];
+    let mut parent_paths: Vec<(String, String)> = notes
+        .iter()
+        .filter(|n| !forbidden.contains(&n.id))
+        .map(|item| {
+            let mut parts = vec![item.title.clone()];
+            let mut cur = item.parent_note_id;
+            let mut steps = 0usize;
+            while let Some(pid) = cur {
+                if steps > 64 {
+                    break;
+                }
+                let Some(anc) = by_id.get(&pid) else {
+                    break;
+                };
+                parts.push(anc.title.clone());
+                cur = anc.parent_note_id;
+                steps += 1;
+            }
+            parts.reverse();
+            let prefix = if item.is_folder { "📁 " } else { "📄 " };
+            (item.id.to_string(), format!("{prefix}{}", parts.join(" / ")))
+        })
+        .collect();
+    parent_paths.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    targets.extend(parent_paths);
+    targets
+}
+
+/// 聚合全部非文件夹笔记标签，按频次降序、名称升序返回 `(tag, count)`。
+pub fn collect_note_tags(notes: &[NoteVm]) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for n in notes {
+        if n.is_folder {
+            continue;
+        }
+        for tg in &n.tags {
+            let trimmed = tg.trim();
+            if !trimmed.is_empty() {
+                *counts.entry(trimmed.to_string()).or_default() += 1;
+            }
+        }
+    }
+    let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    out
+}
+
+/// 在其他非文件夹笔记中扫描对 `active.title` 的 `[[反向链接]]` 与未链接提及。
+///
+/// 返回 `(backlinks, unlinked_mentions)`，每项为 `(source_id, source_title, snippet_line)`。
+pub fn find_backlinks_and_mentions(
+    notes: &[NoteVm],
+    active: &NoteVm,
+) -> (Vec<(Id, String, String)>, Vec<(Id, String, String)>) {
+    let title = active.title.trim();
+    if title.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let t_lower = title.to_lowercase();
+    let check_unlinked = title.chars().count() >= 2;
+    let mut backlinks = Vec::new();
+    let mut mentions = Vec::new();
+
+    for n in notes {
+        if n.is_folder || n.id == active.id {
+            continue;
+        }
+        let mut bl_snippet: Option<String> = None;
+        let mut ul_snippet: Option<String> = None;
+        let mut in_fence = false;
+
+        for raw in n.body.lines() {
+            let trimmed = raw.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            let (clean, _) = strip_trailing_anchor(raw);
+            let line_lower = clean.to_lowercase();
+
+            // 匹配 [[title]] 或 [[title|alias]]
+            let mut has_wiki_hit = false;
+            let mut rest = clean;
+            let mut scrubbed = String::with_capacity(clean.len());
+            while let Some(a) = rest.find("[[") {
+                scrubbed.push_str(&rest[..a]);
+                let after = &rest[a + 2..];
+                if let Some(e) = after.find("]]") {
+                    let inner = &after[..e];
+                    let target = inner.split('|').next().unwrap_or(inner).trim();
+                    if target.to_lowercase() == t_lower {
+                        has_wiki_hit = true;
+                    }
+                    rest = &after[e + 2..];
+                } else {
+                    scrubbed.push_str("[[");
+                    rest = after;
+                    break;
+                }
+            }
+            scrubbed.push_str(rest);
+
+            if has_wiki_hit && bl_snippet.is_none() {
+                bl_snippet = Some(clean.trim().to_string());
+            } else if check_unlinked
+                && !has_wiki_hit
+                && ul_snippet.is_none()
+                && line_lower.contains(&t_lower)
+                && scrubbed.to_lowercase().contains(&t_lower)
+            {
+                ul_snippet = Some(clean.trim().to_string());
+            }
+        }
+
+        if let Some(snip) = bl_snippet {
+            backlinks.push((n.id, n.title.clone(), snip));
+        } else if let Some(snip) = ul_snippet {
+            mentions.push((n.id, n.title.clone(), snip));
+        }
+    }
+
+    (backlinks, mentions)
 }
 
 #[derive(Debug, Clone)]
@@ -570,6 +895,9 @@ impl WorkspaceSnapshot {
         let t5 = Uuid::from_u128(0x3005);
         let t6 = Uuid::from_u128(0x3006);
 
+        let f_product = Uuid::from_u128(0x4f01);
+        let f_arch = Uuid::from_u128(0x4f02);
+        let f_handbook = Uuid::from_u128(0x4f03);
         let n1 = Uuid::from_u128(0x4001);
         let n2 = Uuid::from_u128(0x4002);
         let n3 = Uuid::from_u128(0x4003);
@@ -873,6 +1201,63 @@ impl WorkspaceSnapshot {
             ],
             notes: vec![
                 NoteVm {
+                    id: f_product,
+                    title: "产品与发布".into(),
+                    visibility: "org".into(),
+                    body: String::new(),
+                    project_id: Some(p_core),
+                    project_name: Some("sjgl 桌面工作台".into()),
+                    task_id: None,
+                    parent_note_id: None,
+                    is_folder: true,
+                    pinned: false,
+                    archived: false,
+                    auto_extract_tasks: false,
+                    tags: vec![],
+                    updated_label: "10 分钟前".into(),
+                    outline: vec![],
+                    backlinks: vec![],
+                    revisions: vec![],
+                },
+                NoteVm {
+                    id: f_arch,
+                    title: "架构设计".into(),
+                    visibility: "org".into(),
+                    body: String::new(),
+                    project_id: Some(p_sync),
+                    project_name: Some("双向同步引擎 v1".into()),
+                    task_id: None,
+                    parent_note_id: Some(f_product),
+                    is_folder: true,
+                    pinned: false,
+                    archived: false,
+                    auto_extract_tasks: false,
+                    tags: vec![],
+                    updated_label: "1 小时前".into(),
+                    outline: vec![],
+                    backlinks: vec![],
+                    revisions: vec![],
+                },
+                NoteVm {
+                    id: f_handbook,
+                    title: "工程手册".into(),
+                    visibility: "private".into(),
+                    body: String::new(),
+                    project_id: Some(p_docs),
+                    project_name: Some("Quiet.md 迁移文档".into()),
+                    task_id: None,
+                    parent_note_id: None,
+                    is_folder: true,
+                    pinned: false,
+                    archived: false,
+                    auto_extract_tasks: false,
+                    tags: vec![],
+                    updated_label: "昨天".into(),
+                    outline: vec![],
+                    backlinks: vec![],
+                    revisions: vec![],
+                },
+                NoteVm {
                     id: n1,
                     title: "M6 发布与验收清单".into(),
                     visibility: "org".into(),
@@ -880,6 +1265,8 @@ impl WorkspaceSnapshot {
                     project_id: Some(p_core),
                     project_name: Some("sjgl 桌面工作台".into()),
                     task_id: Some(t3),
+                    parent_note_id: Some(f_product),
+                    is_folder: false,
                     pinned: true,
                     archived: false,
                     auto_extract_tasks: true,
@@ -910,6 +1297,8 @@ impl WorkspaceSnapshot {
                     project_id: Some(p_sync),
                     project_name: Some("双向同步引擎 v1".into()),
                     task_id: Some(t5),
+                    parent_note_id: Some(f_arch),
+                    is_folder: false,
                     pinned: false,
                     archived: false,
                     auto_extract_tasks: true,
@@ -927,6 +1316,8 @@ impl WorkspaceSnapshot {
                     project_id: Some(p_docs),
                     project_name: Some("Quiet.md 迁移文档".into()),
                     task_id: None,
+                    parent_note_id: Some(f_handbook),
+                    is_folder: false,
                     pinned: false,
                     archived: false,
                     auto_extract_tasks: false,
@@ -1358,5 +1749,54 @@ mod tests {
         assert!(!should_escape_hide_window(true, true, true));
         assert!(should_escape_hide_window(false, false, true));
         assert!(!should_escape_hide_window(false, false, false));
+    }
+
+    #[test]
+    fn note_tree_rows_and_valid_move_targets_handle_nesting_and_search() {
+        let snap = WorkspaceSnapshot::demo();
+        let all_folders: HashSet<Id> = snap
+            .notes
+            .iter()
+            .filter(|n| n.is_folder)
+            .map(|n| n.id)
+            .collect();
+        let rows = build_note_tree_rows(&snap.notes, &all_folders, "");
+        assert_eq!(rows.len(), 6);
+        // 根目录文件夹 "产品与发布" 与 "工程手册" 在 depth 0
+        assert!(rows[0].is_folder && rows[0].depth == 0);
+        let f_product = rows[0].id;
+        assert_eq!(rows[0].child_note_count, 2);
+        // 展开时子节点在 depth >= 1
+        assert!(rows.iter().any(|r| r.depth == 2));
+
+        // 折叠 "产品与发布" 后应隐藏其子节点
+        let mut collapsed = all_folders.clone();
+        collapsed.remove(&f_product);
+        let c_rows = build_note_tree_rows(&snap.notes, &collapsed, "");
+        assert_eq!(c_rows.len(), 3); // 产品与发布, 工程手册, Quiet.md patch 维护指南
+
+        // 搜索强制展开祖先链
+        let s_rows = build_note_tree_rows(&snap.notes, &HashSet::new(), "3-way");
+        assert_eq!(s_rows.len(), 3); // 产品与发布 -> 架构设计 -> 同步协议 3-way 合并记录
+
+        // 移动候选排除自身及子孙（包含子文件夹与子文档），同时保留其他文件夹与普通笔记（支持思源子文档嵌套）
+        let targets = valid_move_targets(&snap.notes, f_product);
+        assert_eq!(targets[0], (String::new(), "根目录".to_string()));
+        assert!(!targets.iter().any(|(id, _)| id == &f_product.to_string()));
+        assert!(!targets.iter().any(|(_, label)| label.contains("架构设计")));
+        assert!(targets.iter().any(|(_, label)| label == "📁 工程手册"));
+        assert!(targets.iter().any(|(_, label)| label.starts_with("📄 ")));
+
+        // 标签聚合统计
+        let tags = collect_note_tags(&snap.notes);
+        assert!(tags.iter().any(|(tg, cnt)| tg == "M6" && *cnt == 1));
+        assert!(tags.iter().any(|(tg, cnt)| tg == "sync" && *cnt == 1));
+
+        // 反向链接与未链接提及扫描
+        let n1 = snap.notes.iter().find(|n| n.title == "M6 发布与验收清单").unwrap();
+        let (bls, mentions) = find_backlinks_and_mentions(&snap.notes, n1);
+        assert_eq!(bls.len(), 1);
+        assert_eq!(bls[0].1, "同步协议 3-way 合并记录");
+        assert!(mentions.is_empty());
     }
 }

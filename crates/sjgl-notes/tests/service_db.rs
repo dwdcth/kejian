@@ -418,3 +418,42 @@ async fn d13_auto_extract_off_skips_directives() {
     assert_eq!(out2.created_total(), 2);
     assert!(m2.body.contains("^t_") && m2.body.contains("^e_"));
 }
+
+#[tokio::test]
+async fn folder_move_cycle_guard_and_delete_reparents_children() {
+    let (_db, svc, org, alice, _bob) = setup().await;
+
+    let mut f_root = new_note(org, alice, "根目录文件夹", "");
+    f_root.format = NoteFormat::Folder;
+    f_root.auto_extract_tasks = false;
+    let root = svc.create_note(f_root).await.unwrap();
+    assert_eq!(root.format_enum(), NoteFormat::Folder);
+
+    let mut f_sub = new_note(org, alice, "子文件夹", "");
+    f_sub.format = NoteFormat::Folder;
+    f_sub.auto_extract_tasks = false;
+    let sub = svc.create_note(f_sub).await.unwrap();
+
+    let moved_sub = svc.move_note(org, sub.id, Some(root.id)).await.unwrap();
+    assert_eq!(moved_sub.parent_note_id, Some(root.id));
+
+    let note = svc.create_note(new_note(org, alice, "设计文档", "正文")).await.unwrap();
+    let moved_note = svc.move_note(org, note.id, Some(sub.id)).await.unwrap();
+    assert_eq!(moved_note.parent_note_id, Some(sub.id));
+
+    // Reject self move and ancestor->descendant cycle
+    assert!(matches!(
+        svc.move_note(org, root.id, Some(root.id)).await,
+        Err(SjglError::BadRequest(_))
+    ));
+    assert!(matches!(
+        svc.move_note(org, root.id, Some(sub.id)).await,
+        Err(SjglError::BadRequest(_))
+    ));
+
+    // Deleting sub-folder reparents child note up to root instead of orphaning it
+    svc.delete_note_or_folder(org, sub.id).await.unwrap();
+    assert!(matches!(svc.get_note(org, sub.id).await, Err(SjglError::NotFound(_))));
+    let after = svc.get_note(org, note.id).await.unwrap();
+    assert_eq!(after.parent_note_id, Some(root.id));
+}

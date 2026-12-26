@@ -163,6 +163,7 @@ impl ConflictStatus {
 pub enum NoteFormat {
     Markdown,
     Docxml,
+    Folder,
 }
 
 impl NoteFormat {
@@ -170,6 +171,7 @@ impl NoteFormat {
         match self {
             Self::Markdown => "markdown",
             Self::Docxml => "docxml",
+            Self::Folder => "folder",
         }
     }
 }

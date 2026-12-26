@@ -878,7 +878,7 @@ pub mod notes {
         pub visibility: String,
         pub title: String,
         pub slug: Option<String>,
-        /// `markdown | docxml`（`enums::NoteFormat`）。
+        /// `markdown | docxml | folder`（`enums::NoteFormat`）。
         pub format: String,
         #[sea_orm(column_type = "Text")]
         pub body: String,
@@ -916,6 +916,7 @@ pub mod notes {
         pub fn format_enum(&self) -> crate::enums::NoteFormat {
             match self.format.as_str() {
                 "docxml" => crate::enums::NoteFormat::Docxml,
+                "folder" => crate::enums::NoteFormat::Folder,
                 _ => crate::enums::NoteFormat::Markdown,
             }
         }
