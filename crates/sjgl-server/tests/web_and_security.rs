@@ -34,6 +34,7 @@ impl Drop for TestApp {
 }
 
 async fn setup_app() -> TestApp {
+    sjgl_ai::crypto::init_ephemeral_master_key();
     let db: DatabaseConnection = sjgl_core::backend::SjglBackend::connect_memory()
         .await
         .expect("connect memory db")
@@ -1063,6 +1064,41 @@ async fn csrf_blocks_cross_origin_cookie_post_and_allows_same_origin_or_bearer()
         .await
         .unwrap();
     assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+    // 1b. Cookie POST 缺少 Origin/Referer/Sec-Fetch-Site → 403
+    let missing_hdrs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/tokens")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "missing" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_hdrs.status(), StatusCode::FORBIDDEN);
+
+    // 1c. sync router Cookie POST + 跨站 Origin → 403
+    let sync_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/push")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::ORIGIN, "https://evil.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_blocked.status(), StatusCode::FORBIDDEN);
 
     // 2. Cookie POST + 同源 Origin → 200
     let same_origin = app

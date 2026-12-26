@@ -12,6 +12,7 @@ use sjgl_sync::conflict::record_conflict;
 
 #[tokio::test]
 async fn mcp_initialize_ping_and_tools_list_has_23_tools() {
+    sjgl_ai::crypto::init_ephemeral_master_key();
     let backend = SjglBackend::connect_memory().await.expect("memory db");
     let (owner, org) = backend
         .bootstrap_local_user("Alice", "alice@example.com", "pw123456")
@@ -76,6 +77,7 @@ async fn mcp_initialize_ping_and_tools_list_has_23_tools() {
 
 #[tokio::test]
 async fn mcp_read_write_high_staging_forged_org_ignored_and_dag_guard() {
+    sjgl_ai::crypto::init_ephemeral_master_key();
     let backend = SjglBackend::connect_memory().await.expect("memory db");
     let (alice, org_a) = backend
         .bootstrap_local_user("Alice", "alice@example.com", "pw123456")
@@ -287,6 +289,7 @@ async fn mcp_read_write_high_staging_forged_org_ignored_and_dag_guard() {
 
 #[tokio::test]
 async fn mcp_private_note_and_non_member_rbac() {
+    sjgl_ai::crypto::init_ephemeral_master_key();
     let backend = SjglBackend::connect_memory().await.expect("memory db");
     let db = backend.db().clone();
     let (alice, org_a) = backend

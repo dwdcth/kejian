@@ -1090,8 +1090,12 @@ async fn persist_notes(
 
     if opts.dry_run {
         let tx = db.begin().await?;
+        let mut seen_ids = HashSet::new();
         for doc in &docs {
             let note_id = doc.imported.meta.id.unwrap_or_else(Uuid::new_v4);
+            if !seen_ids.insert(note_id) {
+                continue;
+            }
             let existing = notes::Entity::find_by_id(note_id)
                 .filter(notes::Column::OrganizationId.eq(org))
                 .one(&tx)
@@ -1156,7 +1160,7 @@ async fn persist_notes(
         return Ok(());
     }
 
-    let svc = NotesService::new(db.clone());
+    let tx = db.begin().await?;
     let mut touched_ids = Vec::new();
     let mut seen_ids = HashSet::new();
 
@@ -1167,7 +1171,7 @@ async fn persist_notes(
         }
         let existing = notes::Entity::find_by_id(note_id)
             .filter(notes::Column::OrganizationId.eq(org))
-            .one(db)
+            .one(&tx)
             .await?;
 
         let saved_id = match existing {
@@ -1177,11 +1181,12 @@ async fn persist_notes(
             }
             Some(m) => {
                 let body_changed = m.body != doc.imported.body;
-                let updated = svc.upsert_imported_note(&doc.imported, org, author).await?;
+                let updated =
+                    NotesService::upsert_imported_note_tx(&tx, &doc.imported, org, author).await?;
                 if updated.parent_note_id != doc.imported.meta.parent_note_id {
                     let mut am: notes::ActiveModel = updated.into();
                     am.parent_note_id = Set(doc.imported.meta.parent_note_id);
-                    am.update(db).await?;
+                    am.update(&tx).await?;
                 }
                 if body_changed {
                     summary.note_revisions_created += 1;
@@ -1189,7 +1194,8 @@ async fn persist_notes(
                 note_id
             }
             None => {
-                let created = svc.upsert_imported_note(&doc.imported, org, author).await?;
+                let created =
+                    NotesService::upsert_imported_note_tx(&tx, &doc.imported, org, author).await?;
                 summary.notes_created += 1;
                 summary.note_revisions_created += 1;
                 created.id
@@ -1201,8 +1207,9 @@ async fn persist_notes(
     }
 
     for id in touched_ids {
-        let _ = svc.refresh_note_links(org, id).await?;
+        let _ = NotesService::refresh_note_links_tx(&tx, org, id).await?;
     }
+    tx.commit().await?;
 
     Ok(())
 }

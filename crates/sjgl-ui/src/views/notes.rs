@@ -150,7 +150,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                     divider_h(ui, border);
                     ui.textarea(&mut app.note_body_draft)
                         .mono()
-                        .h(404)
+                        .h(440)
                         .placeholder("输入 Markdown… 支持 - [ ] 任务 +项目 30m 与 - @time 09:00-10:30 描述");
                 });
 
@@ -170,7 +170,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                             });
                     });
                     divider_h(ui, border);
-                    ui.scroll().w_fill().h(390).children(|ui| {
+                    ui.scroll().w_fill().h(440).children(|ui| {
                         ui.column().w_fill().gap(6).children(|ui| {
                             for (idx, line) in preview_lines.iter().enumerate() {
                                 ui.key(format!("pl-{idx}"), |ui| match line {

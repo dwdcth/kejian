@@ -92,6 +92,7 @@ fn url_validation_rejects_non_http_schemes() {
 async fn providers_crud_redacts_api_key_and_enforces_org_scope() {
     let backend = SjglBackend::connect_memory().await.expect("memory db");
     let db = backend.db();
+    sjgl_ai::crypto::init_ephemeral_master_key();
     let (owner, org) = backend
         .bootstrap_local_user("Alice", "alice@example.com", "pw123456")
         .await
@@ -224,6 +225,7 @@ async fn providers_crud_redacts_api_key_and_enforces_org_scope() {
 
 #[tokio::test]
 async fn personal_provider_isolated_to_owner() {
+    sjgl_ai::crypto::init_ephemeral_master_key();
     let backend = SjglBackend::connect_memory().await.expect("memory db");
     let db = backend.db();
     let (alice, org) = backend
@@ -345,4 +347,32 @@ async fn recover_stale_executing_resets_only_old_rows() {
         .unwrap();
     assert_eq!(old_row.status, "pending");
     assert_eq!(fresh_row.status, "executing");
+}
+
+#[test]
+fn corrupt_master_key_file_rejected_without_overwrite() {
+    let dir = std::env::temp_dir().join(format!("sjgl-key-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key_path = dir.join("master.key");
+    std::fs::write(&key_path, b"short").unwrap();
+
+    let err = sjgl_ai::crypto::load_or_create_key_file(&key_path).unwrap_err();
+    assert!(
+        err.to_string().contains("corrupted"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&key_path).unwrap(),
+        b"short",
+        "must never overwrite a corrupted master key file"
+    );
+
+    // 正常原子创建并复用同一随机密钥
+    let fresh_path = dir.join("fresh.key");
+    let k1 = sjgl_ai::crypto::load_or_create_key_file(&fresh_path).unwrap();
+    let k2 = sjgl_ai::crypto::load_or_create_key_file(&fresh_path).unwrap();
+    assert_eq!(k1.len(), 32);
+    assert_eq!(k1, k2);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

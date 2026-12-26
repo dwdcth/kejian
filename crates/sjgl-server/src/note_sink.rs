@@ -5,7 +5,7 @@
 //! 随后在同一异步路径里经 `SjglBackend` / SeaORM 落库。
 
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use sjgl_core::backend::SjglBackend;
 use sjgl_core::contracts::{AnchorId, DirectiveKind, Id, NoteDirective, SyncOp};
 use sjgl_core::entities::{note_entity_refs, notes, tasks, time_entries};
@@ -13,7 +13,7 @@ use sjgl_core::short_syntax::ParseContext;
 use sjgl_core::{SjglResult, TaskStatus};
 use sjgl_notes::{CoreSyntaxAdapter, EntitySink, NotesService, SyncOutcome};
 use sjgl_sync::SyncEventBus;
-use sjgl_sync::change_log::{NewChange, append_change};
+use sjgl_sync::change_log::{NewChange, insert_change_row};
 use sjgl_sync::entities::upsert_snapshot;
 use uuid::Uuid;
 
@@ -313,12 +313,14 @@ pub async fn sync_entity_back_to_notes_with_sync(
         .await?;
     let mut updated_count = 0usize;
     for r in refs {
+        let txn = db.begin().await?;
         let Some(note) = notes::Entity::find_by_id(r.note_id)
             .filter(notes::Column::OrganizationId.eq(org_id))
             .filter(notes::Column::DeletedAt.is_null())
-            .one(db)
+            .one(&txn)
             .await?
         else {
+            let _ = txn.rollback().await;
             continue;
         };
         let update = sjgl_core::EntityLineUpdate {
@@ -351,10 +353,9 @@ pub async fn sync_entity_back_to_notes_with_sync(
             am.sync_version = Set(new_ver);
             am.last_modified_by = Set(actor_user_id);
             am.last_device_id = Set(Some(device_id.to_string()));
-            let saved = am.update(db).await?;
-            let rec = append_change(
-                db,
-                bus,
+            let saved = am.update(&txn).await?;
+            let rec = insert_change_row(
+                &txn,
                 NewChange {
                     organization_id: org_id,
                     entity_type: "note",
@@ -370,9 +371,21 @@ pub async fn sync_entity_back_to_notes_with_sync(
             let mut seq_am: notes::ActiveModel = saved.into();
             seq_am = seq_am.reset_all();
             seq_am.sync_seq = Set(rec.seq);
-            seq_am.update(db).await?;
-            upsert_snapshot(db, org_id, "note", note.id, &payload, new_ver).await?;
+            seq_am.update(&txn).await?;
+            upsert_snapshot(&txn, org_id, "note", note.id, &payload, new_ver).await?;
+            txn.commit().await?;
+            if let Some(b) = bus {
+                b.publish(sjgl_core::SyncEvent {
+                    organization_id: org_id,
+                    seq: rec.seq,
+                    entity_type: "note".to_string(),
+                    entity_id: note.id,
+                    op: SyncOp::Upsert,
+                });
+            }
             updated_count += 1;
+        } else {
+            let _ = txn.rollback().await;
         }
     }
     Ok(updated_count)

@@ -62,6 +62,7 @@ async fn start_mock_server(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>
 
 #[tokio::test]
 async fn chat_executes_read_stages_write_high_and_handles_approve_reject() {
+    sjgl_ai::crypto::init_ephemeral_master_key();
     let backend = SjglBackend::connect_memory().await.expect("memory db");
     let db = backend.db().clone();
     let (owner, org) = backend
@@ -295,6 +296,7 @@ async fn chat_executes_read_stages_write_high_and_handles_approve_reject() {
 
 #[tokio::test]
 async fn allowlisted_write_low_executes_immediately_while_non_allowlisted_stages() {
+    sjgl_ai::crypto::init_ephemeral_master_key();
     let backend = SjglBackend::connect_memory().await.expect("memory db");
     let db = backend.db().clone();
     let (owner, org) = backend

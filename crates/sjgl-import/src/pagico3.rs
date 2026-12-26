@@ -624,6 +624,26 @@ async fn import_from_source<C: ConnectionTrait>(
                 );
                 let edge_id = deterministic_id(org, "pagico3:edge", &edge_key);
                 let now = Utc::now().naive_utc();
+                if let Some(existing) = task_dependencies::Entity::find_by_id(edge_id)
+                    .filter(task_dependencies::Column::OrganizationId.eq(org))
+                    .one(db)
+                    .await?
+                {
+                    if existing.deleted_at.is_none() {
+                        summary.skipped_existing += 1;
+                        continue;
+                    }
+                    let mut am: task_dependencies::ActiveModel = existing.into();
+                    am = am.reset_all();
+                    am.dep_type = Set(dep_type.to_string());
+                    am.lag_minutes = Set(lag_minutes);
+                    am.deleted_at = Set(None);
+                    am.updated_at = Set(Some(now));
+                    am.update(db).await?;
+                    existing_edges.push(candidate);
+                    summary.dependencies_created += 1;
+                    continue;
+                }
                 task_dependencies::ActiveModel {
                     id: Set(edge_id),
                     organization_id: Set(org),

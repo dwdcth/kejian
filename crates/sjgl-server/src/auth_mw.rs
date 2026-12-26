@@ -333,6 +333,10 @@ pub async fn csrf_same_origin_guard(
     if parse_cookie_value(headers, SESSION_COOKIE_NAME).is_none() {
         return next.run(req).await;
     }
+    let has_sfs = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some();
     if let Some(sfs) = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
@@ -367,6 +371,15 @@ pub async fn csrf_same_origin_guard(
             )
                 .into_response();
         }
+    } else if !has_sfs {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "code": 403,
+                "error": "missing origin evidence for cookie request"
+            })),
+        )
+            .into_response();
     }
     next.run(req).await
 }

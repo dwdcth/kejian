@@ -500,3 +500,139 @@ async fn siyuan_dir_and_zip_import_convert_refs_hierarchy_and_guard_zip_slip() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn cross_org_email_never_contaminates_and_cjk_harvest_users_distinct() {
+    use sjgl_core::entities::members;
+
+    let backend = SjglBackend::connect_memory().await.unwrap();
+    let db = backend.db();
+    let (alice, _org_a) = backend
+        .bootstrap_local_user("Alice", "alice-real@example.com", "pw123456")
+        .await
+        .unwrap();
+    let (bob, org_b) = backend
+        .bootstrap_local_user("Bob", "bob-owner@example.com", "pw123456")
+        .await
+        .unwrap();
+
+    // 1. Toggl CSV 携带 Org A 真实用户 Alice 的邮箱导入 Org B → 不得把 Alice 拉入 Org B
+    let csv = concat!(
+        "User,Email,Client,Project,Task,Description,Billable,Start date,Start time,End date,End time,Duration,Tags\n",
+        "Alice Fake,alice-real@example.com,,ProjX,,Work,No,2026-01-01,09:00:00,2026-01-01,10:00:00,01:00:00,\n",
+    );
+    let _res = run_import_bytes(
+        db,
+        ImportKind::TogglTimeEntries,
+        csv.as_bytes(),
+        &ImportOptions {
+            organization_id: org_b.id,
+            actor_user_id: bob.id,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    let alice_in_b = members::Entity::find()
+        .filter(members::Column::OrganizationId.eq(org_b.id))
+        .filter(members::Column::UserId.eq(alice.id))
+        .one(db)
+        .await
+        .unwrap();
+    assert!(
+        alice_in_b.is_none(),
+        "real user from org A must never be pulled into org B during import"
+    );
+
+    // 2. Harvest CSV 两个不同中文姓名（ASCII slug 均为空）→ 必须映射到 2 个独立成员
+    let harvest = concat!(
+        "Date,Hours,Client,Project,Task,Billable?,First Name,Last Name,Notes\n",
+        "2026-01-02,1.5,C,P,T1,Yes,张,三,work1\n",
+        "2026-01-02,2.0,C,P,T2,Yes,李,四,work2\n",
+    );
+    let hres = run_import_bytes(
+        db,
+        ImportKind::HarvestTimeEntries,
+        harvest.as_bytes(),
+        &ImportOptions {
+            organization_id: org_b.id,
+            actor_user_id: bob.id,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(hres.users_created, 2, "distinct CJK Harvest names must not collide");
+    let entries = time_entries::Entity::find()
+        .filter(time_entries::Column::OrganizationId.eq(org_b.id))
+        .filter(time_entries::Column::Description.is_in(["work1", "work2"]))
+        .all(db)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_ne!(entries[0].user_id, entries[1].user_id);
+}
+
+#[tokio::test]
+async fn pagico3_soft_deleted_task_revives_on_reimport() {
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let dir = TempDirGuard::new("sjgl-pagico-revive");
+    let db_path = dir.path.join("pagico.db");
+    {
+        let mut opts = ConnectOptions::new(format!("sqlite://{}?mode=rwc", db_path.display()));
+        opts.max_connections(1);
+        let src = Database::connect(opts).await.unwrap();
+        for sql in [
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, color TEXT, is_billable INTEGER, archived INTEGER);",
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT, name TEXT, status TEXT, priority INTEGER, estimate_minutes INTEGER);",
+            "INSERT INTO projects VALUES ('p1', 'Alpha', '#3B6EF5', 1, 0);",
+            "INSERT INTO tasks VALUES ('t1', 'p1', 'Revive Me', 'todo', 10, 60);",
+        ] {
+            src.execute(Statement::from_string(DatabaseBackend::Sqlite, sql.to_string()))
+                .await
+                .unwrap();
+        }
+        src.close().await.unwrap();
+    }
+
+    let backend = SjglBackend::connect_memory().await.unwrap();
+    let db = backend.db();
+    let (user, org) = backend
+        .bootstrap_local_user("PUser", "p-revive@example.com", "pw123456")
+        .await
+        .unwrap();
+    let opts = ImportOptions {
+        organization_id: org.id,
+        actor_user_id: user.id,
+        dry_run: false,
+    };
+
+    let r1 = run_import_path(db, ImportKind::Pagico3, &db_path, &opts)
+        .await
+        .unwrap();
+    assert_eq!(r1.tasks_created, 1);
+
+    // 软删任务和项目
+    let t = tasks::Entity::find()
+        .filter(tasks::Column::OrganizationId.eq(org.id))
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut tam: tasks::ActiveModel = t.clone().into();
+    tam.deleted_at = Set(Some(chrono::Utc::now().naive_utc()));
+    tam.update(db).await.unwrap();
+
+    // 重导应复活原 deterministic ID 而不是主键冲突
+    let r2 = run_import_path(db, ImportKind::Pagico3, &db_path, &opts)
+        .await
+        .unwrap();
+    assert_eq!(r2.tasks_created, 1);
+    let revived = tasks::Entity::find_by_id(t.id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(revived.deleted_at.is_none());
+}

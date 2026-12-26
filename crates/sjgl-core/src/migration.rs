@@ -1858,8 +1858,10 @@ impl MigrationTrait for M0004SjglExtensions {
                 Index::create()
                     .name("change_log_entity_index")
                     .table(ChangeLog::Table)
+                    .col(ChangeLog::OrganizationId)
                     .col(ChangeLog::EntityType)
                     .col(ChangeLog::EntityId)
+                    .col(ChangeLog::Version)
                     .to_owned(),
             )
             .await?;
@@ -1888,7 +1890,7 @@ impl MigrationTrait for M0004SjglExtensions {
                             .not_null()
                             .default(0),
                     )
-                    .col(ColumnDef::new(SyncState::DeviceId).string().not_null())
+                    .col(ColumnDef::new(SyncState::DeviceId).text().not_null())
                     .col(ColumnDef::new(SyncState::LastSyncAt).timestamp_with_time_zone().null())
                     .col(ColumnDef::new(SyncState::LastError).string().null())
                     .to_owned(),
@@ -1947,6 +1949,8 @@ impl MigrationTrait for M0004SjglExtensions {
                     .name("sync_conflicts_org_status_index")
                     .table(SyncConflicts::Table)
                     .col(SyncConflicts::OrganizationId)
+                    .col(SyncConflicts::EntityType)
+                    .col(SyncConflicts::EntityId)
                     .col(SyncConflicts::Status)
                     .to_owned(),
             )
@@ -1965,7 +1969,7 @@ impl MigrationTrait for M0004SjglExtensions {
                         .not_null())
                     .col(
                         ColumnDef::new(SyncBaseSnapshots::EntityType)
-                            .string_len(32)
+                            .text()
                             .not_null(),
                     )
                     .col(

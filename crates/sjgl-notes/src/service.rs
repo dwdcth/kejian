@@ -396,7 +396,7 @@ impl NotesService {
         Ok(n)
     }
 
-    async fn refresh_note_links_tx<C: ConnectionTrait>(
+    pub async fn refresh_note_links_tx<C: ConnectionTrait>(
         db: &C,
         org: Id,
         note_id: Id,
@@ -612,11 +612,20 @@ impl NotesService {
         org: Id,
         author: Id,
     ) -> SjglResult<notes::Model> {
+        Self::upsert_imported_note_tx(&self.db, imported, org, author).await
+    }
+
+    pub async fn upsert_imported_note_tx<C: ConnectionTrait>(
+        db: &C,
+        imported: &crate::fs_sync::ImportedNote,
+        org: Id,
+        author: Id,
+    ) -> SjglResult<notes::Model> {
         let existing = match imported.meta.id {
             Some(id) => {
                 notes::Entity::find_by_id(id)
                     .filter(notes::Column::OrganizationId.eq(org))
-                    .one(&self.db)
+                    .one(db)
                     .await?
             }
             None => None,
@@ -635,12 +644,13 @@ impl NotesService {
                 am.project_id = Set(imported.meta.project_id);
                 am.task_id = Set(imported.meta.task_id);
                 am.time_entry_id = Set(imported.meta.time_entry_id);
+                am.parent_note_id = Set(imported.meta.parent_note_id);
                 am.updated_at = Set(now);
                 am.sync_version = Set(m.sync_version + 1);
                 am.deleted_at = Set(None); // 幂等重导入恢复软删
-                let updated = am.update(&self.db).await?;
+                let updated = am.update(db).await?;
                 if m.body != updated.body {
-                    Self::insert_revision(&self.db, &updated, author, m.body.clone(), "导入覆盖前快照")
+                    Self::insert_revision(db, &updated, author, m.body.clone(), "导入覆盖前快照")
                         .await?;
                 }
                 Ok(updated)
@@ -673,9 +683,9 @@ impl NotesService {
                     last_modified_by: Set(None),
                     last_device_id: Set(None),
                 }
-                .insert(&self.db)
+                .insert(db)
                 .await?;
-                Self::insert_revision(&self.db, &m, author, m.body.clone(), "导入初始版本").await?;
+                Self::insert_revision(db, &m, author, m.body.clone(), "导入初始版本").await?;
                 Ok(m)
             }
         }

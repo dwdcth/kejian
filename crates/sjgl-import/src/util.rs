@@ -267,7 +267,6 @@ pub async fn import_project<C: ConnectionTrait>(
         Some(pid) => {
             projects::Entity::find_by_id(pid)
                 .filter(projects::Column::OrganizationId.eq(organization_id))
-                .filter(projects::Column::DeletedAt.is_null())
                 .one(db)
                 .await?
         }
@@ -292,6 +291,23 @@ pub async fn import_project<C: ConnectionTrait>(
         }
     };
     let (id, status) = match existing {
+        Some(p) if p.deleted_at.is_some() => {
+            let now = chrono::Utc::now().naive_utc();
+            let mut active: projects::ActiveModel = p.clone().into();
+            active = active.reset_all();
+            active.name = Set(name.to_string());
+            active.color = Set(color.to_string());
+            active.billable_rate = Set(billable_rate);
+            active.is_public = Set(is_public);
+            active.client_id = Set(client_id);
+            active.is_billable = Set(is_billable);
+            active.estimated_time = Set(estimated_time);
+            active.archived_at = Set(archived.then_some(now));
+            active.deleted_at = Set(None);
+            active.updated_at = Set(Some(now));
+            active.update(db).await?;
+            (p.id, UpsertStatus::Created)
+        }
         Some(p) => {
             if let Some(est) = estimated_time
                 && p.estimated_time.is_none()
@@ -355,7 +371,6 @@ pub async fn import_task<C: ConnectionTrait>(
         Some(tid) => {
             tasks::Entity::find_by_id(tid)
                 .filter(tasks::Column::OrganizationId.eq(organization_id))
-                .filter(tasks::Column::DeletedAt.is_null())
                 .one(db)
                 .await?
         }
@@ -376,6 +391,25 @@ pub async fn import_task<C: ConnectionTrait>(
         }
     };
     let (id, status) = match existing {
+        Some(t) if t.deleted_at.is_some() => {
+            let now = chrono::Utc::now().naive_utc();
+            let task_status = status_override
+                .unwrap_or(if done_at.is_some() { "done" } else { "todo" });
+            let mut active: tasks::ActiveModel = t.clone().into();
+            active = active.reset_all();
+            active.name = Set(name.to_string());
+            active.project_id = Set(project_id);
+            active.done_at = Set(done_at);
+            active.status = Set(task_status.to_string());
+            active.due_at = Set(due_at);
+            active.estimate_minutes = Set(estimate_minutes);
+            active.estimated_time = Set(estimate_minutes.map(|m| i64::from(m) * 60));
+            active.priority = Set(priority);
+            active.deleted_at = Set(None);
+            active.updated_at = Set(Some(now));
+            active.update(db).await?;
+            (t.id, UpsertStatus::Created)
+        }
         Some(t) => (t.id, UpsertStatus::Existing),
         None => {
             let now = chrono::Utc::now().naive_utc();
@@ -424,17 +458,99 @@ pub async fn import_user_member<C: ConnectionTrait>(
         }
         return Ok((*pair, UpsertStatus::Cached));
     }
-    let normalized_email = email.to_lowercase();
+    let trimmed_email = email.trim().to_lowercase();
+    let normalized_email = if trimmed_email.is_empty() {
+        let sid = deterministic_id(
+            organization_id,
+            "import:empty-email",
+            &format!("{}:{}", external.unwrap_or(""), name.trim()),
+        );
+        format!("imported-{}@sjgl.invalid", sid.simple())
+    } else {
+        trimmed_email
+    };
     let existing_user = users::Entity::find()
         .filter(users::Column::Email.eq(&normalized_email))
         .one(db)
         .await?;
-    let user_created = existing_user.is_none();
-    let user_id = match existing_user {
-        Some(u) => u.id,
+    // 跨组织防污染（A1-P1-5）：命中其他组织的真实用户时绝不将其拉入目标组织，
+    // 改为在本组织内创建 deterministic 影子 placeholder 用户。
+    let (target_user, user_created) = match existing_user {
+        Some(u) => {
+            let already_member = members::Entity::find()
+                .filter(members::Column::UserId.eq(u.id))
+                .filter(members::Column::OrganizationId.eq(organization_id))
+                .one(db)
+                .await?
+                .is_some();
+            if already_member || u.is_placeholder {
+                let is_org_shadow = already_member
+                    || u.email.ends_with("@sjgl.invalid")
+                    || u.email.ends_with("@solidtime-import.test");
+                if already_member || is_org_shadow && u.email.ends_with("@sjgl.invalid") {
+                    (u, false)
+                } else {
+                    let shadow_id =
+                        deterministic_id(organization_id, "import:shadow-email", &normalized_email);
+                    let shadow_email = format!("imported-{}@sjgl.invalid", shadow_id.simple());
+                    match users::Entity::find()
+                        .filter(users::Column::Email.eq(&shadow_email))
+                        .one(db)
+                        .await?
+                    {
+                        Some(su) => (su, false),
+                        None => {
+                            let now = chrono::Utc::now().naive_utc();
+                            let su = users::ActiveModel {
+                                id: Set(shadow_id),
+                                name: Set(name.to_string()),
+                                email: Set(shadow_email),
+                                is_placeholder: Set(true),
+                                timezone: Set("UTC".into()),
+                                week_start: Set("monday".into()),
+                                created_at: Set(Some(now)),
+                                updated_at: Set(Some(now)),
+                                ..Default::default()
+                            }
+                            .insert(db)
+                            .await?;
+                            (su, true)
+                        }
+                    }
+                }
+            } else {
+                let shadow_id =
+                    deterministic_id(organization_id, "import:shadow-email", &normalized_email);
+                let shadow_email = format!("imported-{}@sjgl.invalid", shadow_id.simple());
+                match users::Entity::find()
+                    .filter(users::Column::Email.eq(&shadow_email))
+                    .one(db)
+                    .await?
+                {
+                    Some(su) => (su, false),
+                    None => {
+                        let now = chrono::Utc::now().naive_utc();
+                        let su = users::ActiveModel {
+                            id: Set(shadow_id),
+                            name: Set(name.to_string()),
+                            email: Set(shadow_email),
+                            is_placeholder: Set(true),
+                            timezone: Set("UTC".into()),
+                            week_start: Set("monday".into()),
+                            created_at: Set(Some(now)),
+                            updated_at: Set(Some(now)),
+                            ..Default::default()
+                        }
+                        .insert(db)
+                        .await?;
+                        (su, true)
+                    }
+                }
+            }
+        }
         None => {
             let now = chrono::Utc::now().naive_utc();
-            users::ActiveModel {
+            let u = users::ActiveModel {
                 id: Set(Uuid::new_v4()),
                 name: Set(name.to_string()),
                 email: Set(normalized_email),
@@ -446,25 +562,32 @@ pub async fn import_user_member<C: ConnectionTrait>(
                 ..Default::default()
             }
             .insert(db)
-            .await?
-            .id
+            .await?;
+            (u, true)
         }
     };
+    let user_id = target_user.id;
     let existing_member = members::Entity::find()
         .filter(
             Condition::all()
                 .add(members::Column::UserId.eq(user_id))
-                .add(members::Column::OrganizationId.eq(organization_id))
-                .add(members::Column::DeletedAt.is_null()),
+                .add(members::Column::OrganizationId.eq(organization_id)),
         )
         .one(db)
         .await?;
-    let member_created = existing_member.is_none();
-    let member_id = match existing_member {
-        Some(m) => m.id,
+    let (member_id, member_created) = match existing_member {
+        Some(m) if m.deleted_at.is_some() => {
+            let mut am: members::ActiveModel = m.clone().into();
+            am = am.reset_all();
+            am.deleted_at = Set(None);
+            am.updated_at = Set(Some(chrono::Utc::now().naive_utc()));
+            am.update(db).await?;
+            (m.id, true)
+        }
+        Some(m) => (m.id, false),
         None => {
             let now = chrono::Utc::now().naive_utc();
-            members::ActiveModel {
+            let id = members::ActiveModel {
                 id: Set(Uuid::new_v4()),
                 organization_id: Set(organization_id),
                 user_id: Set(user_id),
@@ -475,7 +598,8 @@ pub async fn import_user_member<C: ConnectionTrait>(
             }
             .insert(db)
             .await?
-            .id
+            .id;
+            (id, true)
         }
     };
     let pair = (user_id, member_id);
@@ -511,14 +635,33 @@ pub async fn import_time_entry<C: ConnectionTrait>(
     entry_type: &str,
     preferred_id: Option<Uuid>,
 ) -> SjglResult<(Uuid, UpsertStatus)> {
-    // Idempotency check by preferred deterministic/source ID first.
+    // Idempotency check by preferred deterministic/source ID first (reviving soft-deleted rows).
     if let Some(pid) = preferred_id
         && let Some(existing) = time_entries::Entity::find_by_id(pid)
             .filter(time_entries::Column::OrganizationId.eq(organization_id))
-            .filter(time_entries::Column::DeletedAt.is_null())
             .one(db)
             .await?
     {
+        if existing.deleted_at.is_some() {
+            let now = chrono::Utc::now().naive_utc();
+            let is_break = entry_type == "break";
+            let mut active: time_entries::ActiveModel = existing.clone().into();
+            active = active.reset_all();
+            active.description = Set(description.to_string());
+            active.start = Set(start);
+            active.end_ = Set(end);
+            active.billable = Set(billable && !is_break);
+            active.type_ = Set(entry_type.to_string());
+            active.project_id = Set(project_id);
+            active.client_id = Set(client_id);
+            active.task_id = Set(task_id);
+            active.tags = Set(serde_json::to_value(tags_list).unwrap_or_default());
+            active.deleted_at = Set(None);
+            active.updated_at = Set(Some(now));
+            active.apply_saving_rules();
+            active.update(db).await?;
+            return Ok((existing.id, UpsertStatus::Created));
+        }
         return Ok((existing.id, UpsertStatus::Existing));
     }
 

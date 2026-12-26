@@ -49,6 +49,7 @@ pub fn router() -> Router<ServerState> {
             post(conflict_resolve),
         )
         .route("/events", get(sse_events))
+        .layer(axum::middleware::from_fn(crate::auth_mw::csrf_same_origin_guard))
 }
 
 #[derive(Debug, Deserialize)]

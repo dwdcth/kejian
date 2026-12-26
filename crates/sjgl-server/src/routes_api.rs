@@ -735,17 +735,11 @@ async fn verify_twofa_reauth(
 async fn twofa_enable(
     State(state): State<ServerState>,
     auth: AuthUser,
-    body: Option<Json<TwofaReauthBody>>,
 ) -> ApiResult<Json<Value>> {
     if auth.user.two_factor_confirmed_at.is_some() {
-        let reauth = body.map(|Json(b)| b).unwrap_or_default();
-        verify_twofa_reauth(
-            &state.db,
-            &auth.user,
-            reauth.password.as_deref(),
-            reauth.code.as_deref(),
-        )
-        .await?;
+        return Err(ApiError::forbidden(
+            "disable existing 2fa before re-enrolling",
+        ));
     }
     let secret = sjgl_core::twofactor::generate_secret();
     let recovery = sjgl_core::twofactor::generate_recovery_codes()?;

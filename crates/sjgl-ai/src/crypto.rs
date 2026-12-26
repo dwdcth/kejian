@@ -80,53 +80,107 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// 解析运行时主密钥：
+/// 初始化进程级随机临时主密钥（供集成测试与沙盒环境调用，绝不触碰真实 `~`）。
+pub fn init_ephemeral_master_key() {
+    let _ = PROCESS_OVERRIDE_KEY.get_or_init(|| generate_random_key_32().to_vec());
+}
+
+static PROCESS_OVERRIDE_KEY: OnceLock<Vec<u8>> = OnceLock::new();
+static FILE_MASTER_KEY: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// 安全读取或原子创建主密钥文件（`O_EXCL` 防并发竞态，文件损坏/过短拒绝覆盖）。
+pub fn load_or_create_key_file(path: &std::path::Path) -> SjglResult<Vec<u8>> {
+    use std::io::{ErrorKind, Write};
+    if let Ok(bytes) = std::fs::read(path) {
+        if bytes.len() < 16 {
+            return Err(SjglError::Internal(
+                "master key file is corrupted or truncated (<16 bytes); refusing to overwrite"
+                    .into(),
+            ));
+        }
+        return Ok(bytes);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| SjglError::Internal(format!("failed to create master key dir: {e}")))?;
+    }
+    let generated = generate_random_key_32();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(mut f) => {
+            f.write_all(&generated)
+                .map_err(|e| SjglError::Internal(format!("failed to write master key: {e}")))?;
+            f.sync_all()
+                .map_err(|e| SjglError::Internal(format!("failed to sync master key: {e}")))?;
+            Ok(generated.to_vec())
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let bytes = std::fs::read(path).map_err(|re| {
+                SjglError::Internal(format!("failed to re-read master key after race: {re}"))
+            })?;
+            if bytes.len() < 16 {
+                return Err(SjglError::Internal(
+                    "master key file is corrupted or truncated (<16 bytes); refusing to overwrite"
+                        .into(),
+                ));
+            }
+            Ok(bytes)
+        }
+        Err(e) => Err(SjglError::Internal(format!(
+            "failed to create master key file: {e}"
+        ))),
+    }
+}
+
+/// 解析运行时主密钥（显式返回错误，绝不静默覆盖损坏密钥文件）：
 /// 1. 优先 `SJGL_MASTER_KEY` 环境变量（非空）；
-/// 2. 测试构建下绝不触碰真实 `~`，改用进程级随机内存密钥；
-/// 3. 生产/桌面运行下读取 `SJGL_MASTER_KEY_FILE` 或 `<data_dir>/master.key`；
-///    若不存在则用 OS CSPRNG（`Uuid::new_v4()` × 2）生成 32 字节随机密钥，
-///    以原子临时文件 + `0o600`（Unix）持久化，避免可预测回退。
-pub fn resolve_master_key() -> Vec<u8> {
+/// 2. 已调用 [`init_ephemeral_master_key`] 的进程使用内存随机密钥；
+/// 3. `cfg!(test)` 单元测试绝不触碰真实 `~`；
+/// 4. 若设置 `SJGL_MASTER_KEY_FILE`，从该路径安全加载/原子创建（不入默认缓存）；
+/// 5. 否则缓存加载 `<data_dir>/master.key`。
+pub fn try_resolve_master_key() -> SjglResult<Vec<u8>> {
     if let Ok(key) = std::env::var("SJGL_MASTER_KEY")
         && !key.trim().is_empty()
     {
-        return key.into_bytes();
+        return Ok(key.into_bytes());
+    }
+    if let Some(k) = PROCESS_OVERRIDE_KEY.get() {
+        return Ok(k.clone());
     }
     if cfg!(test) {
-        static TEST_KEY: OnceLock<[u8; 32]> = OnceLock::new();
-        return TEST_KEY.get_or_init(generate_random_key_32).to_vec();
+        return Ok(PROCESS_OVERRIDE_KEY
+            .get_or_init(|| generate_random_key_32().to_vec())
+            .clone());
     }
-    let key_path = std::env::var_os("SJGL_MASTER_KEY_FILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| sjgl_core::config::data_dir().join("master.key"));
-    if let Ok(bytes) = std::fs::read(&key_path)
-        && bytes.len() >= 16
-    {
-        return bytes;
+    if let Some(path) = std::env::var_os("SJGL_MASTER_KEY_FILE") {
+        return load_or_create_key_file(std::path::Path::new(&path));
     }
-    let generated = generate_random_key_32();
-    if let Some(parent) = key_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Some(cached) = FILE_MASTER_KEY.get() {
+        return Ok(cached.clone());
     }
-    let tmp = key_path.with_extension("key.tmp");
-    if std::fs::write(&tmp, generated).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    let key_path = sjgl_core::config::data_dir().join("master.key");
+    let loaded = load_or_create_key_file(&key_path)?;
+    let _ = FILE_MASTER_KEY.set(loaded.clone());
+    Ok(loaded)
+}
+
+/// 兼容旧签名（建议新代码直接调用 [`try_resolve_master_key`]）。
+pub fn resolve_master_key() -> Vec<u8> {
+    match try_resolve_master_key() {
+        Ok(k) => k,
+        Err(err) => {
+            WARN_FALLBACK.call_once(|| {
+                tracing::error!(error = %err, "master key resolution failed");
+            });
+            Vec::new()
         }
-        let _ = std::fs::rename(&tmp, &key_path);
-    } else {
-        WARN_FALLBACK.call_once(|| {
-            tracing::warn!(
-                path = %key_path.display(),
-                "failed to persist random master key; falling back to ephemeral process key"
-            );
-        });
-        static EPHEMERAL_KEY: OnceLock<[u8; 32]> = OnceLock::new();
-        return EPHEMERAL_KEY.get_or_init(|| generated).to_vec();
     }
-    generated.to_vec()
 }
 
 fn generate_random_key_32() -> [u8; 32] {
@@ -191,12 +245,14 @@ pub fn open_api_key_with(master_key: &[u8], sealed: &str) -> SjglResult<String> 
 
 /// 使用运行时主密钥加密 API Key。
 pub fn seal_api_key(plaintext: &str) -> SjglResult<String> {
-    seal_api_key_with(&resolve_master_key(), plaintext)
+    let key = try_resolve_master_key()?;
+    seal_api_key_with(&key, plaintext)
 }
 
 /// 使用运行时主密钥解密 API Key。
 pub fn open_api_key(sealed: &str) -> SjglResult<String> {
-    open_api_key_with(&resolve_master_key(), sealed)
+    let key = try_resolve_master_key()?;
+    open_api_key_with(&key, sealed)
 }
 
 /// 生成脱敏回显（例如 `"sk-1234567890abcdef"` -> `"sk-…cdef"`）。

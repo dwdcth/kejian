@@ -1234,12 +1234,15 @@ async fn import_harvest_time_entries<C: sea_orm::ConnectionTrait>(
     for row in &table.rows {
         let first = table.get(row, "First Name").unwrap_or("");
         let last = table.get(row, "Last Name").unwrap_or("");
-        let email = format!(
-            "{}.{}@solidtime-import.test",
-            slugify(first),
-            slugify(last)
-        );
         let full_name = format!("{first} {last}").trim().to_string();
+        let name_hash = &crate::util::deterministic_id(org, "harvest:user", &full_name)
+            .simple()
+            .to_string()[..8];
+        let email = format!(
+            "{}.{}-{name_hash}@solidtime-import.test",
+            slugify(first),
+            slugify(last),
+        );
         let ((user_id, member_id), status) =
             import_user_member(db, ids, org, &email, &full_name, None, None).await?;
         bump(&mut summary.users_created, &mut summary.skipped_existing, status);

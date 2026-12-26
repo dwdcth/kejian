@@ -311,6 +311,8 @@ impl Repositories<'_> {
                 return Ok(pm_rate);
             }
             let project_rate = projects::Entity::find_by_id(project_id)
+                .filter(projects::Column::OrganizationId.eq(organization_id))
+                .filter(projects::Column::DeletedAt.is_null())
                 .one(self.db)
                 .await?
                 .and_then(|p| p.billable_rate);
@@ -319,6 +321,8 @@ impl Repositories<'_> {
             }
         }
         let member_rate = members::Entity::find_by_id(member_id)
+            .filter(members::Column::OrganizationId.eq(organization_id))
+            .filter(members::Column::DeletedAt.is_null())
             .one(self.db)
             .await?
             .and_then(|m| m.billable_rate);
@@ -1603,7 +1607,12 @@ impl Repositories<'_> {
         }
         let mut out = vec![];
         for e in picked {
-            let Some(member) = members::Entity::find_by_id(e.member_id).one(self.db).await? else {
+            let Some(member) = members::Entity::find_by_id(e.member_id)
+                .filter(members::Column::OrganizationId.eq(organization_id))
+                .filter(members::Column::DeletedAt.is_null())
+                .one(self.db)
+                .await?
+            else {
                 continue;
             };
             let Some(user) = users::Entity::find_by_id(member.user_id).one(self.db).await? else {
@@ -1649,13 +1658,24 @@ impl Repositories<'_> {
         ranked.sort_by_key(|(_, dt)| std::cmp::Reverse(*dt));
         let mut out = vec![];
         for (task_id, _) in ranked.into_iter().take(4) {
-            let Some(task) = tasks::Entity::find_by_id(task_id).one(self.db).await? else {
+            let Some(task) = tasks::Entity::find_by_id(task_id)
+                .filter(tasks::Column::OrganizationId.eq(organization_id))
+                .filter(tasks::Column::DeletedAt.is_null())
+                .one(self.db)
+                .await?
+            else {
                 continue;
             };
             let project = match task.project_id {
                 // 收件箱任务（无项目）→ project None 桶。
                 None => None,
-                Some(pid) => projects::Entity::find_by_id(pid).one(self.db).await?,
+                Some(pid) => {
+                    projects::Entity::find_by_id(pid)
+                        .filter(projects::Column::OrganizationId.eq(organization_id))
+                        .filter(projects::Column::DeletedAt.is_null())
+                        .one(self.db)
+                        .await?
+                }
             };
             out.push((task, project));
         }
@@ -2046,6 +2066,7 @@ impl Repositories<'_> {
             organizations: orgs,
             invitations: organization_invitations::Entity::find()
                 .filter(organization_invitations::Column::OrganizationId.eq(organization_id))
+                .filter(organization_invitations::Column::DeletedAt.is_null())
                 .all(self.db)
                 .await?,
             time_entries: time_entries::Entity::find()
