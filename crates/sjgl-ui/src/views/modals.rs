@@ -367,6 +367,8 @@ fn render_help_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
                 help_row(ui, "⌘/Ctrl+N · ⌘/Ctrl+S · ⌘/Ctrl+F", "新建笔记 · 保存笔记 · 查找（F3 / Shift+F3）");
                 help_row(ui, "⌘/Ctrl+Shift+4..9", "待办/无序/有序/折叠列表/代码块/引用");
                 help_row(ui, "⌘/Ctrl+Shift+M · ⌘/Ctrl+Shift+Enter", "插入 LaTeX 公式卡片 · 折叠/展开当前标题");
+                help_row(ui, "Ctrl+Enter / Alt+Enter", "跳出多栏、表格、代码块、引用等容器块到下方正文");
+                help_row(ui, "Ctrl+Tab / Ctrl+Shift+Tab", "多栏布局内左右切换相邻分栏");
                 help_row(ui, "PageUp / PageDown · ⌘/Ctrl+↑/↓", "跨行翻页滚动 · 跳转文档首尾");
                 help_row(ui, "/ 菜单：Tab / Enter / Home / End / Ctrl+N/P", "键盘高速浏览并插入块命令");
                 help_row(ui, "Esc", "优先关闭当前浮层或弹窗；无弹窗时隐藏主窗至托盘");

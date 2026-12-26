@@ -23,6 +23,14 @@ use crate::theme::{card_style, divider_h, empty_state, inner_card_style};
 enum ToolbarOp {
     TurnBlock(RichBlockKind),
     InsertTable,
+    InsertOrAddColumn,
+    GridAddColumn,
+    GridDeleteColumn,
+    GridPrevColumn,
+    GridNextColumn,
+    GridEqualize,
+    GridSetCols(usize),
+    ExitContainer,
     InsertDatabase,
     InsertEquation,
     InsertImage,
@@ -613,6 +621,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let active_marks = app.note_canvas.session.active_marks();
     let has_brush = app.note_canvas.session.has_brush();
     let in_table = app.note_canvas.session.in_table();
+    let grid_ctx = app.note_canvas.session.active_grid_info();
     let canvas_dirty = app.note_canvas.dirty;
     let sidebar_open = app.notes_sidebar_open;
     let can_back = app.can_nav_back();
@@ -970,6 +979,14 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                             if toolbar_btn(ui, "表格", false) {
                                 toolbar_op = Some(ToolbarOp::InsertTable);
                             }
+                            if toolbar_btn_tip(
+                                ui,
+                                "多栏",
+                                "插入两栏分栏；位于分栏内时向右新增一栏（最多 10 栏）",
+                                grid_ctx.is_some(),
+                            ) {
+                                toolbar_op = Some(ToolbarOp::InsertOrAddColumn);
+                            }
                             if toolbar_btn_tip(ui, "数据库", "插入 Notion 内联数据库（表格/看板/公式）", false) {
                                 toolbar_op = Some(ToolbarOp::InsertDatabase);
                             }
@@ -1115,6 +1132,75 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                 }
                                 if ui.button("-列").outline().small().clicked() {
                                     toolbar_op = Some(ToolbarOp::TableDelCol);
+                                }
+                                if ui
+                                    .button("跳出表格 (⌃↵)")
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    toolbar_op = Some(ToolbarOp::ExitContainer);
+                                }
+                            });
+                        }
+
+                        if let Some(gc) = grid_ctx {
+                            divider_h(ui, border);
+                            ui.flow().w_fill().gap(4).items_center().children(|ui| {
+                                let badge_lbl = if gc.nesting_depth > 1 {
+                                    format!("嵌套多栏 {}/{}", gc.col_index + 1, gc.col_count)
+                                } else {
+                                    format!("多栏 {}/{}", gc.col_index + 1, gc.col_count)
+                                };
+                                ui.badge(badge_lbl).tone(Tone::Accent);
+                                if ui
+                                    .button("+加一栏")
+                                    .outline()
+                                    .small()
+                                    .disabled(gc.col_count >= 10)
+                                    .clicked()
+                                {
+                                    toolbar_op = Some(ToolbarOp::GridAddColumn);
+                                }
+                                if ui.button("-删本栏").outline().small().clicked() {
+                                    toolbar_op = Some(ToolbarOp::GridDeleteColumn);
+                                }
+                                if ui
+                                    .button("←上栏")
+                                    .ghost()
+                                    .small()
+                                    .tooltip("Ctrl+Shift+Tab")
+                                    .clicked()
+                                {
+                                    toolbar_op = Some(ToolbarOp::GridPrevColumn);
+                                }
+                                if ui
+                                    .button("下栏→")
+                                    .ghost()
+                                    .small()
+                                    .tooltip("Ctrl+Tab")
+                                    .clicked()
+                                {
+                                    toolbar_op = Some(ToolbarOp::GridNextColumn);
+                                }
+                                if ui.button("均分").ghost().small().clicked() {
+                                    toolbar_op = Some(ToolbarOp::GridEqualize);
+                                }
+                                for n in 2..=6usize {
+                                    ui.key(format!("col-n-{n}"), |ui| {
+                                        if toolbar_btn(ui, &n.to_string(), gc.col_count == n) {
+                                            toolbar_op = Some(ToolbarOp::GridSetCols(n));
+                                        }
+                                    });
+                                }
+                                if ui
+                                    .button("跳出多栏 (⌃↵)")
+                                    .primary()
+                                    .small()
+                                    .tooltip("跳出当前分栏到下方正文 (Ctrl+Enter / Alt+Enter)")
+                                    .clicked()
+                                {
+                                    toolbar_op = Some(ToolbarOp::ExitContainer);
                                 }
                             });
                         }
@@ -1395,7 +1481,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                             .text_size(11)
                             .muted()
                             .mono();
-                            ui.text("快捷：⌘K 面板 · / 命令 · [[ 双链 · ⌘Enter 待办 · ⌘F 查找 · ⌘\\ 目录")
+                            ui.text("快捷：⌘K 面板 · / 命令 · ⌃↵ 跳出块 · ⌘F 查找 · ⌘\\ 目录")
                                 .text_size(11)
                                 .muted();
                         });
@@ -1647,6 +1733,36 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
         match op {
             ToolbarOp::TurnBlock(kind) => app.note_canvas.session.turn_current_into(kind),
             ToolbarOp::InsertTable => app.note_canvas.session.insert_table(3, 3),
+            ToolbarOp::InsertOrAddColumn => {
+                if app.note_canvas.session.active_grid_info().is_some() {
+                    edited = app.note_canvas.session.add_column_in_active_grid(true);
+                } else {
+                    app.note_canvas.session.insert_columns(2);
+                }
+            }
+            ToolbarOp::GridAddColumn => {
+                edited = app.note_canvas.session.add_column_in_active_grid(true);
+            }
+            ToolbarOp::GridDeleteColumn => {
+                edited = app.note_canvas.session.delete_active_column();
+            }
+            ToolbarOp::GridPrevColumn => {
+                app.note_canvas.session.focus_adjacent_column(-1);
+                edited = false;
+            }
+            ToolbarOp::GridNextColumn => {
+                app.note_canvas.session.focus_adjacent_column(1);
+                edited = false;
+            }
+            ToolbarOp::GridEqualize => {
+                edited = app.note_canvas.session.equalize_active_grid_columns();
+            }
+            ToolbarOp::GridSetCols(n) => {
+                edited = app.note_canvas.session.set_active_grid_columns(n);
+            }
+            ToolbarOp::ExitContainer => {
+                edited = app.note_canvas.session.exit_container_block();
+            }
             ToolbarOp::InsertDatabase => {
                 app.note_canvas.session.insert_database("项目数据库", false);
             }

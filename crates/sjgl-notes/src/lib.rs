@@ -51,7 +51,7 @@ pub use fs_sync::{
     export_note_md, export_notes_to_dir, import_notes_from_dir, slugify, ImportedNote,
     NoteFrontMatter,
 };
-pub use rich_editor::{RichBlockKind, RichEditorSession, SlashCommand, SlashItem};
+pub use rich_editor::{GridContext, RichBlockKind, RichEditorSession, SlashCommand, SlashItem};
 pub use sanitize::{
     assert_no_active_payload, document_to_safe_html, markdown_to_safe_html, note_to_safe_html,
 };

@@ -690,3 +690,76 @@ fn notion_math_database_toggle_toc_and_page_cover_roundtrip() {
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "html did not escape script:\n{html}");
     assert_no_active_payload(&html).expect("safe html");
 }
+
+#[test]
+fn multi_column_nested_add_delete_set_count_and_exit_container() {
+    let mut s = RichEditorSession::from_markdown("", "多栏测试");
+
+    // 1. 插入两栏布局，并确认末尾自动补建了可编辑段落
+    s.insert_columns(2);
+    assert_eq!(s.doc().blocks.len(), 2, "expected grid + trailing paragraph");
+    let outer_grid_id = s.doc().blocks[0].id;
+    let info = s.active_grid_info().expect("in outer grid");
+    assert_eq!(info.grid_id, outer_grid_id);
+    assert_eq!(info.col_count, 2);
+    assert_eq!(info.nesting_depth, 1);
+
+    // 2. 切到右栏并在其中再插入嵌套两栏布局
+    assert!(s.focus_adjacent_column(1));
+    assert_eq!(s.active_grid_info().unwrap().col_index, 1);
+    s.insert_columns(2);
+    let inner_info = s.active_grid_info().expect("in inner nested grid");
+    assert_eq!(inner_info.nesting_depth, 2);
+    assert_eq!(inner_info.outermost_grid_id, outer_grid_id);
+    assert_ne!(inner_info.grid_id, outer_grid_id);
+
+    // 3. 动态增栏至 5 栏，检查比例总和为 1.0
+    assert!(s.add_column_in_active_grid(true));
+    assert_eq!(s.active_grid_info().unwrap().col_count, 3);
+    assert!(s.set_active_grid_columns(5));
+    let info5 = s.active_grid_info().unwrap();
+    assert_eq!(info5.col_count, 5);
+    let ratios = s.core().column_ratios(info5.grid_id);
+    let sum: f32 = ratios.iter().sum();
+    assert!((sum - 1.0).abs() < 0.01, "ratios sum={sum}, ratios={ratios:?}");
+
+    // 缩减到 3 栏，确认内容无损迁移且比率均分
+    s.insert_text("末栏待迁移内容");
+    assert!(s.set_active_grid_columns(3));
+    assert_eq!(s.active_grid_info().unwrap().col_count, 3);
+    let xml = s.to_docxml();
+    assert!(xml.contains("末栏待迁移内容"), "shrinking lost content:\n{xml}");
+
+    // 4. 连续两次 exit_container_block：第一次跳出内层嵌套分栏到外层右栏，第二次跳出外层分栏到顶层段落
+    assert!(s.exit_container_block());
+    let after_first_exit = s.active_grid_info().expect("still in outer right column");
+    assert_eq!(after_first_exit.nesting_depth, 1);
+    assert_eq!(after_first_exit.grid_id, outer_grid_id);
+
+    assert!(s.exit_container_block());
+    assert!(s.active_grid_info().is_none(), "expected to exit outer grid to top level");
+    s.insert_text("已跳出到正文");
+
+    // 5. 从代码块与表格内跳出容器
+    s.turn_current_into(RichBlockKind::Code("rust".into()));
+    assert!(s.exit_container_block());
+    assert!(!matches!(s.active_block_kind(), Some(RichBlockKind::Code { .. })));
+
+    s.insert_table(2, 2);
+    assert!(s.in_table());
+    assert!(s.exit_container_block());
+    assert!(!s.in_table());
+
+    // 6. 删除 2 栏之一会自动拆解网格为普通块
+    s.insert_columns(2);
+    let g2 = s.active_grid_info().unwrap().grid_id;
+    s.insert_text("保留内容");
+    assert!(s.delete_active_column());
+    assert!(s.active_grid_info().is_none());
+    assert!(s.core().block(g2).is_none(), "1-col grid should dissolve");
+
+    // DocxXML 无损往返
+    let reloaded = RichEditorSession::from_docxml(&xml, "多栏测试").expect("reload");
+    assert!(reloaded.to_docxml().contains("<grid>"));
+    assert!(reloaded.to_docxml().contains("末栏待迁移内容"));
+}

@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 use fdl_core::editor::core::{
     next_grapheme, next_word, prev_grapheme, prev_word, siblings_at, word_at, Brush, Core,
-    EditKind, Pos, Selection, TITLE,
+    EditKind, Pos, Selection, MAX_COLUMNS, TITLE,
 };
 use fdl_core::editor::table_ops::{CellSel, CellSelKind};
 pub use fdl_core::model::{Align, Countdown};
@@ -24,6 +24,17 @@ use fdl_core::model::{
 };
 
 use crate::engine;
+
+/// 当前光标所在分栏布局上下文（支持嵌套多栏识别）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridContext {
+    pub grid_id: BlockId,
+    pub col_id: BlockId,
+    pub col_index: usize,
+    pub col_count: usize,
+    pub nesting_depth: usize,
+    pub outermost_grid_id: BlockId,
+}
 
 /// 富文本工具栏与斜杠菜单暴露的简化块类型。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +70,9 @@ pub enum SlashCommand {
     Kanban,
     Table,
     Columns2,
+    Columns3,
+    Columns4,
+    AddColumn,
     Toc,
     Divider,
     Countdown,
@@ -194,6 +208,27 @@ const SLASH_ITEMS: &[SlashItem] = &[
         label: "两栏分栏",
         shortcut: "",
         keywords: "col columns grid 2col 分栏 两栏",
+        category: "排版与媒体",
+    },
+    SlashItem {
+        cmd: SlashCommand::Columns3,
+        label: "三栏分栏",
+        shortcut: "3col",
+        keywords: "col columns grid 3col 三栏 多栏 分栏",
+        category: "排版与媒体",
+    },
+    SlashItem {
+        cmd: SlashCommand::Columns4,
+        label: "四栏分栏",
+        shortcut: "4col",
+        keywords: "col columns grid 4col 四栏 多栏 分栏",
+        category: "排版与媒体",
+    },
+    SlashItem {
+        cmd: SlashCommand::AddColumn,
+        label: "增加一栏",
+        shortcut: "col+",
+        keywords: "addcol column col+ 加栏 增加一栏 多栏",
         category: "排版与媒体",
     },
     SlashItem {
@@ -716,11 +751,12 @@ impl RichEditorSession {
         self.core.block(id).map_or(Align::Left, |b| b.align)
     }
 
-    /// 插入多栏分栏布局（`cols` 自动钳制到 `2..=4`）。
+    /// 插入多栏分栏布局（`cols` 自动钳制到 `2..=MAX_COLUMNS`），并保证其后总有可编辑段落。
     pub fn insert_columns(&mut self, cols: usize) {
-        let n = cols.clamp(2, 4);
+        let n = cols.clamp(2, MAX_COLUMNS);
         let ratio = 1.0 / n as f32;
         let mut grid = Block::new(BlockKind::Grid, RichText::default());
+        let grid_id = grid.id;
         let mut first_para_id = None;
         for _ in 0..n {
             let mut col = Block::new(BlockKind::Column { ratio }, RichText::default());
@@ -742,10 +778,311 @@ impl RichEditorSession {
         } else {
             self.core.insert_block(grid);
         }
+        // 确保多栏容器之后始终存在一个可点击/可跳出的段落
+        self.core.ensure_paragraph_after(grid_id);
         if let Some(pid) = first_para_id {
             self.core.sel = Selection::caret(Pos::new(pid, 0));
         }
         self.bump();
+    }
+
+    /// 返回当前光标所在的分栏上下文（若存在嵌套多栏，返回最内层并标注 `nesting_depth`）。
+    pub fn active_grid_info(&self) -> Option<GridContext> {
+        let mut pairs: Vec<(BlockId, BlockId)> = Vec::new();
+        let mut cur = self.current_block_id();
+        while let Some(parent) = self.core.parent_of(cur) {
+            let pid = parent.id;
+            if matches!(parent.kind, BlockKind::Column { .. })
+                && let Some(grid) = self.core.parent_of(pid)
+                && matches!(grid.kind, BlockKind::Grid)
+            {
+                pairs.push((pid, grid.id));
+            }
+            cur = pid;
+        }
+        let &(col_id, grid_id) = pairs.first()?;
+        let outermost_grid_id = pairs.last().map_or(grid_id, |p| p.1);
+        let grid = self.core.block(grid_id)?;
+        let col_count = grid.children.len();
+        let col_index = grid.children.iter().position(|c| c.id == col_id)?;
+        Some(GridContext {
+            grid_id,
+            col_id,
+            col_index,
+            col_count,
+            nesting_depth: pairs.len(),
+            outermost_grid_id,
+        })
+    }
+
+    /// 在当前分栏布局中插入一栏（`after == true` 插在当前栏右侧，否则左侧）。
+    pub fn add_column_in_active_grid(&mut self, after: bool) -> bool {
+        let Some(info) = self.active_grid_info() else {
+            return false;
+        };
+        let at = if after {
+            info.col_index + 1
+        } else {
+            info.col_index
+        };
+        if self.core.add_column(info.grid_id, at).is_some() {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 删除当前所在分栏（若仅剩 1 栏，底层自动拆解为普通块，并保持光标就近落位）。
+    pub fn delete_active_column(&mut self) -> bool {
+        fn first_text_id(blocks: &[Block]) -> Option<BlockId> {
+            for b in blocks {
+                if b.kind.has_text() {
+                    return Some(b.id);
+                }
+                if let Some(id) = first_text_id(&b.children) {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        let Some(info) = self.active_grid_info() else {
+            return false;
+        };
+        let neighbor_idx = if info.col_index + 1 < info.col_count {
+            info.col_index + 1
+        } else {
+            info.col_index.saturating_sub(1)
+        };
+        let fallback_focus = self
+            .core
+            .block(info.grid_id)
+            .and_then(|g| g.children.get(neighbor_idx))
+            .filter(|c| c.id != info.col_id)
+            .and_then(|c| first_text_id(&c.children));
+        self.core.delete_block(info.col_id);
+        if let Some(g) = self.core.block(info.grid_id) {
+            let n = g.children.len();
+            if n >= 2 {
+                let sum: f32 = self.core.column_ratios(info.grid_id).iter().sum();
+                if (sum - 1.0).abs() > 0.01 && sum > 0.01 {
+                    let norm: Vec<f32> = self
+                        .core
+                        .column_ratios(info.grid_id)
+                        .into_iter()
+                        .map(|r| r / sum)
+                        .collect();
+                    self.core.set_column_ratios(info.grid_id, &norm);
+                }
+            }
+        }
+        if let Some(fid) = fallback_focus
+            && self.core.block(fid).is_some()
+        {
+            self.core.sel = Selection::caret(Pos::new(fid, 0));
+        }
+        self.bump();
+        true
+    }
+
+    /// 将当前分栏布局调整为指定栏数（`2..=MAX_COLUMNS`），缩减时无损迁移多余栏内容至最后一保留栏。
+    pub fn set_active_grid_columns(&mut self, target: usize) -> bool {
+        let Some(info) = self.active_grid_info() else {
+            return false;
+        };
+        let target = target.clamp(2, MAX_COLUMNS);
+        if target == info.col_count {
+            return false;
+        }
+        if target > info.col_count {
+            let mut cur_len = info.col_count;
+            while cur_len < target {
+                if self.core.add_column(info.grid_id, cur_len).is_none() {
+                    break;
+                }
+                cur_len += 1;
+            }
+            if let Some(g) = self.core.block(info.grid_id) {
+                let n = g.children.len();
+                if n > 0 {
+                    let ratios = vec![1.0 / n as f32; n];
+                    self.core.set_column_ratios(info.grid_id, &ratios);
+                }
+            }
+            self.bump();
+            return true;
+        }
+
+        // 缩减栏数：将多余栏的非空子块迁入保留的最后一栏，避免丢内容
+        let cur_head = self.current_block_id();
+        let mut focus_target = None;
+        if let Some(g) = self.core.block_mut(info.grid_id) {
+            if g.children.len() > target {
+                let excess: Vec<Block> = g.children.drain(target..).collect();
+                let mut carried: Vec<Block> = Vec::new();
+                for col in excess {
+                    for child in col.children {
+                        let is_empty_p = matches!(child.kind, BlockKind::Text)
+                            && child.text.is_empty()
+                            && child.children.is_empty();
+                        if !is_empty_p {
+                            carried.push(child);
+                        }
+                    }
+                }
+                if let Some(keep) = g.children.last_mut() {
+                    if !carried.is_empty() {
+                        if keep.children.len() == 1
+                            && matches!(keep.children[0].kind, BlockKind::Text)
+                            && keep.children[0].text.is_empty()
+                            && keep.children[0].children.is_empty()
+                        {
+                            keep.children.clear();
+                        }
+                        keep.children.extend(carried);
+                    }
+                    if keep.children.is_empty() {
+                        keep.children.push(Block::text(""));
+                    }
+                    focus_target = keep.children.first().map(|b| b.id);
+                }
+            }
+        }
+        if let Some(g) = self.core.block(info.grid_id) {
+            let n = g.children.len();
+            if n > 0 {
+                let ratios = vec![1.0 / n as f32; n];
+                self.core.set_column_ratios(info.grid_id, &ratios);
+            }
+        }
+        if self.core.block(cur_head).is_none()
+            && let Some(fid) = focus_target
+        {
+            self.core.sel = Selection::caret(Pos::new(fid, 0));
+        }
+        self.bump();
+        true
+    }
+
+    /// 将当前分栏布局的各栏宽度均分。
+    pub fn equalize_active_grid_columns(&mut self) -> bool {
+        let Some(info) = self.active_grid_info() else {
+            return false;
+        };
+        if info.col_count == 0 {
+            return false;
+        }
+        let ratios = vec![1.0 / info.col_count as f32; info.col_count];
+        self.core.set_column_ratios(info.grid_id, &ratios);
+        self.bump();
+        true
+    }
+
+    /// 在当前分栏内左右切换光标到相邻栏的首个可编辑文本块。
+    pub fn focus_adjacent_column(&mut self, delta: isize) -> bool {
+        fn first_text_id(blocks: &[Block]) -> Option<BlockId> {
+            for b in blocks {
+                if b.kind.has_text() {
+                    return Some(b.id);
+                }
+                if let Some(id) = first_text_id(&b.children) {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        let Some(info) = self.active_grid_info() else {
+            return false;
+        };
+        if info.col_count < 2 {
+            return false;
+        }
+        let next_idx = ((info.col_index as isize + delta).rem_euclid(info.col_count as isize))
+            as usize;
+        let Some(target_col) = self
+            .core
+            .block(info.grid_id)
+            .and_then(|g| g.children.get(next_idx))
+        else {
+            return false;
+        };
+        if let Some(tid) = first_text_id(&target_col.children) {
+            self.core.sel = Selection::caret(Pos::new(tid, 0));
+            self.bump();
+            true
+        } else {
+            self.core.focus_column_end(target_col.id);
+            self.bump();
+            true
+        }
+    }
+
+    /// 点击分栏空白区域时把光标落到该栏末尾空段落（必要时自动补建）。
+    pub fn focus_column_end(&mut self, col_id: BlockId) {
+        self.core.focus_column_end(col_id);
+        self.bump();
+    }
+
+    /// 跳出当前容器块（表格 / 内层分栏 / 引用 / 提示框 / 代码块等），聚焦其后方的空段落（不存在则新建）。
+    pub fn exit_container_block(&mut self) -> bool {
+        let cur = self.current_block_id();
+        let target = if let Some((table_id, _, _)) = self.core.cell_of(cur) {
+            table_id
+        } else if let Some(info) = self.active_grid_info() {
+            info.grid_id
+        } else if let Some(parent) = self.core.parent_of(cur) {
+            parent.id
+        } else {
+            cur
+        };
+
+        let existing_empty_next = self
+            .core
+            .path(target)
+            .and_then(|p| siblings_at(&self.core.doc.blocks, &p))
+            .and_then(|(sibs, i)| sibs.get(i + 1))
+            .filter(|b| {
+                matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty()
+            })
+            .map(|b| b.id);
+        if let Some(next_id) = existing_empty_next {
+            self.core.sel = Selection::caret(Pos::new(next_id, 0));
+        } else {
+            let nid = self.core.insert_paragraph_after(target);
+            self.core.sel = Selection::caret(Pos::new(nid, 0));
+        }
+        self.bump();
+        true
+    }
+
+    /// 当用户点击文档最底部空白区且末块为容器/原子块时，确保并聚焦末尾空段落。
+    pub fn ensure_trailing_paragraph_and_focus(&mut self) -> bool {
+        let Some(last) = self.core.doc.blocks.last() else {
+            return false;
+        };
+        let is_empty_p = matches!(last.kind, BlockKind::Text)
+            && last.text.is_empty()
+            && last.children.is_empty();
+        let target_id = if is_empty_p {
+            last.id
+        } else {
+            self.core.insert_paragraph_after(last.id)
+        };
+        self.core.sel = Selection::caret(Pos::new(target_id, 0));
+        self.bump();
+        true
+    }
+
+    /// 判断当前光标是否位于任意可跳出容器或代码块内（用于块菜单显示“跳出容器块”）。
+    pub fn in_container_or_code(&self) -> bool {
+        let cur = self.current_block_id();
+        self.core.cell_of(cur).is_some()
+            || self.active_grid_info().is_some()
+            || self.core.parent_of(cur).is_some()
+            || matches!(
+                self.core.kind_of(cur),
+                Some(BlockKind::Code { .. } | BlockKind::Quote | BlockKind::Callout { .. })
+            )
     }
 
     /// 拖拽重排块到目标块之前或之后（拒绝自身与向自身子级拖放）。
@@ -1665,6 +2002,20 @@ impl RichEditorSession {
             }
             SlashCommand::Columns2 => {
                 self.insert_columns(2);
+                false
+            }
+            SlashCommand::Columns3 => {
+                self.insert_columns(3);
+                false
+            }
+            SlashCommand::Columns4 => {
+                self.insert_columns(4);
+                false
+            }
+            SlashCommand::AddColumn => {
+                if !self.add_column_in_active_grid(true) {
+                    self.insert_columns(2);
+                }
                 false
             }
             SlashCommand::Toc => {

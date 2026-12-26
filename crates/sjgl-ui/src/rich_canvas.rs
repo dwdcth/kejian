@@ -404,6 +404,8 @@ struct VisualLine {
     h: f32,
     baseline: f32,
     x: f32,
+    col_x: f32,
+    col_w: f32,
     byte_start: usize,
     byte_end: usize,
     base_font: Font,
@@ -444,6 +446,8 @@ impl VisualLine {
 
 struct BlockHit {
     block_id: BlockId,
+    x: f32,
+    w: f32,
     y: f32,
     h: f32,
     gutter_rect: Rect,
@@ -455,6 +459,11 @@ struct BlockHit {
     checkbox_rect: Option<Rect>,
     timer_rect: Option<Rect>,
     fallback_offset: usize,
+}
+
+struct ColumnHit {
+    rect: Rect,
+    col_id: BlockId,
 }
 
 struct CellHit {
@@ -628,9 +637,9 @@ impl DrawDecor {
 }
 
 struct VisualLayout {
-    width: f32,
     total_height: f32,
     blocks: Vec<BlockHit>,
+    columns: Vec<ColumnHit>,
     lines: Vec<VisualLine>,
     decors: Vec<DrawDecor>,
     cells: Vec<CellHit>,
@@ -645,15 +654,25 @@ struct VisualLayout {
 
 impl VisualLayout {
     fn hit_block_at(&self, px: f32, py: f32) -> Option<&BlockHit> {
-        self.blocks
-            .iter()
-            .rev()
-            .find(|b| py >= b.y && py < b.y + b.h && px >= 0.0 && px <= self.width)
+        self.blocks.iter().rev().find(|b| {
+            py >= b.y
+                && py < b.y + b.h
+                && ((px >= b.x - 6.0 && px <= b.x + b.w + 6.0) || b.gutter_rect.contains(px, py))
+        })
+    }
+
+    fn hit_column_at(&self, px: f32, py: f32) -> Option<&ColumnHit> {
+        self.columns.iter().rev().find(|c| c.rect.contains(px, py))
     }
 
     fn hit_pos(&self, px: f32, py: f32) -> Option<Pos> {
-        // 1. 优先命中具体视觉行
-        if let Some(line) = self.lines.iter().find(|l| py >= l.y && py < l.y + l.h) {
+        // 1. 优先命中具体视觉行（同时校验水平分栏边界，防止跨栏误命中）
+        if let Some(line) = self.lines.iter().rev().find(|l| {
+            py >= l.y
+                && py < l.y + l.h
+                && px >= l.col_x - 6.0
+                && px <= l.col_x + l.col_w + 6.0
+        }) {
             return Some(Pos::new(line.block_id, line.offset_for_x(px)));
         }
         // 2. 其次命中表格单元格空白区
@@ -672,7 +691,27 @@ impl VisualLayout {
             }
             return Some(Pos::new(cell.first_block, 0));
         }
-        // 3. 命中块带空白处（如 @time 胶囊区或行间距）
+        // 3. 命中嵌套/多栏分栏空白区：严格在最内层该栏的视觉行内就近吸附
+        if let Some(col) = self.hit_column_at(px, py) {
+            let col_lines: Vec<_> = self
+                .lines
+                .iter()
+                .filter(|l| {
+                    l.col_x >= col.rect.x - 2.0
+                        && l.col_x + l.col_w <= col.rect.x + col.rect.w + 2.0
+                        && l.y >= col.rect.y - 2.0
+                        && l.y <= col.rect.y + col.rect.h + 2.0
+                })
+                .collect();
+            if let Some(closest) = col_lines.into_iter().min_by(|a, b| {
+                let da = (py - (a.y + a.h * 0.5)).abs();
+                let db = (py - (b.y + b.h * 0.5)).abs();
+                da.total_cmp(&db)
+            }) {
+                return Some(Pos::new(closest.block_id, closest.offset_for_x(px)));
+            }
+        }
+        // 4. 命中块带空白处（如 @time 胶囊区或行间距）
         if let Some(b) = self.hit_block_at(px, py) {
             let block_lines: Vec<_> = self
                 .lines
@@ -686,12 +725,17 @@ impl VisualLayout {
             }) {
                 return Some(Pos::new(closest.block_id, closest.offset_for_x(px)));
             }
-            if let Some(line) = self.lines.iter().find(|l| l.y >= b.y && l.y < b.y + b.h) {
+            if let Some(line) = self.lines.iter().find(|l| {
+                l.y >= b.y
+                    && l.y < b.y + b.h
+                    && l.col_x >= b.x - 6.0
+                    && l.col_x <= b.x + b.w + 6.0
+            }) {
                 return Some(Pos::new(line.block_id, line.offset_for_x(px)));
             }
             return Some(Pos::new(b.block_id, b.fallback_offset));
         }
-        // 4. 越界回落到首行或末行
+        // 5. 越界回落到首行或末行
         if self.lines.is_empty() {
             return None;
         }
@@ -1763,6 +1807,8 @@ impl NoteCanvasState {
                         self.session.insert_paragraph_below(bid);
                         true
                     }
+                    BlockMenuAction::AddColumn => self.session.add_column_in_active_grid(true),
+                    BlockMenuAction::ExitContainer => self.session.exit_container_block(),
                     BlockMenuAction::Delete(bid) => {
                         self.session.delete_block(bid);
                         true
@@ -1971,6 +2017,71 @@ impl NoteCanvasState {
             return;
         }
 
+        // 分栏空白区直点落位 & 文档末尾容器下方空白区自动新建/聚焦退出段落
+        if !self.read_only
+            && let Some(layout) = &self.layout_cache
+        {
+            let has_text_line_here = layout.lines.iter().any(|l| {
+                py >= l.y
+                    && py < l.y + l.h
+                    && px >= l.col_x - 6.0
+                    && px <= l.col_x + l.col_w + 6.0
+            });
+            let has_interactive_hit = layout.blocks.iter().any(|b| {
+                b.gutter_rect.contains(px, py)
+                    || b.fold_rect.is_some_and(|r| r.contains(px, py))
+                    || b.checkbox_rect.is_some_and(|r| r.contains(px, py))
+                    || b.timer_rect.is_some_and(|r| r.contains(px, py))
+            }) || layout.wikilinks.iter().any(|w| w.rect.contains(px, py))
+                || layout.cells.iter().any(|c| c.rect.contains(px, py));
+
+            if !has_text_line_here && !has_interactive_hit {
+                if let Some(col) = layout.hit_column_at(px, py) {
+                    let has_line_at_or_below = layout.lines.iter().any(|l| {
+                        l.col_x >= col.rect.x - 2.0
+                            && l.col_x + l.col_w <= col.rect.x + col.rect.w + 2.0
+                            && l.y >= col.rect.y - 2.0
+                            && l.y <= col.rect.y + col.rect.h + 2.0
+                            && l.y + l.h > py
+                    });
+                    if !has_line_at_or_below {
+                        let col_id = col.col_id;
+                        self.open_block_menu = None;
+                        self.session.focus_column_end(col_id);
+                        self.dirty = true;
+                        self.invalidate_layout();
+                        actions.push(CanvasAction::DocumentEdited);
+                        return;
+                    }
+                }
+                let last_bottom = layout
+                    .blocks
+                    .iter()
+                    .map(|b| b.y + b.h)
+                    .fold(0.0f32, f32::max);
+                let last_is_container = self.session.doc().blocks.last().is_some_and(|b| {
+                    matches!(
+                        b.kind,
+                        BlockKind::Grid
+                            | BlockKind::Table(_)
+                            | BlockKind::Code { .. }
+                            | BlockKind::Quote
+                            | BlockKind::Callout { .. }
+                            | BlockKind::Raw { .. }
+                            | BlockKind::Image { .. }
+                    )
+                });
+                if last_is_container && py > last_bottom + 10.0 {
+                    self.open_block_menu = None;
+                    self.session.ensure_trailing_paragraph_and_focus();
+                    self.dirty = true;
+                    self.invalidate_layout();
+                    actions.push(CanvasAction::DocumentEdited);
+                    return;
+                }
+            }
+        }
+
         enum HitAction {
             Gutter(BlockId),
             Fold(BlockId),
@@ -2115,6 +2226,7 @@ impl NoteCanvasState {
 
         let alt_up = has_shortcut(&shortcuts, Shortcut::new(Key::Up).alt());
         let alt_down = has_shortcut(&shortcuts, Shortcut::new(Key::Down).alt());
+        let alt_enter = has_shortcut(&shortcuts, Shortcut::new(Key::Enter).alt());
 
         // 阅读与编辑共用的导航/查找/专注/复制快捷键
         if has_shortcut(&shortcuts, Shortcut::command('f')) {
@@ -2525,6 +2637,34 @@ impl NoteCanvasState {
             actions.push(CanvasAction::DocumentEdited);
         }
 
+        // 跳出容器块：Alt+Enter 始终跳出；macOS 上 Ctrl+Enter 亦始终跳出（即使当前是待办）
+        if !consumed_enter
+            && (alt_enter || (has_shortcut(&shortcuts, Shortcut::new(Key::Enter).ctrl()) && !command_held))
+        {
+            if self.session.exit_container_block() {
+                self.dirty = true;
+                self.desired_x = None;
+                self.invalidate_layout();
+                actions.push(CanvasAction::DocumentEdited);
+            }
+            consumed_enter = true;
+        }
+
+        // 多栏内部左右切栏：Ctrl+Tab / Ctrl+Shift+Tab
+        if !consumed_tab && self.session.active_grid_info().is_some() {
+            if has_shortcut(&shortcuts, Shortcut::new(Key::Tab).ctrl().shift()) {
+                ui.take_key(Key::Tab);
+                self.session.focus_adjacent_column(-1);
+                self.desired_x = None;
+                consumed_tab = true;
+            } else if has_shortcut(&shortcuts, Shortcut::new(Key::Tab).ctrl()) {
+                ui.take_key(Key::Tab);
+                self.session.focus_adjacent_column(1);
+                self.desired_x = None;
+                consumed_tab = true;
+            }
+        }
+
         // 结构与文本编辑键
         if !consumed_enter && ui.key_pressed_on(resp, Key::Enter) {
             if command_held && (shift_held || has_shift_for(&shortcuts, Key::Enter)) {
@@ -2543,6 +2683,13 @@ impl NoteCanvasState {
                 self.invalidate_layout();
                 actions.push(CanvasAction::ToggleTodoChanged);
                 actions.push(CanvasAction::DocumentEdited);
+            } else if command_held {
+                if self.session.exit_container_block() {
+                    self.dirty = true;
+                    self.desired_x = None;
+                    self.invalidate_layout();
+                    actions.push(CanvasAction::DocumentEdited);
+                }
             } else if (shift_held || has_shift_for(&shortcuts, Key::Enter)) && !command_held {
                 self.session.soft_line_break();
                 self.dirty = true;
@@ -3880,6 +4027,8 @@ enum BlockMenuAction {
     MoveDown(BlockId),
     Duplicate(BlockId),
     InsertParagraphBelow(BlockId),
+    AddColumn,
+    ExitContainer,
     Delete(BlockId),
 }
 
@@ -4118,6 +4267,9 @@ fn slash_cmd_icon(cmd: SlashCommand) -> &'static str {
         SlashCommand::Kanban => "◫",
         SlashCommand::Table => "田",
         SlashCommand::Columns2 => "栏",
+        SlashCommand::Columns3 => "3栏",
+        SlashCommand::Columns4 => "4栏",
+        SlashCommand::AddColumn => "+栏",
         SlashCommand::Toc => "目录",
         SlashCommand::Divider => "—",
         SlashCommand::Countdown => "⏳",
@@ -4399,6 +4551,9 @@ impl NoteCanvasState {
         let is_code = blk_ref.is_some_and(|b| matches!(b.kind, BlockKind::Code { .. }));
         let is_callout = blk_ref.is_some_and(|b| matches!(b.kind, BlockKind::Callout { .. }));
         let is_folded = blk_ref.is_some_and(|b| b.folded);
+        let in_grid = self.session.active_grid_info().is_some();
+        let in_container = self.session.in_container_or_code();
+        let extra_rows = usize::from(in_grid) + usize::from(in_container);
 
         let menu_w = 216.0;
         let pad = 6.0;
@@ -4417,7 +4572,7 @@ impl NoteCanvasState {
             + align_row_h
             + extra_ctx_h
             + div_gap
-            + row_h * 6.0
+            + row_h * (6.0 + extra_rows as f32)
             + div_gap
             + row_h;
 
@@ -4563,6 +4718,28 @@ impl NoteCanvasState {
                 rect: Rect::new(x + pad, cy, menu_w - pad * 2.0, row_h - 2.0),
                 label,
                 action,
+                is_grid: false,
+                is_danger: false,
+                swatch_bg: None,
+            });
+            cy += row_h;
+        }
+        if in_grid {
+            buttons.push(BlockMenuButton {
+                rect: Rect::new(x + pad, cy, menu_w - pad * 2.0, row_h - 2.0),
+                label: "增加一栏",
+                action: BlockMenuAction::AddColumn,
+                is_grid: false,
+                is_danger: false,
+                swatch_bg: None,
+            });
+            cy += row_h;
+        }
+        if in_container {
+            buttons.push(BlockMenuButton {
+                rect: Rect::new(x + pad, cy, menu_w - pad * 2.0, row_h - 2.0),
+                label: "跳出容器块 (⌃↵)",
+                action: BlockMenuAction::ExitContainer,
                 is_grid: false,
                 is_danger: false,
                 swatch_bg: None,
@@ -5044,6 +5221,7 @@ struct LayoutCtx<'a> {
     db_active_view: &'a HashMap<BlockId, usize>,
     db_parse_cache: &'a mut HashMap<BlockId, (u64, database::Base)>,
     blocks: Vec<BlockHit>,
+    columns: Vec<ColumnHit>,
     lines: Vec<VisualLine>,
     decors: Vec<DrawDecor>,
     cells: Vec<CellHit>,
@@ -5072,6 +5250,7 @@ fn build_layout(
         db_active_view,
         db_parse_cache,
         blocks: Vec::new(),
+        columns: Vec::new(),
         lines: Vec::new(),
         decors: Vec::new(),
         cells: Vec::new(),
@@ -5187,9 +5366,9 @@ fn build_layout(
         .map_or((content_x, PAD_TOP + 16.0), |l| (l.x, l.baseline));
 
     VisualLayout {
-        width,
         total_height: (y + PAD_BOTTOM).max(MIN_CANVAS_H),
         blocks: ctx.blocks,
+        columns: ctx.columns,
         lines: ctx.lines,
         decors: ctx.decors,
         cells: ctx.cells,
@@ -5220,7 +5399,12 @@ impl<'a> LayoutCtx<'a> {
         let start_y = y;
         let anchor_id = self.session.anchor_of(blk.id).map(str::to_string);
         let plain_text = blk.text.plain_text();
-        let gutter_rect = Rect::new(4.0, y, 18.0, 22.0);
+        let gutter_x = if x > GUTTER_W + 24.0 {
+            (x - 16.0).max(4.0)
+        } else {
+            4.0
+        };
+        let gutter_rect = Rect::new(gutter_x, y, 18.0, 22.0);
         let mut fallback_offset = 0;
         let bg_tint_slot = blk.bg.as_ref().map(|c| {
             let slot = self.decors.len();
@@ -5275,6 +5459,8 @@ impl<'a> LayoutCtx<'a> {
                 y += space_bot;
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: (y - start_y).max(line_h),
                     gutter_rect: h_gutter,
@@ -5348,6 +5534,8 @@ impl<'a> LayoutCtx<'a> {
                 }
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: (y - start_y).max(22.0),
                     gutter_rect,
@@ -5402,6 +5590,8 @@ impl<'a> LayoutCtx<'a> {
                 }
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: (y - start_y).max(line_h),
                     gutter_rect,
@@ -5449,6 +5639,8 @@ impl<'a> LayoutCtx<'a> {
                 self.lines.extend(lines);
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: (y - start_y).max(line_h),
                     gutter_rect,
@@ -5508,6 +5700,8 @@ impl<'a> LayoutCtx<'a> {
                 self.lines.extend(lines);
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: (y - start_y).max(line_h),
                     gutter_rect,
@@ -5533,6 +5727,8 @@ impl<'a> LayoutCtx<'a> {
                 let bh_slot = self.blocks.len();
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: 36.0,
                     gutter_rect,
@@ -5617,6 +5813,8 @@ impl<'a> LayoutCtx<'a> {
                 let bh_slot = self.blocks.len();
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: 42.0,
                     gutter_rect,
@@ -5702,6 +5900,8 @@ impl<'a> LayoutCtx<'a> {
                     y = start_y + card_h;
                     self.blocks.push(BlockHit {
                         block_id: blk.id,
+                        x,
+                        w: avail_w,
                         y: start_y,
                         h: card_h,
                         gutter_rect,
@@ -5744,6 +5944,8 @@ impl<'a> LayoutCtx<'a> {
                     y = start_y + card_h;
                     self.blocks.push(BlockHit {
                         block_id: blk.id,
+                        x,
+                        w: avail_w,
                         y: start_y,
                         h: card_h,
                         gutter_rect,
@@ -5768,6 +5970,8 @@ impl<'a> LayoutCtx<'a> {
                 y += h;
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h,
                     gutter_rect: Rect::new(4.0, start_y, 18.0, h),
@@ -5785,6 +5989,8 @@ impl<'a> LayoutCtx<'a> {
                 y = self.layout_table(frame, blk.id, table, x, avail_w, y);
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: (y - start_y).max(32.0),
                     gutter_rect,
@@ -5875,6 +6081,8 @@ impl<'a> LayoutCtx<'a> {
                 });
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: (y - start_y).max(40.0),
                     gutter_rect,
@@ -5898,34 +6106,45 @@ impl<'a> LayoutCtx<'a> {
                         _ => None,
                     })
                     .collect();
-                if cols.len() >= 2 && avail_w >= 260.0 {
-                    let col_gap = 12.0;
-                    let inner_w = (avail_w - col_gap * (cols.len() - 1) as f32).max(120.0);
+                if cols.len() >= 2 && avail_w >= 160.0 {
+                    let cols_len = cols.len();
+                    let col_gap = if cols_len >= 4 { 8.0 } else { 12.0 };
+                    let inner_w = (avail_w - col_gap * (cols_len - 1) as f32).max(96.0);
                     let sum_r: f32 = cols.iter().map(|(_, _, r)| *r).sum();
                     let col_top = y + 4.0;
                     let mut cx = x;
                     let mut max_y = col_top + 24.0;
-                    let mut div_xs = Vec::with_capacity(cols.len().saturating_sub(1));
+                    let mut div_xs = Vec::with_capacity(cols_len.saturating_sub(1));
+                    let mut col_slots = Vec::with_capacity(cols_len);
                     for (pos, (ci, col_blk, r)) in cols.into_iter().enumerate() {
-                        let cw = inner_w * (r / sum_r.max(0.1));
+                        let cw = (inner_w * (r / sum_r.max(0.1))).max(44.0);
+                        let slot = self.columns.len();
+                        self.columns.push(ColumnHit {
+                            rect: Rect::new(cx, col_top, cw, 24.0),
+                            col_id: col_blk.id,
+                        });
+                        col_slots.push(slot);
                         let col_end = self.layout_block(
                             frame,
                             &blk.children,
                             ci,
                             col_blk,
                             cx,
-                            cw.max(60.0),
+                            cw,
                             col_top,
                             list_depth,
                             muted,
                         );
                         max_y = max_y.max(col_end);
-                        if pos + 1 < blk.children.len() {
+                        if pos + 1 < cols_len {
                             div_xs.push(cx + cw + col_gap * 0.5);
                         }
                         cx += cw + col_gap;
                     }
                     let col_h = (max_y - col_top).max(24.0);
+                    for slot in col_slots {
+                        self.columns[slot].rect.h = col_h;
+                    }
                     for dx in div_xs {
                         self.decors.push(DrawDecor::ColumnDivider {
                             x: dx,
@@ -5976,6 +6195,8 @@ impl<'a> LayoutCtx<'a> {
                 y = self.layout_inline_db(frame, blk.id, xml, x, avail_w, y);
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: (y - start_y).max(40.0),
                     gutter_rect,
@@ -5993,6 +6214,8 @@ impl<'a> LayoutCtx<'a> {
                 y = self.layout_toc(x, avail_w, y);
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: (y - start_y).max(40.0),
                     gutter_rect,
@@ -6010,6 +6233,8 @@ impl<'a> LayoutCtx<'a> {
                 y = self.layout_countdown(cd, x, avail_w, y);
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: (y - start_y).max(52.0),
                     gutter_rect,
@@ -6042,6 +6267,8 @@ impl<'a> LayoutCtx<'a> {
                 y += 34.0;
                 self.blocks.push(BlockHit {
                     block_id: blk.id,
+                    x,
+                    w: avail_w,
                     y: start_y,
                     h: 34.0,
                     gutter_rect,
@@ -6800,6 +7027,8 @@ impl<'a> LayoutCtx<'a> {
             let dy = cell_y + pad_y;
             for line in &mut tc.lines {
                 line.x += dx;
+                line.col_x += dx;
+                line.col_w = (cell_w - pad_x * 2.0).max(24.0);
                 line.y += dy;
                 line.baseline += dy;
                 for seg in &mut line.segments {
@@ -6885,6 +7114,8 @@ fn wrap_rich_text(
             h: line_h,
             baseline: start_y + baseline_off,
             x: start_x,
+            col_x: start_x,
+            col_w: max_w.max(24.0),
             byte_start: byte_base,
             byte_end: byte_base,
             base_font,
@@ -6956,6 +7187,8 @@ fn wrap_rich_text(
                     h: line_h,
                     baseline: cur_y + baseline_off,
                     x: start_x,
+                    col_x: start_x,
+                    col_w: max_w.max(24.0),
                     byte_start: line_byte_start,
                     byte_end: byte_at,
                     base_font,
@@ -6992,6 +7225,8 @@ fn wrap_rich_text(
                         h: line_h,
                         baseline: cur_y + baseline_off,
                         x: start_x,
+                        col_x: start_x,
+                        col_w: max_w.max(24.0),
                         byte_start: line_byte_start,
                         byte_end: line_byte_end,
                         base_font,
@@ -7019,6 +7254,8 @@ fn wrap_rich_text(
                                 h: line_h,
                                 baseline: cur_y + baseline_off,
                                 x: start_x,
+                                col_x: start_x,
+                                col_w: max_w.max(24.0),
                                 byte_start: line_byte_start,
                                 byte_end: line_byte_end,
                                 base_font,
@@ -7071,6 +7308,8 @@ fn wrap_rich_text(
         h: line_h,
         baseline: cur_y + baseline_off,
         x: start_x,
+        col_x: start_x,
+        col_w: max_w.max(24.0),
         byte_start: line_byte_start,
         byte_end: line_byte_end.max(byte_base + rt.len()),
         base_font,

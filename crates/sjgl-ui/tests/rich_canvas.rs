@@ -1079,3 +1079,163 @@ fn keyboard_ergonomics_tab_ctrl_np_page_scroll_and_viewport_culling() {
     assert_ne!(rev_idle_2, app.canvas.paint_rev(false));
     ctx.frame(&mut target, &mut app);
 }
+
+#[test]
+fn nested_columns_click_navigation_multi_cols_and_ctrl_enter_escape() {
+    use sjgl_notes::fdl_core::editor::core::Pos;
+    use sjgl_notes::fdl_core::model::RichText;
+
+    let shot_dir = std::env::var_os("SJGL_SHOTS_DIR").map(std::path::PathBuf::from);
+    if let Some(ref dir) = shot_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    // 复现用户截图结构：外层两栏（左：降温的/奥森撒的；右：啊发烧/阿塞夫 + 嵌套两栏[烂反垄断/奥森东 | 空右子栏]）
+    let mut app = HarnessApp::new("", false);
+    app.canvas.session.insert_columns(2);
+    let outer_grid_id = app.canvas.session.active_grid_info().unwrap().grid_id;
+    let left_p1 = app.canvas.session.current_block_id();
+    app.canvas.session.insert_text("降温的");
+    app.canvas.session.enter();
+    app.canvas.session.insert_text("奥森撒的");
+
+    assert!(app.canvas.session.focus_adjacent_column(1));
+    app.canvas.session.insert_text("啊发烧");
+    app.canvas.session.enter();
+    app.canvas.session.insert_text("阿塞夫");
+    app.canvas.session.enter();
+    app.canvas.session.insert_columns(2);
+    let inner_left_p1 = app.canvas.session.current_block_id();
+    app.canvas.session.insert_text("烂反垄断");
+    app.canvas.session.enter();
+    let inner_left_p2 = app.canvas.session.current_block_id();
+    app.canvas.session.insert_text("奥森东");
+
+    // 定位嵌套右子栏的唯一空段落 ID
+    let inner_grid_id = app.canvas.session.active_grid_info().unwrap().grid_id;
+    let inner_right_para = app
+        .canvas
+        .session
+        .core()
+        .block(inner_grid_id)
+        .unwrap()
+        .children[1]
+        .children[0]
+        .id;
+
+    let mut target = Offscreen::new(920.0, 420.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(app.theme);
+    app.canvas.set_visible_viewport(0.0, 420.0);
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+
+    // 1. 直接点击嵌套右子栏空白区域（与 "奥森东" 同一 y，水平位于内层分隔线右侧）
+    let right_col_click_x = 790.0;
+    let same_y_as_left_row2 = 96.0;
+    ctx.input.pointer = Some((right_col_click_x, same_y_as_left_row2));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+
+    assert_eq!(
+        app.canvas.session.current_block_id(),
+        inner_right_para,
+        "clicking nested right sub-column must focus inner_right_para, not left sub-column"
+    );
+    ctx.input.text.push_str("右子栏内容");
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.canvas
+            .session
+            .core()
+            .block(inner_right_para)
+            .unwrap()
+            .text
+            .text
+            .contains("右子栏内容")
+    );
+    assert!(
+        !app.canvas
+            .session
+            .core()
+            .block(inner_left_p2)
+            .unwrap()
+            .text
+            .text
+            .contains("右子栏内容")
+    );
+    let _ = (left_p1, inner_left_p1);
+
+    // 2. 用 Ctrl+Enter 连续两次跳出内层嵌套分栏和外层分栏
+    ctx.input.shortcuts.push(Shortcut::new(Key::Enter).ctrl());
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.canvas.session.active_grid_info().unwrap().grid_id,
+        outer_grid_id,
+        "first Ctrl+Enter should exit inner grid to outer right column"
+    );
+    ctx.input.shortcuts.push(Shortcut::new(Key::Enter).ctrl());
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.canvas.session.active_grid_info().is_none(),
+        "second Ctrl+Enter should exit outer grid to top-level paragraph"
+    );
+    ctx.input.text.push_str("已跳出多栏");
+    ctx.frame(&mut target, &mut app);
+    assert!(app.canvas.to_docxml().contains("已跳出多栏"));
+
+    // 3. 在下方再插入 4 栏布局并截图验收
+    app.canvas.session.enter();
+    app.canvas.session.insert_columns(4);
+    let g4_id = app.canvas.session.active_grid_info().unwrap().grid_id;
+    let g4_cols: Vec<_> = app
+        .canvas
+        .session
+        .core()
+        .block(g4_id)
+        .unwrap()
+        .children
+        .iter()
+        .map(|c| c.children[0].id)
+        .collect();
+    for (idx, pid) in g4_cols.iter().enumerate() {
+        app.canvas
+            .session
+            .core_mut()
+            .block_mut(*pid)
+            .unwrap()
+            .text = RichText::plain(&format!("第 {} 栏内容", idx + 1));
+    }
+    app.canvas.session.set_caret(Pos::new(g4_cols[0], 0));
+    app.canvas.session.bump();
+    app.canvas.invalidate_layout();
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+
+    if let Some(ref dir) = shot_dir {
+        save_offscreen_png(target.snapshot(), &dir.join("multi_columns_light.png"));
+    }
+
+    // 4. 点击末尾容器下方空白区确保聚焦到顶层段落
+    app.canvas.session.core_mut().doc.blocks.retain(|b| {
+        !(matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty())
+    });
+    app.canvas.session.bump();
+    app.canvas.invalidate_layout();
+    ctx.frame(&mut target, &mut app);
+    let bottom_blank_y = app.canvas.content_height() - 10.0;
+    ctx.input.pointer = Some((200.0, bottom_blank_y));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.canvas.session.active_grid_info().is_none(),
+        "clicking blank area below trailing grid must focus a top-level paragraph"
+    );
+}
