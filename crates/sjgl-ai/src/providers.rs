@@ -104,14 +104,16 @@ async fn check_scope(
     Ok(())
 }
 
-fn org_condition(org_id: Option<Id>) -> Condition {
+fn org_condition(org_id: Option<Id>, user_id: Id) -> Condition {
     match org_id {
         Some(org) => Condition::all().add(ai_providers::Column::OrganizationId.eq(org)),
-        None => Condition::all().add(ai_providers::Column::OrganizationId.is_null()),
+        None => Condition::all()
+            .add(ai_providers::Column::OrganizationId.is_null())
+            .add(ai_providers::Column::LastModifiedBy.eq(user_id)),
     }
 }
 
-/// 列出指定作用域内的活跃提供商（`org_id = None` 仅个人本地配置；`Some(org)` 仅组织配置）。
+/// 列出指定作用域内的活跃提供商（`org_id = None` 仅个人本地配置且严格限本人；`Some(org)` 仅组织配置）。
 pub async fn list_providers(
     db: &DatabaseConnection,
     org_id: Option<Id>,
@@ -119,7 +121,7 @@ pub async fn list_providers(
 ) -> SjglResult<Vec<LlmProviderView>> {
     check_scope(db, user_id, org_id, false).await?;
     let rows = ai_providers::Entity::find()
-        .filter(org_condition(org_id))
+        .filter(org_condition(org_id, user_id))
         .filter(ai_providers::Column::DeletedAt.is_null())
         .order_by_asc(ai_providers::Column::Name)
         .order_by_asc(ai_providers::Column::Id)
@@ -128,7 +130,7 @@ pub async fn list_providers(
     Ok(rows.iter().map(to_view).collect())
 }
 
-/// 列出某组织成员当前可用的提供商（组织配置 + 个人本地配置）。
+/// 列出某组织成员当前可用的提供商（组织配置 + 本人个人配置）。
 pub async fn list_available_providers(
     db: &DatabaseConnection,
     org_id: Id,
@@ -139,7 +141,11 @@ pub async fn list_available_providers(
         .filter(
             Condition::any()
                 .add(ai_providers::Column::OrganizationId.eq(org_id))
-                .add(ai_providers::Column::OrganizationId.is_null()),
+                .add(
+                    Condition::all()
+                        .add(ai_providers::Column::OrganizationId.is_null())
+                        .add(ai_providers::Column::LastModifiedBy.eq(user_id)),
+                ),
         )
         .filter(ai_providers::Column::DeletedAt.is_null())
         .order_by_asc(ai_providers::Column::Name)
@@ -158,7 +164,7 @@ pub async fn get_provider_view(
 ) -> SjglResult<LlmProviderView> {
     check_scope(db, user_id, org_id, false).await?;
     let row = ai_providers::Entity::find_by_id(id)
-        .filter(org_condition(org_id))
+        .filter(org_condition(org_id, user_id))
         .filter(ai_providers::Column::DeletedAt.is_null())
         .one(db)
         .await?
@@ -189,11 +195,16 @@ pub async fn upsert_provider(
     let saved = match input.id {
         Some(id) => {
             let existing = ai_providers::Entity::find_by_id(id)
-                .filter(org_condition(input.organization_id))
                 .filter(ai_providers::Column::DeletedAt.is_null())
                 .one(db)
                 .await?
                 .ok_or_else(|| SjglError::NotFound("ai_provider".into()))?;
+            if existing.organization_id != input.organization_id {
+                return Err(SjglError::NotFound("ai_provider".into()));
+            }
+            if existing.organization_id.is_none() && existing.last_modified_by != Some(user_id) {
+                return Err(SjglError::Forbidden("not personal provider owner".into()));
+            }
 
             let (api_key_encrypted, api_key_hint) = match input.api_key {
                 None => (existing.api_key_encrypted.clone(), existing.api_key_hint.clone()),
@@ -285,11 +296,16 @@ pub async fn delete_provider(
 ) -> SjglResult<()> {
     check_scope(db, user_id, org_id, true).await?;
     let existing = ai_providers::Entity::find_by_id(id)
-        .filter(org_condition(org_id))
         .filter(ai_providers::Column::DeletedAt.is_null())
         .one(db)
         .await?
         .ok_or_else(|| SjglError::NotFound("ai_provider".into()))?;
+    if existing.organization_id != org_id {
+        return Err(SjglError::NotFound("ai_provider".into()));
+    }
+    if existing.organization_id.is_none() && existing.last_modified_by != Some(user_id) {
+        return Err(SjglError::Forbidden("not personal provider owner".into()));
+    }
     let now = Utc::now().naive_utc();
     let am = ai_providers::ActiveModel {
         id: Unchanged(existing.id),
@@ -339,7 +355,11 @@ pub(crate) async fn resolve_provider_for_chat(
             .filter(
                 Condition::any()
                     .add(ai_providers::Column::OrganizationId.eq(org_id))
-                    .add(ai_providers::Column::OrganizationId.is_null()),
+                    .add(
+                        Condition::all()
+                            .add(ai_providers::Column::OrganizationId.is_null())
+                            .add(ai_providers::Column::LastModifiedBy.eq(user_id)),
+                    ),
             )
             .filter(ai_providers::Column::DeletedAt.is_null())
             .filter(ai_providers::Column::Enabled.eq(true))
@@ -358,6 +378,7 @@ pub(crate) async fn resolve_provider_for_chat(
                 Some(p) => p,
                 None => ai_providers::Entity::find()
                     .filter(ai_providers::Column::OrganizationId.is_null())
+                    .filter(ai_providers::Column::LastModifiedBy.eq(user_id))
                     .filter(ai_providers::Column::DeletedAt.is_null())
                     .filter(ai_providers::Column::Enabled.eq(true))
                     .order_by_asc(ai_providers::Column::CreatedAt)

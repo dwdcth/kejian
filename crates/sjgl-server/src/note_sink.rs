@@ -7,11 +7,14 @@
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use sjgl_core::backend::SjglBackend;
-use sjgl_core::contracts::{AnchorId, DirectiveKind, Id, NoteDirective};
+use sjgl_core::contracts::{AnchorId, DirectiveKind, Id, NoteDirective, SyncOp};
 use sjgl_core::entities::{note_entity_refs, notes, tasks, time_entries};
 use sjgl_core::short_syntax::ParseContext;
 use sjgl_core::{SjglResult, TaskStatus};
 use sjgl_notes::{CoreSyntaxAdapter, EntitySink, NotesService, SyncOutcome};
+use sjgl_sync::SyncEventBus;
+use sjgl_sync::change_log::{NewChange, append_change};
+use sjgl_sync::entities::upsert_snapshot;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -278,9 +281,24 @@ pub async fn save_note_with_d13(
     Ok((updated_note, outcome))
 }
 
-/// 当任务状态或工时在任务板/时间轴修改后，回写关联笔记正文行（D13 双向联动）。
+/// 当任务状态或工时在任务板/时间轴修改后，回写关联笔记正文行（D13 双向联动），
+/// 并写入 `change_log` + `sync_base_snapshots` 广播 SSE 以防止同步丢更新。
 pub async fn sync_entity_back_to_notes(
     db: &DatabaseConnection,
+    org_id: Id,
+    entity_type: &str,
+    entity_id: Id,
+    change: sjgl_core::EntityLineChange,
+) -> SjglResult<usize> {
+    sync_entity_back_to_notes_with_sync(db, None, "server", None, org_id, entity_type, entity_id, change).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_entity_back_to_notes_with_sync(
+    db: &DatabaseConnection,
+    bus: Option<&SyncEventBus>,
+    device_id: &str,
+    actor_user_id: Option<Id>,
     org_id: Id,
     entity_type: &str,
     entity_id: Id,
@@ -311,14 +329,49 @@ pub async fn sync_entity_back_to_notes(
         };
         let next_body = sjgl_notes::update_note_line_from_entity(&note.body, &update);
         if next_body != note.body {
+            let new_ver = note.sync_version + 1;
+            let payload = serde_json::json!({
+                "title": note.title,
+                "body": next_body,
+                "visibility": note.visibility,
+                "author_id": note.author_id,
+                "format": note.format,
+                "project_id": note.project_id,
+                "task_id": note.task_id,
+                "time_entry_id": note.time_entry_id,
+                "parent_note_id": note.parent_note_id,
+                "auto_extract_tasks": note.auto_extract_tasks,
+                "tags": note.tags_list(),
+            });
             let mut am: notes::ActiveModel = note.clone().into();
             am = am.reset_all();
             am.body = Set(next_body.clone());
             am.body_plain = Set(sjgl_notes::engine::plain_text(&next_body, &note.title));
             am.updated_at = Set(Some(Utc::now().naive_utc()));
-            am.sync_version = Set(note.sync_version + 1);
-            use sea_orm::ActiveModelTrait;
-            am.update(db).await?;
+            am.sync_version = Set(new_ver);
+            am.last_modified_by = Set(actor_user_id);
+            am.last_device_id = Set(Some(device_id.to_string()));
+            let saved = am.update(db).await?;
+            let rec = append_change(
+                db,
+                bus,
+                NewChange {
+                    organization_id: org_id,
+                    entity_type: "note",
+                    entity_id: saved.id,
+                    op: SyncOp::Upsert,
+                    version: new_ver,
+                    device_id,
+                    actor_user_id,
+                    payload: &payload,
+                },
+            )
+            .await?;
+            let mut seq_am: notes::ActiveModel = saved.into();
+            seq_am = seq_am.reset_all();
+            seq_am.sync_seq = Set(rec.seq);
+            seq_am.update(db).await?;
+            upsert_snapshot(db, org_id, "note", note.id, &payload, new_ver).await?;
             updated_count += 1;
         }
     }

@@ -19,7 +19,7 @@
 //! 建议在根 `Cargo.toml` 引入 `chacha20poly1305`（或 `aes-gcm`）+ `rand` 并新增
 //! `v2:` 信封格式；读取侧可按版本前缀无缝兼容 `v1:` 存量数据。
 
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -35,7 +35,6 @@ const BLOCK_LEN: usize = 20;
 const MAX_KEY_BYTES: usize = 16 * 1024;
 const ENC_DOMAIN: &[u8] = b"sjgl-ai:api-key:enc:v1";
 const MAC_DOMAIN: &[u8] = b"sjgl-ai:api-key:mac:v1";
-const FALLBACK_SALT: &[u8] = b"sjgl-local-keystore-fallback-v1";
 
 static WARN_FALLBACK: Once = Once::new();
 
@@ -81,33 +80,60 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// 解析运行时主密钥：优先 `SJGL_MASTER_KEY`；未设置时退回基于进程环境
-/// （主机名/用户名 + 固定应用盐）派生的本地密钥，并仅告警一次。
-///
-/// 注意：派生回退仅用于开箱即用的单机桌面体验，生产服务端务必显式设置
-/// 高熵 `SJGL_MASTER_KEY`。
+/// 解析运行时主密钥：
+/// 1. 优先 `SJGL_MASTER_KEY` 环境变量（非空）；
+/// 2. 测试构建下绝不触碰真实 `~`，改用进程级随机内存密钥；
+/// 3. 生产/桌面运行下读取 `SJGL_MASTER_KEY_FILE` 或 `<data_dir>/master.key`；
+///    若不存在则用 OS CSPRNG（`Uuid::new_v4()` × 2）生成 32 字节随机密钥，
+///    以原子临时文件 + `0o600`（Unix）持久化，避免可预测回退。
 pub fn resolve_master_key() -> Vec<u8> {
     if let Ok(key) = std::env::var("SJGL_MASTER_KEY")
         && !key.trim().is_empty()
     {
         return key.into_bytes();
     }
-    WARN_FALLBACK.call_once(|| {
-        tracing::warn!(
-            "SJGL_MASTER_KEY is not set; using machine/app-derived fallback key for AI API keys"
-        );
-    });
-    let host = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_default();
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_default();
-    let mut seed = Vec::with_capacity(host.len() + user.len() + 2);
-    seed.extend_from_slice(host.as_bytes());
-    seed.push(0);
-    seed.extend_from_slice(user.as_bytes());
-    hmac_sha1(FALLBACK_SALT, &[&seed]).to_vec()
+    if cfg!(test) {
+        static TEST_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+        return TEST_KEY.get_or_init(generate_random_key_32).to_vec();
+    }
+    let key_path = std::env::var_os("SJGL_MASTER_KEY_FILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| sjgl_core::config::data_dir().join("master.key"));
+    if let Ok(bytes) = std::fs::read(&key_path)
+        && bytes.len() >= 16
+    {
+        return bytes;
+    }
+    let generated = generate_random_key_32();
+    if let Some(parent) = key_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = key_path.with_extension("key.tmp");
+    if std::fs::write(&tmp, generated).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(&tmp, &key_path);
+    } else {
+        WARN_FALLBACK.call_once(|| {
+            tracing::warn!(
+                path = %key_path.display(),
+                "failed to persist random master key; falling back to ephemeral process key"
+            );
+        });
+        static EPHEMERAL_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+        return EPHEMERAL_KEY.get_or_init(|| generated).to_vec();
+    }
+    generated.to_vec()
+}
+
+fn generate_random_key_32() -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    out[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    out
 }
 
 /// 使用指定主密钥加密 API Key（纯函数，便于确定性测试）。

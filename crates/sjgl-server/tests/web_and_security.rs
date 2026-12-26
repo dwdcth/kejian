@@ -1030,3 +1030,225 @@ async fn sync_and_web_timer_enforce_own_rbac() {
         .unwrap();
     assert_eq!(stop_bob.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn csrf_blocks_cross_origin_cookie_post_and_allows_same_origin_or_bearer() {
+    let app_ctx = setup_app().await;
+    let (user, _, token) =
+        create_user_with_token(&app_ctx.state.db, "Csrf", "csrf@example.com").await;
+    let sid = sjgl_server::auth_mw::create_db_session(
+        &app_ctx.state.db,
+        user.id,
+        &axum::http::HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    let cookie = format!("{}={sid}", sjgl_server::auth_mw::SESSION_COOKIE_NAME);
+    let app = build_router(app_ctx.state.clone());
+
+    // 1. Cookie POST + 跨站 Origin → 403
+    let blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/tokens")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::ORIGIN, "https://evil.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "evil" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+    // 2. Cookie POST + 同源 Origin → 200
+    let same_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/tokens")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::ORIGIN, "http://127.0.0.1:8787")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "ok-same" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_origin.status(), StatusCode::OK);
+
+    // 3. Bearer POST（即使带跨站 Origin）→ 200（浏览器不会自动附带 Bearer）
+    let bearer_ok = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/tokens")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::ORIGIN, "https://cli.local")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "ok-bearer" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bearer_ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rest_fk_validation_and_2fa_reauth() {
+    let app_ctx = setup_app().await;
+    let (_, org_a, tok_a) =
+        create_user_with_token(&app_ctx.state.db, "FkA", "fka@example.com").await;
+    let (user_b, org_b, _) =
+        create_user_with_token(&app_ctx.state.db, "FkB", "fkb@example.com").await;
+
+    let repos = Repositories {
+        db: &app_ctx.state.db,
+    };
+    let member_b = repos
+        .memberships_of_user(user_b.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(_, o)| o.id == org_b.id)
+        .unwrap()
+        .0;
+    let backend = sjgl_core::backend::SjglBackend::new(app_ctx.state.db.clone(), "srv");
+    let task_a = backend
+        .create_task(org_a.id, "Task A", None, None, Some(30), TaskStatus::Todo, 0, None, None)
+        .await
+        .unwrap();
+    let task_b = backend
+        .create_task(org_b.id, "Task B", None, None, Some(30), TaskStatus::Todo, 0, None, None)
+        .await
+        .unwrap();
+
+    let app = build_router(app_ctx.state.clone());
+
+    // 1. 跨组织 assignee_id → 400
+    let bad_assignee = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/organizations/{}/tasks", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "Bad", "assignee_id": member_b.id }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_assignee.status(), StatusCode::BAD_REQUEST);
+
+    // 2. 跨组织 parent_id → 400
+    let bad_parent = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/organizations/{}/tasks", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "BadP", "parent_id": task_b.id }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_parent.status(), StatusCode::BAD_REQUEST);
+
+    // 3. 跨组织 deps_create → 400
+    let bad_dep = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/organizations/{}/task-dependencies", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "predecessor_type": "task",
+                        "predecessor_id": task_a.id,
+                        "successor_type": "task",
+                        "successor_id": task_b.id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_dep.status(), StatusCode::BAD_REQUEST);
+
+    // 4. 已启用 2FA：无密码/TOTP 停用返回 403，传正确密码停用返回 200
+    let enable_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/2fa/enable")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enable_resp.status(), StatusCode::OK);
+    let en_json: Value = serde_json::from_str(&body_text(enable_resp).await).unwrap();
+    let secret = en_json["secret"].as_str().expect("totp secret");
+    let code = sjgl_core::twofactor::totp(secret, chrono::Utc::now().timestamp() as u64);
+
+    let confirm_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/2fa/confirm")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "code": code }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirm_resp.status(), StatusCode::OK);
+
+    let disable_no_reauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/auth/2fa")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable_no_reauth.status(), StatusCode::FORBIDDEN);
+
+    let disable_ok = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/auth/2fa")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "password": "secret123" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable_ok.status(), StatusCode::OK);
+}

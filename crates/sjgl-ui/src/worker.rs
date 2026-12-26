@@ -7,13 +7,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
 
-use chrono::{FixedOffset, NaiveDateTime, Utc};
+use chrono::{NaiveDateTime, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use sjgl_ai::contracts::{LlmProviderView, UpsertProviderInput};
 use sjgl_core::backend::SjglBackend;
 use sjgl_core::entities::{
-    ai_messages, ai_providers, ai_sessions, members, notes, projects, settings, sync_conflicts,
-    sync_state, task_dependencies, tasks, time_entries, users,
+    ai_messages, ai_providers, ai_sessions, members, note_entity_refs, notes, projects, settings,
+    sync_conflicts, sync_state, task_dependencies, tasks, time_entries, users,
 };
 use sjgl_core::enums::NoteVisibility;
 use sjgl_core::short_syntax::{self, ParseContext};
@@ -91,12 +91,25 @@ pub fn spawn_worker(bus: UiBus) -> mpsc::Sender<WorkerCmd> {
     tx
 }
 
+struct AutoSyncCfg {
+    remote_url: String,
+    token: String,
+    interval_secs: u64,
+    last_run: std::time::Instant,
+}
+
 struct WorkerState {
     backend: Option<SjglBackend>,
     org_id: Option<Id>,
     user_id: Option<Id>,
     member_id: Option<Id>,
     last_preview: Option<SchedulePreview>,
+    auto_sync: Option<AutoSyncCfg>,
+}
+
+fn local_parse_context() -> ParseContext {
+    let local_now = chrono::Local::now();
+    ParseContext::new(local_now.date_naive(), Utc::now(), *local_now.offset())
 }
 
 async fn worker_loop(rx: mpsc::Receiver<WorkerCmd>, bus: UiBus) {
@@ -106,15 +119,42 @@ async fn worker_loop(rx: mpsc::Receiver<WorkerCmd>, bus: UiBus) {
         user_id: None,
         member_id: None,
         last_preview: None,
+        auto_sync: None,
     };
 
-    while let Ok(cmd) = rx.recv() {
-        if matches!(cmd, WorkerCmd::Shutdown) {
-            break;
-        }
-        let res = handle_cmd(&mut state, cmd, &bus).await;
-        if let Err(e) = res {
-            bus.send(AppMsg::Error(e.to_string()));
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(cmd) => {
+                if let Err(e) = handle_cmd(&mut state, cmd, &bus).await {
+                    bus.send(AppMsg::Error(e.to_string()));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let due = state.auto_sync.as_ref().and_then(|cfg| {
+                    if cfg.interval_secs > 0
+                        && !cfg.remote_url.trim().is_empty()
+                        && !cfg.token.trim().is_empty()
+                        && state.backend.is_some()
+                        && cfg.last_run.elapsed().as_secs() >= cfg.interval_secs
+                    {
+                        Some((cfg.remote_url.clone(), cfg.token.clone()))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((remote_url, token)) = due {
+                    if let Some(ref mut cfg) = state.auto_sync {
+                        cfg.last_run = std::time::Instant::now();
+                    }
+                    if let Err(e) = execute_sync_now(&state, remote_url, token, &bus).await {
+                        bus.send(AppMsg::SyncFinished {
+                            message: format!("自动同步失败：{e}"),
+                            ok: false,
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -167,11 +207,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
         }
         WorkerCmd::QuickCapture(raw) => {
             let (backend, org_id, user_id, member_id) = require_ctx(st)?;
-            let ctx = ParseContext::new(
-                Utc::now().date_naive(),
-                Utc::now(),
-                FixedOffset::east_opt(8 * 3600).expect("valid offset"),
-            );
+            let ctx = local_parse_context();
             let parsed = short_syntax::parse(&raw, &ctx);
             if parsed.title.trim().is_empty() && parsed.time.is_none() {
                 return Err(SjglError::BadRequest("快速录入内容不能为空".into()));
@@ -247,6 +283,48 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                 )
                 .await?;
             bus.toast(ToastTone::Success, format!("计时已开始：{title}"));
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::StartDirectiveTimer {
+            note_id,
+            anchor_id,
+            title,
+            project_id,
+        } => {
+            let (backend, org_id, user_id, member_id) = require_ctx(st)?;
+            let task_id = if let Some(ref aid) = anchor_id {
+                note_entity_refs::Entity::find()
+                    .filter(note_entity_refs::Column::OrganizationId.eq(org_id))
+                    .filter(note_entity_refs::Column::NoteId.eq(note_id))
+                    .filter(note_entity_refs::Column::AnchorId.eq(aid))
+                    .filter(note_entity_refs::Column::EntityType.eq("task"))
+                    .filter(note_entity_refs::Column::DeletedAt.is_null())
+                    .one(backend.db())
+                    .await?
+                    .map(|r| r.entity_id)
+            } else {
+                None
+            };
+            backend
+                .start_timer(
+                    org_id,
+                    user_id,
+                    member_id,
+                    project_id,
+                    task_id,
+                    &title,
+                    Utc::now(),
+                    vec![],
+                )
+                .await?;
+            bus.toast(
+                ToastTone::Success,
+                if task_id.is_some() {
+                    format!("已关联任务并开始计时：{title}")
+                } else {
+                    format!("计时已开始：{title}")
+                },
+            );
             reload_and_send(st, bus).await?;
         }
         WorkerCmd::StopTimer(entry_id) => {
@@ -330,11 +408,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             let _ = svc
                 .update_meta(org_id, note_id, None, None, None, Some(auto_extract), None)
                 .await?;
-            let ctx = ParseContext::new(
-                Utc::now().date_naive(),
-                Utc::now(),
-                FixedOffset::east_opt(8 * 3600).expect("valid offset"),
-            );
+            let ctx = local_parse_context();
             let adapter = CoreSyntaxAdapter::new(&ctx);
             let syntax = adapter.syntax();
             let mut sink = BufferingSink::default();
@@ -528,91 +602,23 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             reload_and_send(st, bus).await?;
         }
         WorkerCmd::SyncNow { remote_url, token } => {
-            let (backend, org_id, user_id, _) = require_ctx(st)?;
-            if remote_url.trim().is_empty() {
-                return Err(SjglError::BadRequest("请先填写远端 Server URL".into()));
+            execute_sync_now(st, remote_url, token, bus).await?;
+        }
+        WorkerCmd::ConfigureAutoSync {
+            remote_url,
+            token,
+            interval_secs,
+        } => {
+            if interval_secs == 0 || remote_url.trim().is_empty() || token.trim().is_empty() {
+                st.auto_sync = None;
+            } else {
+                st.auto_sync = Some(AutoSyncCfg {
+                    remote_url,
+                    token,
+                    interval_secs,
+                    last_run: std::time::Instant::now(),
+                });
             }
-            let client_http = reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .timeout(std::time::Duration::from_secs(60))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| SjglError::Internal(format!("构造同步 HTTP 客户端失败：{e}")))?;
-            let transport: Box<HttpTransport<'_>> = Box::new(move |req: HttpRequest| {
-                let c = client_http.clone();
-                Box::pin(async move {
-                    let mut builder = if req.method == "POST" {
-                        c.post(&req.url).body(req.body)
-                    } else {
-                        c.get(&req.url)
-                    };
-                    for (k, v) in req.headers {
-                        builder = builder.header(k, v);
-                    }
-                    let mut resp = builder
-                        .send()
-                        .await
-                        .map_err(|e| SjglError::Internal(format!("HTTP 同步失败：{e}")))?;
-                    let status = resp.status().as_u16();
-                    let mut body = Vec::new();
-                    while let Some(chunk) = resp
-                        .chunk()
-                        .await
-                        .map_err(|e| SjglError::Internal(format!("读取响应失败：{e}")))?
-                    {
-                        if body.len().saturating_add(chunk.len()) > MAX_SYNC_HTTP_BYTES {
-                            return Err(SjglError::Internal("同步响应体超过 16 MiB 上限".into()));
-                        }
-                        body.extend_from_slice(&chunk);
-                    }
-                    Ok(HttpResponse { status, body })
-                })
-            });
-            let sync = HttpSyncClient::new(remote_url, token, transport.as_ref());
-            let cursor = sync_state::Entity::find_by_id(org_id)
-                .one(backend.db())
-                .await?
-                .map(|s| s.last_pulled_seq)
-                .unwrap_or(0);
-            let dirty_changes = collect_dirty_changes(backend.db(), org_id, user_id, backend.device_id()).await?;
-            let mut pushed_count = 0usize;
-            if !dirty_changes.is_empty() {
-                let push_req = PushRequest {
-                    device_id: backend.device_id().to_string(),
-                    organization_id: org_id,
-                    changes: dirty_changes.clone(),
-                };
-                let outcomes = sync.push(push_req).await?;
-                for (ch, out) in dirty_changes.iter().zip(outcomes.iter()) {
-                    if matches!(out.result, PushResult::Applied | PushResult::Merged)
-                        && let Some(seq) = out.applied_seq
-                    {
-                        let ver = out.new_version.unwrap_or(ch.version + 1);
-                        mark_entity_synced(backend.db(), &ch.entity_type, ch.entity_id, seq, ver).await?;
-                        sjgl_sync::entities::upsert_snapshot(
-                            backend.db(),
-                            org_id,
-                            &ch.entity_type,
-                            ch.entity_id,
-                            &ch.payload_json,
-                            ver,
-                        )
-                        .await?;
-                        pushed_count += 1;
-                    }
-                }
-            }
-            let pulled = sync.pull(org_id, cursor, 200, Some(user_id)).await?;
-            let count = pulled.changes.len();
-            apply_pulled(backend.db(), org_id, &pulled, true, backend.device_id()).await?;
-            bus.send(AppMsg::SyncFinished {
-                message: format!(
-                    "同步完成：推送 {pushed_count} 条，拉取 {count} 条变更，游标 {}",
-                    pulled.next_seq
-                ),
-                ok: true,
-            });
-            reload_and_send(st, bus).await?;
         }
         WorkerCmd::ResolveConflict {
             conflict_id,
@@ -836,6 +842,101 @@ fn require_ctx(st: &WorkerState) -> SjglResult<(&SjglBackend, Id, Id, Id)> {
         (Some(b), Some(o), Some(u), Some(m)) => Ok((b, o, u, m)),
         _ => Err(SjglError::Internal("本地数据库尚未初始化".into())),
     }
+}
+
+async fn execute_sync_now(
+    st: &WorkerState,
+    remote_url: String,
+    token: String,
+    bus: &UiBus,
+) -> SjglResult<()> {
+    let (backend, org_id, user_id, _) = require_ctx(st)?;
+    if remote_url.trim().is_empty() {
+        return Err(SjglError::BadRequest("请先填写远端 Server URL".into()));
+    }
+    let client_http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| SjglError::Internal(format!("构造同步 HTTP 客户端失败：{e}")))?;
+    let transport: Box<HttpTransport<'_>> = Box::new(move |req: HttpRequest| {
+        let c = client_http.clone();
+        Box::pin(async move {
+            let mut builder = if req.method == "POST" {
+                c.post(&req.url).body(req.body)
+            } else {
+                c.get(&req.url)
+            };
+            for (k, v) in req.headers {
+                builder = builder.header(k, v);
+            }
+            let mut resp = builder
+                .send()
+                .await
+                .map_err(|e| SjglError::Internal(format!("HTTP 同步失败：{e}")))?;
+            let status = resp.status().as_u16();
+            let mut body = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| SjglError::Internal(format!("读取响应失败：{e}")))?
+            {
+                if body.len().saturating_add(chunk.len()) > MAX_SYNC_HTTP_BYTES {
+                    return Err(SjglError::Internal("同步响应体超过 16 MiB 上限".into()));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(HttpResponse { status, body })
+        })
+    });
+    let sync = HttpSyncClient::new(remote_url, token, transport.as_ref());
+    let cursor = sync_state::Entity::find_by_id(org_id)
+        .one(backend.db())
+        .await?
+        .map(|s| s.last_pulled_seq)
+        .unwrap_or(0);
+    let dirty_changes =
+        collect_dirty_changes(backend.db(), org_id, user_id, backend.device_id()).await?;
+    let mut pushed_count = 0usize;
+    if !dirty_changes.is_empty() {
+        let push_req = PushRequest {
+            device_id: backend.device_id().to_string(),
+            organization_id: org_id,
+            changes: dirty_changes.clone(),
+        };
+        let outcomes = sync.push(push_req).await?;
+        for (ch, out) in dirty_changes.iter().zip(outcomes.iter()) {
+            if matches!(out.result, PushResult::Applied | PushResult::Merged)
+                && let Some(seq) = out.applied_seq
+            {
+                let ver = out.new_version.unwrap_or(ch.version + 1);
+                mark_entity_synced(backend.db(), &ch.entity_type, ch.entity_id, seq, ver).await?;
+                sjgl_sync::entities::upsert_snapshot(
+                    backend.db(),
+                    org_id,
+                    &ch.entity_type,
+                    ch.entity_id,
+                    &ch.payload_json,
+                    ver,
+                )
+                .await?;
+                pushed_count += 1;
+            }
+        }
+    }
+    let pulled = sync.pull(org_id, cursor, 200, Some(user_id)).await?;
+    let count = pulled.changes.len();
+    apply_pulled(backend.db(), org_id, &pulled, true, backend.device_id()).await?;
+    bus.send(AppMsg::SyncFinished {
+        message: format!(
+            "同步完成：推送 {pushed_count} 条，拉取 {count} 条变更，游标 {}",
+            pulled.next_seq
+        ),
+        ok: true,
+    });
+    reload_and_send(st, bus).await?;
+    Ok(())
 }
 
 enum PendingDirectiveOp {

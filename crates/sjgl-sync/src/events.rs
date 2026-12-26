@@ -13,6 +13,7 @@
 //! 为游标走 `pull_changes` 增量补齐，而不是依赖事件流本身。
 //! [`published_count`] 可用于对账（发布总数 vs 消费到的最大 `seq`）。
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast::{self, Receiver};
 
@@ -22,11 +23,11 @@ use sjgl_core::SyncEvent;
 pub const DEFAULT_CAPACITY: usize = 1024;
 
 /// `SyncEvent` 广播总线（clone 共享同一 channel 的 `Sender`）。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SyncEventBus {
     tx: broadcast::Sender<SyncEvent>,
     capacity: usize,
-    published: AtomicU64,
+    published: Arc<AtomicU64>,
 }
 
 impl SyncEventBus {
@@ -41,7 +42,7 @@ impl SyncEventBus {
         Self {
             tx,
             capacity,
-            published: AtomicU64::new(0),
+            published: Arc::new(AtomicU64::new(0)),
         }
     }
 

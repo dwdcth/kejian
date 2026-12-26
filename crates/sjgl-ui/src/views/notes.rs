@@ -26,7 +26,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let mut click_timer_note = false;
     let mut click_export_md = false;
     let mut toggle_auto_extract: Option<bool> = None;
-    let mut start_directive_timer: Option<String> = None;
+    let mut start_directive_timer: Option<(String, Option<String>)> = None;
     let mut toggle_directive_done: Option<(usize, bool)> = None;
 
     // 保证始终有一篇选中笔记
@@ -133,8 +133,8 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
         // Markdown 源码 + 结构化实时预览双栏
         if let Some(ref note) = active_note {
             ui.row().w_fill().gap(10).items_stretch().children(|ui| {
-                // 左：源码编辑
-                ui.container(card_style(&t).p(12).gap(8).w_fill()).children(|ui| {
+                // 左：源码编辑（增加底部留白，避免末行贴边框）
+                ui.container(card_style(&t).p(12).pb(16).gap(8).w_fill()).children(|ui| {
                     ui.row().w_fill().items_center().justify_between().children(|ui| {
                         ui.row().gap(6).items_center().children(|ui| {
                             ui.icon(IconName::Markdown).size(15).text_color(accent);
@@ -150,7 +150,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                     divider_h(ui, border);
                     ui.textarea(&mut app.note_body_draft)
                         .mono()
-                        .h(390)
+                        .h(404)
                         .placeholder("输入 Markdown… 支持 - [ ] 任务 +项目 30m 与 - @time 09:00-10:30 描述");
                 });
 
@@ -234,7 +234,10 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                                     .tooltip("为该任务行启动计时器")
                                                     .clicked()
                                                 {
-                                                    start_directive_timer = Some(text.clone());
+                                                    start_directive_timer = Some((
+                                                        text.clone(),
+                                                        anchor.as_ref().map(|a| a.0.clone()),
+                                                    ));
                                                 }
                                             });
                                         });
@@ -336,8 +339,10 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     {
         app.set_note_auto_extract(note.id, auto_ext);
     }
-    if let Some(title) = start_directive_timer {
-        app.start_quick_timer(&title);
+    if let Some((title, anchor_id)) = start_directive_timer
+        && let Some(ref note) = active_note
+    {
+        app.start_directive_timer(note.id, anchor_id, &title, note.project_id);
     }
     if let Some((line_no, done)) = toggle_directive_done {
         app.toggle_draft_task_line(line_no, done);

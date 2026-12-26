@@ -10,7 +10,7 @@ use sjgl_ai::contracts::{
 use sjgl_ai::{AiService, McpServer, ToolRegistry, pending, providers};
 use sjgl_core::auth::permissions_in_org;
 use sjgl_core::contracts::{Id, PendingAction, ToolContext};
-use sjgl_core::entities::{ai_messages, ai_sessions};
+use sjgl_core::entities::{ai_messages, ai_sessions, settings};
 use sjgl_core::{SjglError, SjglResult};
 use uuid::Uuid;
 
@@ -111,14 +111,14 @@ pub async fn approve_pending_action(
     Ok(approved.action)
 }
 
-/// 拒绝一条 `PendingAction`。
+/// 拒绝一条 `PendingAction` 并广播 SSE 变更事件。
 pub async fn reject_pending_action(
-    db: &DatabaseConnection,
+    state: &ServerState,
     org_id: Id,
     user_id: Id,
     action_id: Id,
 ) -> SjglResult<PendingAction> {
-    pending::reject_pending(db, None, org_id, user_id, action_id, "server").await
+    pending::reject_pending(&state.db, Some(&state.bus), org_id, user_id, action_id, &state.device_id).await
 }
 
 /// MCP JSON-RPC 2.0 处理器（严格从已认证 `user_id` 校验 `org_id` 成员身份）。
@@ -152,7 +152,18 @@ pub async fn handle_mcp_json_rpc(state: &ServerState, user_id: Id, req_json: Val
     };
 
     let registry = ToolRegistry::with_default_tools().with_device_id(&state.device_id);
-    let server = McpServer::new(registry);
+    let mut server = McpServer::new(registry).with_event_bus(state.bus.as_ref().clone());
+    if org_id != Uuid::nil()
+        && let Ok(Some(row)) = settings::Entity::find()
+            .filter(settings::Column::Key.eq("ai.auto_allow_tools"))
+            .filter(settings::Column::OrganizationId.eq(org_id))
+            .filter(settings::Column::DeletedAt.is_null())
+            .one(&state.db)
+            .await
+        && let Ok(allowed) = serde_json::from_value::<Vec<String>>(row.value_json)
+    {
+        server = server.with_auto_allow(allowed);
+    }
     let ctx = ToolContext {
         organization_id: org_id,
         user_id,

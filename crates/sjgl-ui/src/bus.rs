@@ -37,6 +37,12 @@ pub enum WorkerCmd {
         project_id: Option<Id>,
         task_id: Option<Id>,
     },
+    StartDirectiveTimer {
+        note_id: Id,
+        anchor_id: Option<String>,
+        title: String,
+        project_id: Option<Id>,
+    },
     StopTimer(Id),
     StopAllTimers,
     CreateTask {
@@ -72,6 +78,11 @@ pub enum WorkerCmd {
     SyncNow {
         remote_url: String,
         token: String,
+    },
+    ConfigureAutoSync {
+        remote_url: String,
+        token: String,
+        interval_secs: u64,
     },
     ResolveConflict {
         conflict_id: Id,

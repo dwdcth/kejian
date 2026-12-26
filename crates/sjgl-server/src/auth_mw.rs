@@ -294,3 +294,79 @@ pub fn can_view_note(note: &sjgl_core::entities::notes::Model, user_id: Uuid) ->
 pub fn can_edit_note(note: &sjgl_core::entities::notes::Model, user_id: Uuid) -> bool {
     note.visibility == "org" || note.author_id == user_id
 }
+
+fn header_host_authority(url_value: &str) -> Option<String> {
+    let rest = url_value
+        .strip_prefix("http://")
+        .or_else(|| url_value.strip_prefix("https://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority.to_ascii_lowercase())
+    }
+}
+
+/// Cookie 会话同源 CSRF 防护：
+/// - 安全方法（GET/HEAD/OPTIONS）放行；
+/// - 显式 `Authorization: Bearer ...` 请求放行（浏览器不会自动附带 Bearer）；
+/// - 携 `sjgl_session` Cookie 的状态变更请求校验 `Sec-Fetch-Site`、`Origin` / `Referer` 与 `Host` 一致。
+pub async fn csrf_same_origin_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{Method, StatusCode};
+    use axum::response::IntoResponse;
+
+    let method = req.method();
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    let headers = req.headers();
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.starts_with("Bearer "))
+    {
+        return next.run(req).await;
+    }
+    if parse_cookie_value(headers, SESSION_COOKIE_NAME).is_none() {
+        return next.run(req).await;
+    }
+    if let Some(sfs) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase)
+        && !matches!(sfs.as_str(), "same-origin" | "none")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({ "code": 403, "error": "cross-site request blocked" })),
+        )
+            .into_response();
+    }
+    let req_host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let origin_host = header_host_authority(origin);
+        if req_host.is_none() || origin_host != req_host {
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({ "code": 403, "error": "CSRF origin mismatch" })),
+            )
+                .into_response();
+        }
+    } else if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+        let ref_host = header_host_authority(referer);
+        if req_host.is_none() || ref_host != req_host {
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({ "code": 403, "error": "CSRF referer mismatch" })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}

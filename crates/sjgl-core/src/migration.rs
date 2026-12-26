@@ -848,18 +848,18 @@ impl MigrationTrait for M0002InfraAndReports {
         manager
             .create_table(
                 Table::create()
-                    .table(SessionsT::Table)
+                    .table(Sessions::Table)
                     .col(
-                        ColumnDef::new(SessionsT::Id)
+                        ColumnDef::new(Sessions::Id)
                             .string()
                             .not_null()
                             .primary_key(),
                     )
-                    .col(ColumnDef::new(SessionsT::UserId).uuid().null())
-                    .col(ColumnDef::new(SessionsT::IpAddress).string().null())
-                    .col(ColumnDef::new(SessionsT::UserAgent).text().null())
-                    .col(ColumnDef::new(SessionsT::Payload).text().not_null())
-                    .col(ColumnDef::new(SessionsT::LastActivity).integer().not_null())
+                    .col(ColumnDef::new(Sessions::UserId).uuid().null())
+                    .col(ColumnDef::new(Sessions::IpAddress).string().null())
+                    .col(ColumnDef::new(Sessions::UserAgent).text().null())
+                    .col(ColumnDef::new(Sessions::Payload).text().not_null())
+                    .col(ColumnDef::new(Sessions::LastActivity).integer().not_null())
                     .to_owned(),
             )
             .await?;
@@ -867,8 +867,8 @@ impl MigrationTrait for M0002InfraAndReports {
             .create_index(
                 Index::create()
                     .name("sessions_user_id_index")
-                    .table(SessionsT::Table)
-                    .col(SessionsT::UserId)
+                    .table(Sessions::Table)
+                    .col(Sessions::UserId)
                     .to_owned(),
             )
             .await?;
@@ -877,19 +877,19 @@ impl MigrationTrait for M0002InfraAndReports {
         manager
             .create_table(
                 Table::create()
-                    .table(JobsT::Table)
+                    .table(Jobs::Table)
                     .col(
-                        ColumnDef::new(JobsT::Id)
+                        ColumnDef::new(Jobs::Id)
                             .big_integer()
                             .not_null()
                             .primary_key(),
                     )
-                    .col(ColumnDef::new(JobsT::Queue).string().not_null())
-                    .col(ColumnDef::new(JobsT::Payload).text().not_null())
-                    .col(ColumnDef::new(JobsT::Attempts).integer().not_null())
-                    .col(ColumnDef::new(JobsT::ReservedAt).integer().null())
-                    .col(ColumnDef::new(JobsT::AvailableAt).integer().not_null())
-                    .col(ColumnDef::new(JobsT::CreatedAt).integer().not_null())
+                    .col(ColumnDef::new(Jobs::Queue).string().not_null())
+                    .col(ColumnDef::new(Jobs::Payload).text().not_null())
+                    .col(ColumnDef::new(Jobs::Attempts).integer().not_null())
+                    .col(ColumnDef::new(Jobs::ReservedAt).integer().null())
+                    .col(ColumnDef::new(Jobs::AvailableAt).integer().not_null())
+                    .col(ColumnDef::new(Jobs::CreatedAt).integer().not_null())
                     .to_owned(),
             )
             .await?;
@@ -897,8 +897,8 @@ impl MigrationTrait for M0002InfraAndReports {
             .create_index(
                 Index::create()
                     .name("jobs_queue_index")
-                    .table(JobsT::Table)
-                    .col(JobsT::Queue)
+                    .table(Jobs::Table)
+                    .col(Jobs::Queue)
                     .to_owned(),
             )
             .await?;
@@ -1026,10 +1026,10 @@ impl MigrationTrait for M0002InfraAndReports {
             .drop_table(Table::drop().table(Audits::Table).to_owned())
             .await?;
         manager
-            .drop_table(Table::drop().table(SessionsT::Table).to_owned())
+            .drop_table(Table::drop().table(Sessions::Table).to_owned())
             .await?;
         manager
-            .drop_table(Table::drop().table(JobsT::Table).to_owned())
+            .drop_table(Table::drop().table(Jobs::Table).to_owned())
             .await?;
         manager
             .drop_table(Table::drop().table(FailedJobs::Table).to_owned())
@@ -2587,7 +2587,7 @@ enum Audits {
 }
 
 #[derive(DeriveIden)]
-enum SessionsT {
+enum Sessions {
     Table,
     Id,
     UserId,
@@ -2598,7 +2598,7 @@ enum SessionsT {
 }
 
 #[derive(DeriveIden)]
-enum JobsT {
+enum Jobs {
     Table,
     Id,
     Queue,

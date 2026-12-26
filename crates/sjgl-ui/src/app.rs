@@ -215,6 +215,11 @@ impl SjglApp {
         if let Err(e) = self.settings.save_to(&path) {
             self.push_toast(ToastTone::Danger, e);
         }
+        self.send_cmd(WorkerCmd::ConfigureAutoSync {
+            remote_url: self.settings.remote_url.clone(),
+            token: self.settings.remote_token.clone(),
+            interval_secs: self.settings.auto_sync_secs,
+        });
     }
 
     fn send_cmd(&mut self, cmd: WorkerCmd) {
@@ -350,6 +355,24 @@ impl SjglApp {
         });
         if self.worker_tx.is_none() {
             self.start_quick_timer(&title);
+        }
+    }
+
+    pub fn start_directive_timer(
+        &mut self,
+        note_id: sjgl_core::Id,
+        anchor_id: Option<String>,
+        title: &str,
+        project_id: Option<sjgl_core::Id>,
+    ) {
+        self.send_cmd(WorkerCmd::StartDirectiveTimer {
+            note_id,
+            anchor_id,
+            title: title.to_string(),
+            project_id,
+        });
+        if self.worker_tx.is_none() {
+            self.start_quick_timer(title);
         }
     }
 
@@ -1156,6 +1179,11 @@ impl App for SjglApp {
             let _ = worker_tx.send(WorkerCmd::ConnectAndLoad {
                 database_url: self.settings.database_url(),
                 active_org_id: self.settings.active_org_id,
+            });
+            let _ = worker_tx.send(WorkerCmd::ConfigureAutoSync {
+                remote_url: self.settings.remote_url.clone(),
+                token: self.settings.remote_token.clone(),
+                interval_secs: self.settings.auto_sync_secs,
             });
             self.bus = Some(bus);
             self.worker_tx = Some(worker_tx);

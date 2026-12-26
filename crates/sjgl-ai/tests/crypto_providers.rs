@@ -221,3 +221,128 @@ async fn providers_crud_redacts_api_key_and_enforces_org_scope() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn personal_provider_isolated_to_owner() {
+    let backend = SjglBackend::connect_memory().await.expect("memory db");
+    let db = backend.db();
+    let (alice, org) = backend
+        .bootstrap_local_user("Alice", "p-alice@example.com", "pw123456")
+        .await
+        .expect("bootstrap alice");
+    let repos = backend.repos();
+    let bob = repos
+        .register_user("Bob", "p-bob@example.com", "pw123456", "UTC", "monday", true)
+        .await
+        .expect("register bob");
+    repos
+        .add_member(&bob, org.id, Role::Admin)
+        .await
+        .expect("add bob");
+
+    let personal = upsert_provider(
+        db,
+        alice.id,
+        UpsertProviderInput {
+            id: None,
+            organization_id: None,
+            name: "Alice Local LLM".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "local".into(),
+            api_key: Some("sk-alice-private-key-9999".into()),
+            enabled: true,
+        },
+        "dev-alice",
+    )
+    .await
+    .expect("create personal provider");
+
+    assert_eq!(
+        list_providers(db, None, alice.id).await.unwrap().len(),
+        1
+    );
+    assert!(
+        list_providers(db, None, bob.id).await.unwrap().is_empty(),
+        "bob must not see alice's personal provider"
+    );
+    assert!(
+        sjgl_ai::providers::list_available_providers(db, org.id, bob.id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "bob's available providers must exclude alice's personal provider"
+    );
+    assert!(matches!(
+        sjgl_ai::providers::get_provider_view(db, personal.id, None, bob.id)
+            .await
+            .unwrap_err(),
+        SjglError::NotFound(_)
+    ));
+    assert!(matches!(
+        delete_provider(db, personal.id, None, bob.id, "dev-bob")
+            .await
+            .unwrap_err(),
+        SjglError::Forbidden(_)
+    ));
+}
+
+#[tokio::test]
+async fn recover_stale_executing_resets_only_old_rows() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+    use sjgl_core::entities::ai_pending_actions;
+
+    let backend = SjglBackend::connect_memory().await.expect("memory db");
+    let db = backend.db();
+    let (alice, org) = backend
+        .bootstrap_local_user("Alice", "stale@example.com", "pw123456")
+        .await
+        .expect("bootstrap");
+    let session = sjgl_ai::pending::ensure_session(db, org.id, alice.id, None, "Test", "dev")
+        .await
+        .expect("session");
+
+    let old_id = uuid::Uuid::new_v4();
+    let fresh_id = uuid::Uuid::new_v4();
+    let now = chrono::Utc::now().naive_utc();
+    let stale_ts = now - chrono::Duration::minutes(10);
+
+    for (id, ts) in [(old_id, stale_ts), (fresh_id, now)] {
+        ai_pending_actions::ActiveModel {
+            id: Set(id),
+            organization_id: Set(org.id),
+            session_id: Set(session.id),
+            tool_name: Set("create_task".into()),
+            args_json: Set(serde_json::json!({"name": "x"})),
+            preview_diff_json: Set(serde_json::json!({})),
+            status: Set("executing".into()),
+            created_at: Set(Some(ts)),
+            updated_at: Set(Some(ts)),
+            sync_seq: Set(0),
+            sync_version: Set(1),
+            deleted_at: Set(None),
+            last_modified_by: Set(Some(alice.id)),
+            last_device_id: Set(Some("dev".into())),
+        }
+        .insert(db)
+        .await
+        .expect("insert executing action");
+    }
+
+    let recovered = sjgl_ai::pending::recover_stale_executing(db, org.id)
+        .await
+        .expect("recover");
+    assert_eq!(recovered, 1);
+
+    let old_row = ai_pending_actions::Entity::find_by_id(old_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    let fresh_row = ai_pending_actions::Entity::find_by_id(fresh_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_row.status, "pending");
+    assert_eq!(fresh_row.status, "executing");
+}

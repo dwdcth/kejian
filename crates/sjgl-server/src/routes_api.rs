@@ -53,7 +53,7 @@ use crate::auth_mw::{
 use crate::contracts::ServerState;
 use crate::error::{ApiError, ApiResult};
 use crate::html::esc;
-use crate::note_sink::{save_note_with_d13, sync_entity_back_to_notes};
+use crate::note_sink::{save_note_with_d13, sync_entity_back_to_notes_with_sync};
 use crate::sched_store::DbScheduleStore;
 
 /// 服务端 status JSON（`GET /api` 与 `GET /` JSON 分支共用）。
@@ -313,6 +313,7 @@ pub fn router() -> Router<ServerState> {
             "/api/v1/settings",
             get(settings_get).put(settings_update),
         )
+        .layer(axum::middleware::from_fn(crate::auth_mw::csrf_same_origin_guard))
 }
 
 async fn api_status(State(state): State<ServerState>) -> Json<Value> {
@@ -430,13 +431,15 @@ async fn storage_get(
     headers: HeaderMap,
     Path((disk, path)): Path<(String, String)>,
 ) -> Response {
-    if disk == "local" || disk == "private" {
+    let authed_opt = if disk == "local" || disk == "private" {
         match crate::auth_mw::resolve_auth_from_headers(&state.db, &headers).await {
-            Ok(Some(_)) => {}
+            Ok(Some(u)) => Some(u),
             Ok(None) => return ApiError::unauthorized().into_response(),
             Err(err) => return err.into_response(),
         }
-    }
+    } else {
+        None
+    };
 
     let resolved = match resolve_storage_hardened(&state.storage, &disk, &path) {
         Ok(p) => p,
@@ -445,6 +448,35 @@ async fn storage_get(
                 .into_response();
         }
     };
+
+    if let Some(auth_user) = authed_opt {
+        let mut segments = path.trim_start_matches('/').split('/').filter(|s| !s.is_empty());
+        let first = segments.next().unwrap_or("");
+        let allowed = if let Ok(seg_org) = Uuid::parse_str(first) {
+            sjgl_core::auth::permissions_in_org(&state.db, auth_user.user.id, seg_org)
+                .await
+                .is_ok_and(|p| !p.is_empty())
+        } else if first == "users" {
+            segments
+                .next()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .is_some_and(|uid| uid == auth_user.user.id)
+        } else {
+            match active_org_for_user(&state.db, &auth_user.user).await {
+                Ok((_, org)) => sjgl_core::auth::permissions_in_org(
+                    &state.db,
+                    auth_user.user.id,
+                    org.id,
+                )
+                .await
+                .is_ok_and(|p| has_permission(&p, "organizations:update")),
+                Err(_) => false,
+            }
+        };
+        if !allowed {
+            return ApiError::forbidden("storage object access denied").into_response();
+        }
+    }
     let bytes = match tokio::fs::read(&resolved).await {
         Ok(b) => b,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
@@ -673,10 +705,48 @@ async fn twofa_status(auth: AuthUser) -> Json<Value> {
     }))
 }
 
+#[derive(Deserialize, Default)]
+struct TwofaReauthBody {
+    password: Option<String>,
+    code: Option<String>,
+}
+
+async fn verify_twofa_reauth(
+    db: &sea_orm::DatabaseConnection,
+    user: &users::Model,
+    password: Option<&str>,
+    code: Option<&str>,
+) -> ApiResult<()> {
+    if let Some(pw) = password.filter(|s| !s.is_empty()) {
+        let repos = Repositories { db };
+        if repos.login_user(&user.email, pw).await?.is_some() {
+            return Ok(());
+        }
+    }
+    if let Some(c) = code.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(secret) = user.two_factor_secret.as_deref()
+        && sjgl_core::twofactor::verify(secret, c)?
+    {
+        return Ok(());
+    }
+    Err(ApiError::forbidden("2fa re-authentication required"))
+}
+
 async fn twofa_enable(
     State(state): State<ServerState>,
     auth: AuthUser,
+    body: Option<Json<TwofaReauthBody>>,
 ) -> ApiResult<Json<Value>> {
+    if auth.user.two_factor_confirmed_at.is_some() {
+        let reauth = body.map(|Json(b)| b).unwrap_or_default();
+        verify_twofa_reauth(
+            &state.db,
+            &auth.user,
+            reauth.password.as_deref(),
+            reauth.code.as_deref(),
+        )
+        .await?;
+    }
     let secret = sjgl_core::twofactor::generate_secret();
     let recovery = sjgl_core::twofactor::generate_recovery_codes()?;
     let mut am: users::ActiveModel = auth.user.clone().into();
@@ -726,7 +796,18 @@ async fn twofa_confirm(
 async fn twofa_disable(
     State(state): State<ServerState>,
     auth: AuthUser,
+    body: Option<Json<TwofaReauthBody>>,
 ) -> ApiResult<Json<Value>> {
+    if auth.user.two_factor_confirmed_at.is_some() {
+        let reauth = body.map(|Json(b)| b).unwrap_or_default();
+        verify_twofa_reauth(
+            &state.db,
+            &auth.user,
+            reauth.password.as_deref(),
+            reauth.code.as_deref(),
+        )
+        .await?;
+    }
     let mut am: users::ActiveModel = auth.user.into();
     am = am.reset_all();
     am.two_factor_secret = Set(None);
@@ -1351,6 +1432,23 @@ async fn tasks_create(
     Json(body): Json<TaskStoreBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     require_org_perm(&state.db, auth.user.id, org_id, "tasks:create").await?;
+    if let Some(mid) = body.assignee_id {
+        let exists = members::Entity::find_by_id(mid)
+            .filter(members::Column::OrganizationId.eq(org_id))
+            .filter(members::Column::DeletedAt.is_null())
+            .one(&state.db)
+            .await?
+            .is_some();
+        if !exists {
+            return Err(ApiError::bad_request("assignee not found in organization"));
+        }
+    }
+    if let Some(pid) = body.parent_id {
+        let repos = Repositories { db: &state.db };
+        if repos.task_find_in_org(pid, org_id).await?.is_none() {
+            return Err(ApiError::bad_request("parent task not found in organization"));
+        }
+    }
     let status = body
         .status
         .as_deref()
@@ -1487,9 +1585,22 @@ async fn tasks_update(
         am.priority = Set(p);
     }
     if let Some(a) = body.assignee_id {
+        let exists = members::Entity::find_by_id(a)
+            .filter(members::Column::OrganizationId.eq(org_id))
+            .filter(members::Column::DeletedAt.is_null())
+            .one(&state.db)
+            .await?
+            .is_some();
+        if !exists {
+            return Err(ApiError::bad_request("assignee not found in organization"));
+        }
         am.assignee_id = Set(Some(a));
     }
     if let Some(p) = body.parent_id {
+        let repos = Repositories { db: &state.db };
+        if p == id || repos.task_find_in_org(p, org_id).await?.is_none() {
+            return Err(ApiError::bad_request("invalid parent_id in organization"));
+        }
         am.parent_id = Set(Some(p));
     }
     if let Some(d) = body.due_at.as_deref() {
@@ -1502,8 +1613,11 @@ async fn tasks_update(
     let updated = am.update(&state.db).await?;
     let new_done = updated.status_enum() == TaskStatus::Done;
     if new_done != old_done {
-        let _ = sync_entity_back_to_notes(
+        let _ = sync_entity_back_to_notes_with_sync(
             &state.db,
+            Some(&state.bus),
+            &state.device_id,
+            Some(auth.user.id),
             org_id,
             "task",
             id,
@@ -1662,6 +1776,17 @@ async fn time_entries_start(
     Json(body): Json<StartTimerBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     require_org_member(&state.db, auth.user.id, org_id).await?;
+    let repos = Repositories { db: &state.db };
+    if let Some(pid) = body.project_id
+        && !repos.project_exists(pid, org_id, None).await?
+    {
+        return Err(ApiError::bad_request("project not found in organization"));
+    }
+    if let Some(tid) = body.task_id
+        && repos.task_find_in_org(tid, org_id).await?.is_none()
+    {
+        return Err(ApiError::bad_request("task not found in organization"));
+    }
     let member = find_user_member(&state.db, auth.user.id, org_id).await?;
     let entry = SjglBackend::new(state.db.clone(), &state.device_id)
         .start_timer(
@@ -1699,8 +1824,11 @@ async fn time_entries_stop(
         .await?;
     if let Some(end_n) = stopped.end_ {
         let secs = (end_n - stopped.start).num_seconds().max(0);
-        let _ = sync_entity_back_to_notes(
+        let _ = sync_entity_back_to_notes_with_sync(
             &state.db,
+            Some(&state.bus),
+            &state.device_id,
+            Some(auth.user.id),
             org_id,
             "time_entry",
             id,
@@ -2046,6 +2174,20 @@ async fn deps_create(
     Json(body): Json<DepCreateBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     require_org_perm(&state.db, auth.user.id, org_id, "tasks:update").await?;
+    let repos = Repositories { db: &state.db };
+    for (nt, nid) in [
+        (body.predecessor_type.as_str(), body.predecessor_id),
+        (body.successor_type.as_str(), body.successor_id),
+    ] {
+        let valid = match nt {
+            "task" => repos.task_find_in_org(nid, org_id).await?.is_some(),
+            "project" => repos.project_exists(nid, org_id, None).await?,
+            _ => return Err(ApiError::bad_request(format!("unsupported node type: {nt}"))),
+        };
+        if !valid {
+            return Err(ApiError::bad_request("dependency node not found in organization"));
+        }
+    }
     let dep_type = match body.dep_type.to_ascii_uppercase().as_str() {
         "SS" => DepType::Ss,
         "FF" => DepType::Ff,
@@ -2476,6 +2618,22 @@ async fn notes_create(
     Json(body): Json<NoteCreateBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     require_org_member(&state.db, auth.user.id, org_id).await?;
+    let repos = Repositories { db: &state.db };
+    if let Some(pid) = body.project_id
+        && !repos.project_exists(pid, org_id, None).await?
+    {
+        return Err(ApiError::bad_request("project not found in organization"));
+    }
+    if let Some(tid) = body.task_id
+        && repos.task_find_in_org(tid, org_id).await?.is_none()
+    {
+        return Err(ApiError::bad_request("task not found in organization"));
+    }
+    if let Some(eid) = body.time_entry_id
+        && repos.time_entry_find_in_org(eid, org_id).await?.is_none()
+    {
+        return Err(ApiError::bad_request("time entry not found in organization"));
+    }
     let member = find_user_member(&state.db, auth.user.id, org_id).await?;
     let vis = match body.visibility.as_deref() {
         Some("org") => NoteVisibility::Org,
@@ -3122,7 +3280,7 @@ async fn ai_pending_reject(
         None => active_org_for_user(&state.db, &auth.user).await?.1.id,
     };
     require_org_member(&state.db, auth.user.id, org_id).await?;
-    let action = ai_bridge::reject_pending_action(&state.db, org_id, auth.user.id, id).await?;
+    let action = ai_bridge::reject_pending_action(&state, org_id, auth.user.id, id).await?;
     Ok(Json(json!({ "data": action })))
 }
 

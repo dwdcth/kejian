@@ -181,12 +181,37 @@ pub async fn stage_pending_action(
     Ok(model.pending_action())
 }
 
+/// 复位因崩溃卡在 `"executing"` 超过 5 分钟的待确认卡片回 `"pending"`。
+pub async fn recover_stale_executing(
+    db: &DatabaseConnection,
+    org_id: Id,
+) -> SjglResult<u64> {
+    let cutoff = Utc::now().naive_utc() - chrono::Duration::minutes(5);
+    let res = ai_pending_actions::Entity::update_many()
+        .col_expr(
+            ai_pending_actions::Column::Status,
+            sea_orm::sea_query::Expr::value("pending"),
+        )
+        .col_expr(
+            ai_pending_actions::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(Some(Utc::now().naive_utc())),
+        )
+        .filter(ai_pending_actions::Column::OrganizationId.eq(org_id))
+        .filter(ai_pending_actions::Column::Status.eq("executing"))
+        .filter(ai_pending_actions::Column::DeletedAt.is_null())
+        .filter(ai_pending_actions::Column::UpdatedAt.lt(cutoff))
+        .exec(db)
+        .await?;
+    Ok(res.rows_affected)
+}
+
 /// 查询组织内待确认卡片列表（按创建时间升序）。
 pub async fn list_pending_actions(
     db: &DatabaseConnection,
     org_id: Id,
     session_id_opt: Option<Id>,
 ) -> SjglResult<Vec<PendingAction>> {
+    let _ = recover_stale_executing(db, org_id).await;
     let mut query = ai_pending_actions::Entity::find()
         .filter(ai_pending_actions::Column::OrganizationId.eq(org_id))
         .filter(ai_pending_actions::Column::DeletedAt.is_null());
@@ -260,6 +285,7 @@ async fn load_and_authorize_action(
     user_id: Id,
     action_id: Id,
 ) -> SjglResult<ai_pending_actions::Model> {
+    let _ = recover_stale_executing(db, org_id).await;
     let perms = auth::permissions_in_org(db, user_id, org_id).await?;
     if perms.is_empty() {
         return Err(SjglError::Forbidden("not an active organization member".into()));

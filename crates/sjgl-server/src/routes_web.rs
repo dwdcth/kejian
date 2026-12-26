@@ -40,7 +40,7 @@ use crate::auth_mw::{
 };
 use crate::contracts::ServerState;
 use crate::error::{ApiError, ApiResult};
-use crate::note_sink::{save_note_with_d13, sync_entity_back_to_notes};
+use crate::note_sink::{save_note_with_d13, sync_entity_back_to_notes_with_sync};
 use crate::routes_api;
 use crate::sched_store::DbScheduleStore;
 use crate::sync_applier::CoreEntityApplier;
@@ -103,6 +103,7 @@ pub fn router() -> Router<ServerState> {
         .route("/web/settings/ai-provider", post(web_settings_ai_provider))
         .route("/web/settings/allowlist", post(web_settings_allowlist))
         .route("/web/{tab}", get(web_tab))
+        .layer(axum::middleware::from_fn(crate::auth_mw::csrf_same_origin_guard))
 }
 
 /// 静态路径 GET /web/tasks 复用 `web_tab`（避免仅注册 POST 遮蔽 `/web/{tab}` 返回 405）。
@@ -833,8 +834,11 @@ async fn web_timer_stop(
     let stopped = backend.stop_timer(org.id, id, Some(Utc::now())).await?;
     if let Some(end_n) = stopped.end_ {
         let secs = (end_n - stopped.start).num_seconds().max(0);
-        let _ = sync_entity_back_to_notes(
+        let _ = sync_entity_back_to_notes_with_sync(
             &state.db,
+            Some(&state.bus),
+            &state.device_id,
+            Some(auth.user.id),
             org.id,
             "time_entry",
             id,
@@ -1049,8 +1053,11 @@ async fn web_task_update(
     am.updated_at = Set(Some(Utc::now().naive_utc()));
     am.update(&state.db).await?;
     if (st == TaskStatus::Done) != old_done {
-        let _ = sync_entity_back_to_notes(
+        let _ = sync_entity_back_to_notes_with_sync(
             &state.db,
+            Some(&state.bus),
+            &state.device_id,
+            Some(auth.user.id),
             org.id,
             "task",
             id,
@@ -1081,8 +1088,11 @@ async fn web_task_status(
     let _ = SjglBackend::new(state.db.clone(), &state.device_id)
         .set_task_status(org.id, id, st)
         .await?;
-    let _ = sync_entity_back_to_notes(
+    let _ = sync_entity_back_to_notes_with_sync(
         &state.db,
+        Some(&state.bus),
+        &state.device_id,
+        Some(auth.user.id),
         org.id,
         "task",
         id,
@@ -1520,7 +1530,7 @@ async fn web_ai_reject(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Redirect> {
     let (_, org) = active_org_for_user(&state.db, &auth.user).await?;
-    let _ = ai_bridge::reject_pending_action(&state.db, org.id, auth.user.id, id).await?;
+    let _ = ai_bridge::reject_pending_action(&state, org.id, auth.user.id, id).await?;
     Ok(Redirect::to("/web/ai"))
 }
 
@@ -1708,6 +1718,9 @@ async fn web_2fa_enable(
     State(state): State<ServerState>,
     auth: AuthUser,
 ) -> Response {
+    if auth.user.two_factor_confirmed_at.is_some() {
+        return ApiError::forbidden("disable existing 2fa before re-enrolling").into_response();
+    }
     let secret = sjgl_core::twofactor::generate_secret();
     let recovery = match sjgl_core::twofactor::generate_recovery_codes() {
         Ok(r) => r,
@@ -1760,7 +1773,27 @@ async fn web_2fa_confirm(
 async fn web_2fa_disable(
     State(state): State<ServerState>,
     auth: AuthUser,
+    Form(f): Form<CodeForm>,
 ) -> ApiResult<Redirect> {
+    if auth.user.two_factor_confirmed_at.is_some() {
+        let val = f.code.trim();
+        let totp_ok = auth
+            .user
+            .two_factor_secret
+            .as_deref()
+            .is_some_and(|sec| sjgl_core::twofactor::verify(sec, val).unwrap_or(false));
+        let pw_ok = if !val.is_empty() {
+            Repositories { db: &state.db }
+                .login_user(&auth.user.email, val)
+                .await?
+                .is_some()
+        } else {
+            false
+        };
+        if !totp_ok && !pw_ok {
+            return Err(ApiError::forbidden("2fa re-authentication required"));
+        }
+    }
     let mut am: users::ActiveModel = auth.user.into();
     am = am.reset_all();
     am.two_factor_secret = Set(None);

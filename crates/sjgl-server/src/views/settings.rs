@@ -119,7 +119,7 @@ pub fn render(ctx: &ShellCtx, data: &SettingsData) -> (Html, Html) {
             sec = esc(sec),
         )
     } else if data.twofa_enabled {
-        "<div class=\"form-row\"><span class=\"badge badge-ok\">2FA 已启用</span><form method=\"post\" action=\"/web/2fa/disable\" class=\"inline-form\"><button type=\"submit\" class=\"btn btn-danger btn-sm\">停用 2FA</button></form></div>".to_string()
+        "<div class=\"form-row\"><span class=\"badge badge-ok\">2FA 已启用</span><form method=\"post\" action=\"/web/2fa/disable\" class=\"form-row\"><input type=\"text\" name=\"code\" placeholder=\"6位验证码或密码\" required style=\"width:150px\"><button type=\"submit\" class=\"btn btn-danger btn-sm\">停用 2FA</button></form></div>".to_string()
     } else {
         "<form method=\"post\" action=\"/web/2fa/enable\" class=\"inline-form\"><button type=\"submit\" class=\"btn btn-sm\">启用 2FA (TOTP)</button></form>".to_string()
     };
