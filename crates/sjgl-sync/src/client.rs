@@ -13,19 +13,66 @@
 //! > 是服务端权威覆盖（last-write-wins），会覆盖尚未 push 的本地离线编辑；
 //! > 客户端侧应在推完再拉，或由上层先做本地 3-way 再调 [`apply_pulled`]。
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use chrono::Utc;
-use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, Set, Unchanged};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, EntityTrait, Set, TransactionTrait, Unchanged,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sjgl_core::{ChangeRecord, Id, PullResponse, PushOutcome, PushRequest, SjglError, SjglResult, SyncOp};
+use sjgl_core::{
+    ChangeRecord, ConflictPayload, Id, PullResponse, PushOutcome, PushRequest, Resolution,
+    SjglError, SjglResult, SyncOp,
+};
 
 use crate::change_log;
-use crate::engine;
+use crate::engine::{self, ApplyContext, EntityApplier};
 use crate::entities::{self, sync_base_snapshots};
 use crate::events::SyncEventBus;
+
+/// 远端 `GET /api/v1/auth/me` 返回的用户信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteUser {
+    pub id: Id,
+    pub name: String,
+    pub email: String,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub week_start: Option<String>,
+}
+
+/// 远端 `GET /api/v1/auth/me` 返回的组织摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteOrgSummary {
+    pub id: Id,
+    pub name: String,
+    #[serde(default)]
+    pub currency: Option<String>,
+}
+
+/// 远端 `GET /api/v1/auth/me` 返回的成员关系项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteMembership {
+    pub id: Id,
+    pub organization: RemoteOrgSummary,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+/// 远端 `GET /api/v1/auth/me` 应答。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteMe {
+    pub user: RemoteUser,
+    #[serde(default)]
+    pub current_organization_id: Option<Id>,
+    #[serde(default)]
+    pub organizations: Vec<RemoteMembership>,
+}
 
 /// 同步客户端抽象（dyn 安全：返回装箱 Future）。
 ///
@@ -171,6 +218,122 @@ impl<'a> HttpSyncClient<'a> {
             ),
             ("Content-Type".to_owned(), content_type.to_owned()),
         ]
+    }
+
+    /// 拉取当前 Bearer Token 对应的远端账号与所属组织列表（`GET /api/v1/auth/me`）。
+    pub async fn fetch_me(&self) -> SjglResult<RemoteMe> {
+        let http_req = HttpRequest {
+            method: "GET",
+            url: format!("{}/api/v1/auth/me", self.base_url),
+            headers: self.headers("application/json"),
+            body: Vec::new(),
+        };
+        let resp = (self.transport)(http_req).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(map_http_error(resp.status, &resp.body));
+        }
+        Ok(serde_json::from_slice::<RemoteMe>(&resp.body)?)
+    }
+
+    /// 拉取指定组织在远端尚未裁决的冲突列表（`GET /api/v1/sync/conflicts?org_id=...&status=open`）。
+    pub async fn list_open_conflicts(&self, org_id: Id) -> SjglResult<Vec<ConflictPayload>> {
+        let http_req = HttpRequest {
+            method: "GET",
+            url: format!(
+                "{}/api/v1/sync/conflicts?org_id={org_id}&status=open",
+                self.base_url
+            ),
+            headers: self.headers("application/json"),
+            body: Vec::new(),
+        };
+        let resp = (self.transport)(http_req).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(map_http_error(resp.status, &resp.body));
+        }
+        let v: Value = serde_json::from_slice(&resp.body)?;
+        let Some(arr) = v.get("data").and_then(Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Id::parse_str(s).ok())
+                .ok_or_else(|| SjglError::Internal("conflict missing id".into()))?;
+            let organization_id = item
+                .get("organization_id")
+                .and_then(Value::as_str)
+                .and_then(|s| Id::parse_str(s).ok())
+                .unwrap_or(org_id);
+            let entity_id = item
+                .get("entity_id")
+                .and_then(Value::as_str)
+                .and_then(|s| Id::parse_str(s).ok())
+                .ok_or_else(|| SjglError::Internal("conflict missing entity_id".into()))?;
+            let entity_type = item
+                .get("entity_type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let conflict_fields = item
+                .get("conflict_fields")
+                .and_then(Value::as_array)
+                .map(|fs| {
+                    fs.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push(ConflictPayload {
+                id,
+                organization_id,
+                entity_type,
+                entity_id,
+                base_json: item.get("base_json").filter(|x| !x.is_null()).cloned(),
+                local_json: item.get("local_json").cloned().unwrap_or(Value::Null),
+                remote_json: item.get("remote_json").cloned().unwrap_or(Value::Null),
+                conflict_fields,
+                status: item
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("open")
+                    .to_owned(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// 将冲突裁决提交到远端权威执行（`POST /api/v1/sync/conflicts/{id}/resolve`）。
+    pub async fn resolve_remote_conflict(
+        &self,
+        org_id: Id,
+        conflict_id: Id,
+        resolution: &Resolution,
+    ) -> SjglResult<ChangeRecord> {
+        let mut payload = serde_json::to_value(resolution)?;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("organization_id".to_owned(), Value::String(org_id.to_string()));
+        }
+        let http_req = HttpRequest {
+            method: "POST",
+            url: format!(
+                "{}/api/v1/sync/conflicts/{conflict_id}/resolve",
+                self.base_url
+            ),
+            headers: self.headers("application/json"),
+            body: serde_json::to_vec(&payload)?,
+        };
+        let resp = (self.transport)(http_req).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(map_http_error(resp.status, &resp.body));
+        }
+        let v: Value = serde_json::from_slice(&resp.body)?;
+        let change_val = v
+            .get("change")
+            .ok_or_else(|| SjglError::Internal("resolve response missing change".into()))?;
+        Ok(serde_json::from_value::<ChangeRecord>(change_val.clone())?)
     }
 }
 
@@ -393,6 +556,90 @@ where
             )
             .await?;
         }
+    }
+    change_log::upsert_sync_state(
+        db,
+        organization_id,
+        device_id,
+        Some(resp.next_seq),
+        None,
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+/// 将一次 pull 应答同事务应用到本地 `sync_base_snapshots`、业务实体表（经 [`EntityApplier`]）
+/// 与可选的 `change_log`，并推进 `sync_state.last_pulled_seq`。
+///
+/// 位于 `skip_business_entities` 中的实体（如当前存在未裁决冲突）会跳过快照与业务表覆盖，
+/// 避免在人工裁决前覆盖本地编辑。
+pub async fn apply_pulled_with_applier(
+    db: &DatabaseConnection,
+    organization_id: Id,
+    resp: &PullResponse,
+    mirror_local_log: bool,
+    device_id: &str,
+    applier: Option<&dyn EntityApplier>,
+    skip_business_entities: &HashSet<Id>,
+) -> SjglResult<()> {
+    for rec in &resp.changes {
+        if rec.organization_id != organization_id {
+            return Err(SjglError::BadRequest(format!(
+                "pull 记录 organization_id 不匹配：{}",
+                rec.organization_id
+            )));
+        }
+        if rec.op == SyncOp::Upsert && rec.payload_json.is_null() {
+            continue;
+        }
+        if skip_business_entities.contains(&rec.entity_id) {
+            continue;
+        }
+        let txn = db.begin().await?;
+        entities::upsert_snapshot(
+            &txn,
+            organization_id,
+            &rec.entity_type,
+            rec.entity_id,
+            &rec.payload_json,
+            rec.version,
+        )
+        .await?;
+        if let Some(ap) = applier {
+            ap.apply(
+                &txn,
+                ApplyContext {
+                    organization_id,
+                    entity_type: &rec.entity_type,
+                    entity_id: rec.entity_id,
+                    op: rec.op,
+                    payload: &rec.payload_json,
+                    new_version: rec.version,
+                    new_seq: rec.seq,
+                    device_id: &rec.device_id,
+                    actor_user_id: rec.actor_user_id,
+                },
+            )
+            .await?;
+        }
+        if mirror_local_log {
+            let _ = change_log::insert_change_row(
+                &txn,
+                change_log::NewChange {
+                    organization_id,
+                    entity_type: &rec.entity_type,
+                    entity_id: rec.entity_id,
+                    op: rec.op,
+                    version: rec.version,
+                    device_id,
+                    actor_user_id: rec.actor_user_id,
+                    payload: &rec.payload_json,
+                },
+            )
+            .await?;
+        }
+        txn.commit().await?;
     }
     change_log::upsert_sync_state(
         db,

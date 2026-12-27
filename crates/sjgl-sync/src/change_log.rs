@@ -291,7 +291,6 @@ where
 /// 写入/更新 `sync_state` 游标记录。
 ///
 /// - `pulled` / `pushed` 为 `Some` 时更新对应游标（取较大值保持单调）；
-/// - `remote_url` 为 `Some` 时更新；
 /// - `error` 为 `Some` 记录最近错误，`None` 清空错误；
 /// - `last_sync_at` 总是刷新为当前时间。
 pub async fn upsert_sync_state<C>(
@@ -305,15 +304,36 @@ pub async fn upsert_sync_state<C>(
 where
     C: ConnectionTrait,
 {
+    upsert_sync_state_full(db, org_id, device_id, None, pulled, pushed, error).await
+}
+
+/// 完整版 `sync_state` 更新：可同时写入 `remote_url`、`last_pulled_seq`、
+/// `last_pushed_seq` 与 `last_error`。
+pub async fn upsert_sync_state_full<C>(
+    db: &C,
+    org_id: Id,
+    device_id: &str,
+    remote_url: Option<&str>,
+    pulled: Option<i64>,
+    pushed: Option<i64>,
+    error: Option<&str>,
+) -> SjglResult<sync_state::Model>
+where
+    C: ConnectionTrait,
+{
     let now: DateTime<Utc> = Utc::now();
     let error_str = error.map(str::to_owned);
     match sync_state::Entity::find_by_id(org_id).one(db).await? {
         Some(m) => {
             let new_pulled = pulled.map(|v| v.max(m.last_pulled_seq)).unwrap_or(m.last_pulled_seq);
             let new_pushed = pushed.map(|v| v.max(m.last_pushed_seq)).unwrap_or(m.last_pushed_seq);
+            let remote_col = match remote_url {
+                Some(url) => Set(Some(url.trim().to_owned())),
+                None => Unchanged(m.remote_url),
+            };
             let am = sync_state::ActiveModel {
                 organization_id: Unchanged(m.organization_id),
-                remote_url: Unchanged(m.remote_url),
+                remote_url: remote_col,
                 last_pulled_seq: Set(new_pulled),
                 last_pushed_seq: Set(new_pushed),
                 device_id: Set(device_id.to_owned()),
@@ -325,7 +345,7 @@ where
         None => {
             let am = sync_state::ActiveModel {
                 organization_id: Set(org_id),
-                remote_url: Set(None),
+                remote_url: Set(remote_url.map(|u| u.trim().to_owned())),
                 last_pulled_seq: Set(pulled.unwrap_or(0).max(0)),
                 last_pushed_seq: Set(pushed.unwrap_or(0).max(0)),
                 device_id: Set(device_id.to_owned()),

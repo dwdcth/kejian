@@ -14,6 +14,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let success = t.success;
     let accent = t.accent;
 
+    let mut do_pair = false;
     let mut do_sync = false;
     let mut open_modal = false;
     let mut resolve_action: Option<(Id, Resolution)> = None;
@@ -87,6 +88,16 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                     .submitted()
                 {
                     do_sync = true;
+                }
+                if ui
+                    .button("绑定远端")
+                    .outline()
+                    .small()
+                    .icon(IconName::Server)
+                    .tooltip("校验 Token 并同步远端账号与组织 ID")
+                    .clicked()
+                {
+                    do_pair = true;
                 }
                 if ui.button("立即同步").primary().small().icon(IconName::Refresh).clicked() {
                     do_sync = true;
@@ -234,6 +245,9 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
         }
     });
 
+    if do_pair {
+        app.pair_remote();
+    }
     if do_sync {
         app.sync_now();
     }

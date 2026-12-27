@@ -1087,6 +1087,7 @@ impl Repositories<'_> {
         active = active.reset_all();
         active.deleted_at = sea_orm::Set(Some(Utc::now().naive_utc()));
         active.updated_at = sea_orm::Set(Some(Utc::now().naive_utc()));
+        active.sync_seq = sea_orm::Set(0);
         active.update(self.db).await?;
         Ok(())
     }

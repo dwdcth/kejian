@@ -36,3 +36,8 @@ tokio.workspace = true
 reqwest.workspace = true
 sea-orm.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+sjgl-server = { path = "../sjgl-server" }
+tempfile = "3"

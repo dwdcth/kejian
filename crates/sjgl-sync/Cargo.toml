@@ -7,6 +7,7 @@ description = "双向增量同步：change_log、sync_seq 游标、推拉协议�
 
 [dependencies]
 sjgl-core = { path = "../sjgl-core" }
+sjgl-notes = { path = "../sjgl-notes" }
 sea-orm.workspace = true
 serde.workspace = true
 serde_json.workspace = true

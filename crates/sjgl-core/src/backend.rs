@@ -141,6 +141,7 @@ impl SjglBackend {
         active = active.reset_all();
         active.end_ = Set(Some(end.naive_utc()));
         active.updated_at = Set(Some(Utc::now().naive_utc()));
+        active.sync_seq = Set(0);
         let updated = self.repos().time_entry_update(active).await?;
         self.repos()
             .recalc_spent_time(updated.project_id, updated.task_id)
@@ -465,6 +466,7 @@ impl SjglBackend {
             active.tags = Set(serde_json::to_value(tags.clone()).unwrap_or_default());
         }
         active.updated_at = Set(Some(Utc::now().naive_utc()));
+        active.sync_seq = Set(0);
         active.apply_saving_rules();
         let updated = repos.time_entry_update(active).await?;
         repos
@@ -573,6 +575,7 @@ impl SjglBackend {
         active = active.reset_all();
         active.set_status(status);
         active.updated_at = Set(Some(Utc::now().naive_utc()));
+        active.sync_seq = Set(0);
         use sea_orm::ActiveModelTrait;
         let updated = active.update(&self.db).await?;
         self.log_entity_change(organization_id, "task", task_id, "upsert", 0, None)
@@ -670,6 +673,7 @@ impl SjglBackend {
         active = active.reset_all();
         active.deleted_at = Set(Some(Utc::now().naive_utc()));
         active.updated_at = Set(Some(Utc::now().naive_utc()));
+        active.sync_seq = Set(0);
         use sea_orm::ActiveModelTrait;
         active.update(&self.db).await?;
         Ok(())

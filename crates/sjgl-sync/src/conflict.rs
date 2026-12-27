@@ -176,6 +176,124 @@ where
     })
 }
 
+/// 将服务端下发的 [`ConflictPayload`] 按**原始服务端 `id`** 写入/更新本地 `sync_conflicts` 表，
+/// 确保桌面端发起远端裁决时携带准确的 `conflict_id`。
+pub async fn upsert_remote_conflict<C>(db: &C, cp: &ConflictPayload) -> SjglResult<()>
+where
+    C: ConnectionTrait,
+{
+    let fields_json = Value::Array(
+        cp.conflict_fields
+            .iter()
+            .cloned()
+            .map(Value::String)
+            .collect(),
+    );
+    let status = if cp.status.is_empty() {
+        ConflictStatus::Open.as_str().to_owned()
+    } else {
+        cp.status.clone()
+    };
+    let now = Utc::now().naive_utc();
+    if let Some(m) = sync_conflicts::Entity::find_by_id(cp.id).one(db).await? {
+        let am = sync_conflicts::ActiveModel {
+            id: Unchanged(m.id),
+            organization_id: Set(cp.organization_id),
+            entity_type: Set(cp.entity_type.clone()),
+            entity_id: Set(cp.entity_id),
+            base_json: Set(cp.base_json.clone()),
+            local_json: Set(cp.local_json.clone()),
+            remote_json: Set(cp.remote_json.clone()),
+            conflict_fields_json: Set(fields_json),
+            status: Set(status),
+            resolved_by: Set(None),
+            resolved_at: Set(None),
+            created_at: Unchanged(m.created_at),
+        };
+        sync_conflicts::Entity::update(am).exec(db).await?;
+    } else {
+        let am = sync_conflicts::ActiveModel {
+            id: Set(cp.id),
+            organization_id: Set(cp.organization_id),
+            entity_type: Set(cp.entity_type.clone()),
+            entity_id: Set(cp.entity_id),
+            base_json: Set(cp.base_json.clone()),
+            local_json: Set(cp.local_json.clone()),
+            remote_json: Set(cp.remote_json.clone()),
+            conflict_fields_json: Set(fields_json),
+            status: Set(status),
+            resolved_by: Set(None),
+            resolved_at: Set(None),
+            created_at: Set(Some(now)),
+        };
+        sync_conflicts::Entity::insert(am).exec(db).await?;
+    }
+    Ok(())
+}
+
+/// 按远端 `open` 冲突列表对齐本地 `sync_conflicts`：
+/// - 远端仍开放的冲突全部 upsert（保留服务端 ID）；
+/// - 本地仍为 `open` 但远端已关闭的冲突标记为 `resolved_remote`。
+pub async fn reconcile_local_open_conflicts<C>(
+    db: &C,
+    org_id: Id,
+    remote_open: &[ConflictPayload],
+) -> SjglResult<()>
+where
+    C: ConnectionTrait,
+{
+    let remote_ids: std::collections::HashSet<Id> = remote_open.iter().map(|c| c.id).collect();
+    for cp in remote_open {
+        upsert_remote_conflict(db, cp).await?;
+    }
+    let local_open = sync_conflicts::Entity::find()
+        .filter(sync_conflicts::Column::OrganizationId.eq(org_id))
+        .filter(sync_conflicts::Column::Status.eq(ConflictStatus::Open.as_str()))
+        .all(db)
+        .await?;
+    let now = Utc::now();
+    for m in local_open {
+        if !remote_ids.contains(&m.id) {
+            let am = sync_conflicts::ActiveModel {
+                id: Unchanged(m.id),
+                status: Set(ConflictStatus::ResolvedRemote.as_str().to_owned()),
+                resolved_at: Set(Some(now)),
+                ..Default::default()
+            };
+            sync_conflicts::Entity::update(am).exec(db).await?;
+        }
+    }
+    Ok(())
+}
+
+/// 远端裁决成功后，同步把本地冲突记录标记为已裁决。
+pub async fn mark_local_conflict_resolved<C>(
+    db: &C,
+    conflict_id: Id,
+    resolution: &Resolution,
+    resolved_by: Option<Id>,
+) -> SjglResult<()>
+where
+    C: ConnectionTrait,
+{
+    if let Some(m) = sync_conflicts::Entity::find_by_id(conflict_id).one(db).await? {
+        let status = match resolution {
+            Resolution::KeepLocal => ConflictStatus::ResolvedLocal,
+            Resolution::KeepRemote => ConflictStatus::ResolvedRemote,
+            Resolution::Merge { .. } => ConflictStatus::ResolvedMerged,
+        };
+        let am = sync_conflicts::ActiveModel {
+            id: Unchanged(m.id),
+            status: Set(status.as_str().to_owned()),
+            resolved_by: Set(resolved_by),
+            resolved_at: Set(Some(Utc::now())),
+            ..Default::default()
+        };
+        sync_conflicts::Entity::update(am).exec(db).await?;
+    }
+    Ok(())
+}
+
 /// 按裁决生成最终载荷、落目标表并推进同步状态（同一事务）。
 ///
 /// 步骤：

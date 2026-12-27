@@ -15,6 +15,7 @@
 //! - [`client`]：`SyncClient` trait + 本地回环客户端 + 可注入传输的 HTTP
 //!   客户端（不直接依赖任何 HTTP 库）。
 
+pub mod applier;
 pub mod change_log;
 pub mod client;
 pub mod conflict;
@@ -23,13 +24,19 @@ pub mod entities;
 pub mod events;
 pub mod merge;
 
-pub use change_log::{NewChange, MAX_PULL_LIMIT};
+pub use applier::{
+    is_valid_sync_entity, note_payload, project_payload, publish_dirty_server_entities,
+    sync_write_permission, task_payload, time_entry_payload, CoreEntityApplier,
+};
+pub use change_log::{upsert_sync_state_full, NewChange, MAX_PULL_LIMIT};
 pub use client::{
-    apply_pulled, build_push_request, stage_local_edit, HttpSyncClient, HttpRequest, HttpResponse,
-    HttpTransport, LoopbackClient, SyncClient,
+    apply_pulled, apply_pulled_with_applier, build_push_request, stage_local_edit, HttpRequest,
+    HttpResponse, HttpSyncClient, HttpTransport, LoopbackClient, RemoteMe, RemoteMembership,
+    RemoteOrgSummary, RemoteUser, SyncClient,
 };
 pub use conflict::{
-    diff_for_ui, record_conflict, resolve_conflict, ConflictDiffUi, UiFieldDiff, UiTextHunk,
+    diff_for_ui, mark_local_conflict_resolved, reconcile_local_open_conflicts, record_conflict,
+    resolve_conflict, upsert_remote_conflict, ConflictDiffUi, UiFieldDiff, UiTextHunk,
 };
 pub use engine::{load_server_state, push_changes, ApplyContext, EntityApplier, ServerState};
 pub use events::SyncEventBus;

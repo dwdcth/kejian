@@ -1594,6 +1594,19 @@ impl SjglApp {
         }
     }
 
+    pub fn pair_remote(&mut self) {
+        self.persist_settings();
+        let url = self.settings.remote_url.clone();
+        let tok = self.settings.remote_token.clone();
+        self.send_cmd(WorkerCmd::PairRemote {
+            remote_url: url,
+            token: tok,
+        });
+        if self.worker_tx.is_none() {
+            self.push_toast(ToastTone::Info, "演示模式：无后台同步连接");
+        }
+    }
+
     pub fn sync_now(&mut self) {
         self.persist_settings();
         let url = self.settings.remote_url.clone();
@@ -1612,9 +1625,13 @@ impl SjglApp {
         if self.selected_conflict_id == Some(conflict_id) {
             self.selected_conflict_id = self.snap.conflicts.first().map(|c| c.id);
         }
+        let remote_url = self.settings.remote_url.clone();
+        let token = self.settings.remote_token.clone();
         self.send_cmd(WorkerCmd::ResolveConflict {
             conflict_id,
             resolution,
+            remote_url,
+            token,
         });
         self.refresh_tray();
     }
@@ -2365,6 +2382,11 @@ impl SjglApp {
                 if let Some(ref n) = self.notifier {
                     n.send("sync", "sjgl 同步结果", &message);
                 }
+            }
+            AppMsg::RemoteBound { org_id } => {
+                self.snap.active_org_id = org_id;
+                self.settings.active_org_id = Some(org_id);
+                self.persist_settings();
             }
             AppMsg::ConflictResolved(_id) => {
                 self.refresh_tray();

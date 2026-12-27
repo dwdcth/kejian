@@ -1630,7 +1630,7 @@ async fn web_conflict_resolve(
         _ => Resolution::KeepLocal,
     };
 
-    let applier = CoreEntityApplier;
+    let applier = CoreEntityApplier::server();
     let _ = resolve_conflict_scoped(
         &state.db,
         Some(&state.bus),

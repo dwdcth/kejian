@@ -89,6 +89,13 @@ async fn sync_push(
     Json(mut req): Json<PushRequest>,
 ) -> ApiResult<Json<Value>> {
     let perms = require_org_member(&state.db, auth.user.id, req.organization_id).await?;
+    sjgl_sync::applier::publish_dirty_server_entities(
+        &state.db,
+        Some(&state.bus),
+        req.organization_id,
+        &state.device_id,
+    )
+    .await?;
     // 严格防止客户端伪造他人 actor_user_id 或越权实体类型
     for ch in &mut req.changes {
         ch.actor_user_id = Some(auth.user.id);
@@ -121,7 +128,7 @@ async fn sync_push(
         require_permission(&perms, needed)
     };
 
-    let applier = CoreEntityApplier;
+    let applier = CoreEntityApplier::server();
     let outcomes = push_changes(
         &state.db,
         Some(&state.bus),
@@ -142,6 +149,13 @@ async fn sync_pull(
     Query(q): Query<PullQuery>,
 ) -> ApiResult<Json<Value>> {
     let perms = require_org_member(&state.db, auth.user.id, q.organization_id).await?;
+    sjgl_sync::applier::publish_dirty_server_entities(
+        &state.db,
+        Some(&state.bus),
+        q.organization_id,
+        &state.device_id,
+    )
+    .await?;
     let limit = q.limit.unwrap_or(200).clamp(1, MAX_PULL_LIMIT);
     let can_view_all_entries = has_permission(&perms, "time-entries:view:all");
     // 严禁读取 query 参数里的 user_id —— 恒使用已认证身份 auth.user.id
@@ -256,7 +270,7 @@ async fn conflict_resolve(
         }
         None => active_org_for_user(&state.db, &auth.user).await?.1.id,
     };
-    let applier = CoreEntityApplier;
+    let applier = CoreEntityApplier::server();
     let rec = resolve_conflict_scoped(
         &state.db,
         Some(&state.bus),

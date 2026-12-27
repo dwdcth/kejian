@@ -245,6 +245,7 @@ impl NotesService {
         am.body = Set(final_body);
         am.body_plain = Set(engine::plain_text(&outcome.new_body, &note.title));
         am.updated_at = Set(Some(now_naive()));
+        am.sync_seq = Set(0);
         am.sync_version = Set(note.sync_version + 1);
         am.last_modified_by = Set(Some(author));
         am.last_device_id = Set(device.map(str::to_string));
@@ -284,6 +285,7 @@ impl NotesService {
             am.tags = Set(serde_json::json!(t));
         }
         am.updated_at = Set(Some(now_naive()));
+        am.sync_seq = Set(0);
         am.sync_version = Set(note.sync_version + 1);
         Ok(am.update(&self.db).await?)
     }
@@ -317,6 +319,7 @@ impl NotesService {
         let mut am: notes::ActiveModel = note.clone().into();
         am.parent_note_id = Set(parent_note_id);
         am.updated_at = Set(Some(now_naive()));
+        am.sync_seq = Set(0);
         am.sync_version = Set(note.sync_version + 1);
         Ok(am.update(&self.db).await?)
     }
@@ -337,6 +340,7 @@ impl NotesService {
             let mut cam: notes::ActiveModel = child.into();
             cam.parent_note_id = Set(note.parent_note_id);
             cam.updated_at = Set(now);
+            cam.sync_seq = Set(0);
             cam.sync_version = Set(next_ver);
             cam.update(&tx).await?;
         }
@@ -344,6 +348,7 @@ impl NotesService {
         let mut am: notes::ActiveModel = note.into();
         am.deleted_at = Set(now);
         am.updated_at = Set(now);
+        am.sync_seq = Set(0);
         am.sync_version = Set(next_ver);
         am.update(&tx).await?;
         tx.commit().await?;
@@ -356,6 +361,7 @@ impl NotesService {
         let mut am: notes::ActiveModel = note.into();
         am.deleted_at = Set(Some(now_naive()));
         am.updated_at = Set(Some(now_naive()));
+        am.sync_seq = Set(0);
         am.update(&self.db).await?;
         Ok(())
     }
@@ -371,6 +377,7 @@ impl NotesService {
         let mut am: notes::ActiveModel = note.into();
         am.deleted_at = Set(None);
         am.updated_at = Set(Some(now_naive()));
+        am.sync_seq = Set(0);
         Ok(am.update(&self.db).await?)
     }
 

@@ -20,8 +20,7 @@ use sjgl_core::enums::NoteVisibility;
 use sjgl_core::short_syntax::{self, ParseContext};
 use sjgl_core::timer::assign_lanes;
 use sjgl_core::{
-    ChangeRecord, ConflictStatus, Id, NoteFormat, PushRequest, PushResult, RiskLevel, SjglError,
-    SjglResult, SyncOp, TaskStatus,
+    ConflictStatus, Id, NoteFormat, RiskLevel, SjglError, SjglResult, TaskStatus,
 };
 use sjgl_import::{export_detailed_csv, export_solidtime_zip, run_import_path, ImportOptions};
 use sjgl_notes::directives::CoreSyntaxAdapter;
@@ -32,12 +31,7 @@ use sjgl_sched::{
     export_proj, DiagnosticSeverity, FixedEvent, LeaveInterval, MemberCapacity, SchedTask,
     SchedulePreview, ScheduleRequest, Scheduler, TaskDep, WorkCalendar, parse_dep_type,
 };
-use sjgl_sync::client::{
-    apply_pulled, stage_local_edit, HttpRequest, HttpResponse, HttpSyncClient, HttpTransport,
-    SyncClient,
-};
-use sjgl_sync::conflict::{diff_for_ui, resolve_conflict_scoped};
-use sjgl_sync::entities::load_snapshot;
+use sjgl_sync::conflict::diff_for_ui;
 use uuid::Uuid;
 
 use crate::bus::{AppMsg, ExportKind, ToastTone, UiBus, WorkerCmd};
@@ -48,7 +42,6 @@ use crate::state::{
     WorkspaceSnapshot,
 };
 
-const MAX_SYNC_HTTP_BYTES: usize = 16 * 1024 * 1024;
 const ALLOWLIST_SETTING_KEY: &str = "ai.auto_allow_tools";
 
 /// 进程级唯一 `arboard` 剪贴板（Wayland 下保证数据源常驻）。
@@ -204,27 +197,54 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             let (user, default_org) = backend
                 .bootstrap_local_user("本地用户", "local@sjgl.local", "local-sjgl-pass")
                 .await?;
-            let target_org = active_org_id.unwrap_or(default_org.id);
-            let memberships = backend.repos().memberships_of_user(user.id).await?;
-            let member = memberships
-                .iter()
-                .find(|(_, o)| o.id == target_org)
-                .or_else(|| memberships.first())
-                .map(|(m, o)| (m.id, o.id));
-            let Some((member_id, org_id)) = member else {
+            let mut chosen: Option<(Id, Id, Id)> = None;
+            if let Some(oid) = active_org_id {
+                // 优先恢复已配对远端组织的成员身份（重启后保持同步绑定）
+                let org_members = members::Entity::find()
+                    .filter(members::Column::OrganizationId.eq(oid))
+                    .filter(members::Column::DeletedAt.is_null())
+                    .all(backend.db())
+                    .await?;
+                if let Some(m) = org_members
+                    .iter()
+                    .find(|m| m.user_id == user.id)
+                    .or_else(|| org_members.first())
+                {
+                    chosen = Some((m.user_id, oid, m.id));
+                }
+            }
+            if chosen.is_none() {
+                let target_org = active_org_id.unwrap_or(default_org.id);
+                let memberships = backend.repos().memberships_of_user(user.id).await?;
+                chosen = memberships
+                    .iter()
+                    .find(|(_, o)| o.id == target_org)
+                    .or_else(|| memberships.first())
+                    .map(|(m, o)| (user.id, o.id, m.id));
+            }
+            let Some((uid, org_id, member_id)) = chosen else {
                 return Err(SjglError::Internal("无法确定当前组织成员".into()));
             };
             st.org_id = Some(org_id);
-            st.user_id = Some(user.id);
+            st.user_id = Some(uid);
             st.member_id = Some(member_id);
             st.backend = Some(backend);
             reload_and_send(st, bus).await?;
         }
         WorkerCmd::SwitchOrg(org_id) => {
-            if let (Some(backend), Some(user_id)) = (&st.backend, st.user_id) {
-                let memberships = backend.repos().memberships_of_user(user_id).await?;
-                if let Some((m, _)) = memberships.iter().find(|(_, o)| o.id == org_id) {
+            if let Some(backend) = &st.backend {
+                let org_members = members::Entity::find()
+                    .filter(members::Column::OrganizationId.eq(org_id))
+                    .filter(members::Column::DeletedAt.is_null())
+                    .all(backend.db())
+                    .await?;
+                let picked = st
+                    .user_id
+                    .and_then(|uid| org_members.iter().find(|m| m.user_id == uid))
+                    .or_else(|| org_members.first());
+                if let Some(m) = picked {
                     st.org_id = Some(org_id);
+                    st.user_id = Some(m.user_id);
                     st.member_id = Some(m.id);
                     st.last_preview = None;
                     reload_and_send(st, bus).await?;
@@ -638,6 +658,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                 let mut am: notes::ActiveModel = model.into();
                 am.visibility = Set(vis);
                 am.updated_at = Set(Some(Utc::now().naive_utc()));
+                am.sync_seq = Set(0);
                 am.sync_version = Set(next_ver);
                 am.update(backend.db()).await?;
             }
@@ -894,15 +915,43 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                         continue;
                     }
                     let mut am: tasks::ActiveModel = t.into();
+                    am = am.reset_all();
                     am.scheduled_start = Set(ch.new_start.map(|d| d.and_utc()));
                     am.scheduled_end = Set(ch.new_end.map(|d| d.and_utc()));
                     am.updated_at = Set(Some(Utc::now().naive_utc()));
+                    am.sync_seq = Set(0);
                     let _ = tasks::Entity::update(am).exec(backend.db()).await?;
                     applied += 1;
                 }
             }
             st.last_preview = None;
             bus.toast(ToastTone::Success, format!("已应用 {applied} 项排班变更"));
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::PairRemote { remote_url, token } => {
+            let backend = st
+                .backend
+                .as_ref()
+                .ok_or_else(|| SjglError::Internal("本地数据库尚未初始化".into()))?;
+            let paired = crate::sync_engine::pair_with_remote(
+                backend.db(),
+                backend.device_id(),
+                &remote_url,
+                &token,
+                st.org_id,
+            )
+            .await?;
+            st.user_id = Some(paired.user_id);
+            st.org_id = Some(paired.org_id);
+            st.member_id = Some(paired.member_id);
+            st.last_preview = None;
+            bus.send(AppMsg::RemoteBound {
+                org_id: paired.org_id,
+            });
+            bus.toast(
+                ToastTone::Success,
+                format!("已绑定远端账号 {} · 组织「{}」", paired.user_name, paired.org_name),
+            );
             reload_and_send(st, bus).await?;
         }
         WorkerCmd::SyncNow { remote_url, token } => {
@@ -932,21 +981,32 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
         WorkerCmd::ResolveConflict {
             conflict_id,
             resolution,
+            remote_url,
+            token,
         } => {
             let (backend, org_id, user_id, _) = require_ctx(st)?;
-            resolve_conflict_scoped(
+            let url_opt = (!remote_url.trim().is_empty()).then_some(remote_url.as_str());
+            let tok_opt = (!token.trim().is_empty()).then_some(token.as_str());
+            crate::sync_engine::resolve_conflict_remote_or_local(
                 backend.db(),
-                None,
-                conflict_id,
-                org_id,
-                resolution,
-                Some(user_id),
                 backend.device_id(),
-                None,
+                org_id,
+                user_id,
+                conflict_id,
+                resolution,
+                url_opt,
+                tok_opt,
             )
             .await?;
             bus.send(AppMsg::ConflictResolved(conflict_id));
-            bus.toast(ToastTone::Success, "冲突已裁决并写入变更日志");
+            bus.toast(
+                ToastTone::Success,
+                if url_opt.is_some() && tok_opt.is_some() {
+                    "冲突已在远端权威裁决并同步至本地"
+                } else {
+                    "冲突已在本地裁决并更新业务表"
+                },
+            );
             reload_and_send(st, bus).await?;
         }
         WorkerCmd::RunImport {
@@ -1184,7 +1244,18 @@ fn spawn_sync_task(
     let in_flight = Arc::clone(&st.sync_in_flight);
     tokio::spawn(async move {
         let _guard = ResetInFlight(in_flight);
-        match execute_sync_now(db, device_id, org_id, user_id, remote_url, token, &bus_bg).await {
+        match execute_sync_now(
+            db,
+            device_id,
+            org_id,
+            user_id,
+            remote_url,
+            token,
+            &bus_bg,
+            &worker_tx,
+        )
+        .await
+        {
             Ok(()) => {
                 let _ = worker_tx.send(WorkerCmd::RefreshSnapshot);
             }
@@ -1194,6 +1265,7 @@ fn spawn_sync_task(
                     message: format!("{prefix}{e}"),
                     ok: false,
                 });
+                let _ = worker_tx.send(WorkerCmd::RefreshSnapshot);
             }
         }
     });
@@ -1203,89 +1275,47 @@ fn spawn_sync_task(
 async fn execute_sync_now(
     db: sea_orm::DatabaseConnection,
     device_id: String,
-    org_id: Id,
-    user_id: Id,
+    mut org_id: Id,
+    mut user_id: Id,
     remote_url: String,
     token: String,
     bus: &UiBus,
+    worker_tx: &tokio::sync::mpsc::UnboundedSender<WorkerCmd>,
 ) -> SjglResult<()> {
-    let client_http = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| SjglError::Internal(format!("构造同步 HTTP 客户端失败：{e}")))?;
-    let transport: Box<HttpTransport<'_>> = Box::new(move |req: HttpRequest| {
-        let c = client_http.clone();
-        Box::pin(async move {
-            let mut builder = if req.method == "POST" {
-                c.post(&req.url).body(req.body)
-            } else {
-                c.get(&req.url)
-            };
-            for (k, v) in req.headers {
-                builder = builder.header(k, v);
-            }
-            let mut resp = builder
-                .send()
-                .await
-                .map_err(|e| SjglError::Internal(format!("HTTP 同步失败：{e}")))?;
-            let status = resp.status().as_u16();
-            let mut body = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| SjglError::Internal(format!("读取响应失败：{e}")))?
-            {
-                if body.len().saturating_add(chunk.len()) > MAX_SYNC_HTTP_BYTES {
-                    return Err(SjglError::Internal("同步响应体超过 16 MiB 上限".into()));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(HttpResponse { status, body })
-        })
-    });
-    let sync = HttpSyncClient::new(remote_url, token, transport.as_ref());
-    let cursor = sync_state::Entity::find_by_id(org_id)
+    let trimmed_url = remote_url.trim().trim_end_matches('/');
+    let already_bound = sync_state::Entity::find_by_id(org_id)
         .one(&db)
         .await?
-        .map(|s| s.last_pulled_seq)
-        .unwrap_or(0);
-    let dirty_changes = collect_dirty_changes(&db, org_id, user_id, &device_id).await?;
-    let mut pushed_count = 0usize;
-    if !dirty_changes.is_empty() {
-        let push_req = PushRequest {
-            device_id: device_id.clone(),
-            organization_id: org_id,
-            changes: dirty_changes.clone(),
-        };
-        let outcomes = sync.push(push_req).await?;
-        for (ch, out) in dirty_changes.iter().zip(outcomes.iter()) {
-            if matches!(out.result, PushResult::Applied | PushResult::Merged)
-                && let Some(seq) = out.applied_seq
-            {
-                let ver = out.new_version.unwrap_or(ch.version + 1);
-                mark_entity_synced(&db, &ch.entity_type, ch.entity_id, seq, ver).await?;
-                sjgl_sync::entities::upsert_snapshot(
-                    &db,
-                    org_id,
-                    &ch.entity_type,
-                    ch.entity_id,
-                    &ch.payload_json,
-                    ver,
-                )
-                .await?;
-                pushed_count += 1;
-            }
-        }
+        .and_then(|s| s.remote_url)
+        .is_some_and(|u| u.trim_end_matches('/') == trimmed_url);
+    if !already_bound {
+        let paired = crate::sync_engine::pair_with_remote(
+            &db,
+            &device_id,
+            trimmed_url,
+            &token,
+            Some(org_id),
+        )
+        .await?;
+        org_id = paired.org_id;
+        user_id = paired.user_id;
+        bus.send(AppMsg::RemoteBound { org_id });
+        let _ = worker_tx.send(WorkerCmd::SwitchOrg(org_id));
     }
-    let pulled = sync.pull(org_id, cursor, 200, Some(user_id)).await?;
-    let count = pulled.changes.len();
-    apply_pulled(&db, org_id, &pulled, true, &device_id).await?;
+    let summary = crate::sync_engine::sync_once(
+        &db,
+        &device_id,
+        org_id,
+        user_id,
+        trimmed_url,
+        &token,
+        200,
+    )
+    .await?;
     bus.send(AppMsg::SyncFinished {
         message: format!(
-            "同步完成：推送 {pushed_count} 条，拉取 {count} 条变更，游标 {}",
-            pulled.next_seq
+            "同步完成：推送 {}，自动合并 {}，冲突 {}，拉取 {}，游标 {}",
+            summary.pushed, summary.merged, summary.conflicts, summary.pulled, summary.next_seq
         ),
         ok: true,
     });
@@ -1493,20 +1523,28 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
     let (backend, org_id, user_id, member_id) = require_ctx(st)?;
     let db = backend.db();
 
-    let memberships = backend.repos().memberships_of_user(user_id).await?;
-    let orgs: Vec<OrgVm> = memberships
-        .iter()
-        .map(|(_, o)| OrgVm {
-            id: o.id,
-            name: o.name.clone(),
-            currency: o.currency.clone(),
-            allow_multiple_running_timers: o.allow_multiple_running_timers,
-            allow_overlapping_entries: o.allow_overlapping_entries,
-            default_daily_capacity_minutes: o.default_daily_capacity_minutes,
-            workday_start: o.workday_start.clone(),
-            workday_end: o.workday_end.clone(),
-        })
-        .collect();
+    let all_users = users::Entity::find()
+        .filter(users::Column::IsPlaceholder.eq(false))
+        .all(db)
+        .await?;
+    let mut seen_org_ids = std::collections::HashSet::new();
+    let mut orgs: Vec<OrgVm> = Vec::new();
+    for u in &all_users {
+        for (_, o) in backend.repos().memberships_of_user(u.id).await? {
+            if seen_org_ids.insert(o.id) {
+                orgs.push(OrgVm {
+                    id: o.id,
+                    name: o.name,
+                    currency: o.currency,
+                    allow_multiple_running_timers: o.allow_multiple_running_timers,
+                    allow_overlapping_entries: o.allow_overlapping_entries,
+                    default_daily_capacity_minutes: o.default_daily_capacity_minutes,
+                    workday_start: o.workday_start,
+                    workday_end: o.workday_end,
+                });
+            }
+        }
+    }
     let active_org = orgs.iter().find(|o| o.id == org_id);
     let daily_cap = active_org
         .map(|o| o.default_daily_capacity_minutes)
@@ -2110,275 +2148,5 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
         daily_capacity_mins: daily_cap,
         note_ref_counts: BTreeMap::new(),
     })));
-    Ok(())
-}
-
-async fn collect_dirty_changes(
-    db: &sea_orm::DatabaseConnection,
-    org_id: Id,
-    actor_user_id: Id,
-    device_id: &str,
-) -> SjglResult<Vec<ChangeRecord>> {
-    let mut changes = Vec::new();
-    let now = Utc::now();
-
-    // 1. projects
-    let dirty_projects = projects::Entity::find()
-        .filter(projects::Column::OrganizationId.eq(org_id))
-        .filter(projects::Column::SyncSeq.eq(0))
-        .all(db)
-        .await?;
-    for p in dirty_projects {
-        let base_ver = load_snapshot(db, org_id, p.id)
-            .await?
-            .map(|s| s.sync_version)
-            .unwrap_or(0);
-        if p.deleted_at.is_some() && base_ver == 0 {
-            continue;
-        }
-        let (op, payload) = if let Some(del) = p.deleted_at {
-            (
-                SyncOp::Delete,
-                serde_json::json!({ "deleted": true, "deleted_at": del.and_utc().to_rfc3339() }),
-            )
-        } else {
-            let v = serde_json::json!({
-                "name": p.name,
-                "color": p.color,
-                "is_billable": p.is_billable,
-                "is_public": p.is_public,
-                "client_id": p.client_id,
-                "estimated_time": p.estimated_time,
-            });
-            stage_local_edit(db, org_id, "project", p.id, &v).await?;
-            (SyncOp::Upsert, v)
-        };
-        changes.push(ChangeRecord {
-            seq: 0,
-            organization_id: org_id,
-            entity_type: "project".into(),
-            entity_id: p.id,
-            op,
-            version: base_ver,
-            changed_at: now,
-            device_id: device_id.into(),
-            actor_user_id: Some(actor_user_id),
-            payload_json: payload,
-        });
-    }
-
-    // 2. tasks
-    let dirty_tasks = tasks::Entity::find()
-        .filter(tasks::Column::OrganizationId.eq(org_id))
-        .filter(tasks::Column::SyncSeq.eq(0))
-        .all(db)
-        .await?;
-    for t in dirty_tasks {
-        let base_ver = load_snapshot(db, org_id, t.id)
-            .await?
-            .map(|s| s.sync_version)
-            .unwrap_or(0);
-        if t.deleted_at.is_some() && base_ver == 0 {
-            continue;
-        }
-        let (op, payload) = if let Some(del) = t.deleted_at {
-            (
-                SyncOp::Delete,
-                serde_json::json!({ "deleted": true, "deleted_at": del.and_utc().to_rfc3339() }),
-            )
-        } else {
-            let v = serde_json::json!({
-                "name": t.name,
-                "project_id": t.project_id,
-                "status": t.status,
-                "priority": t.priority,
-                "estimate_minutes": t.estimate_minutes,
-                "remaining_minutes": t.remaining_minutes,
-                "due_at": t.due_at.map(|d| d.to_rfc3339()),
-                "scheduled_start": t.scheduled_start.map(|d| d.to_rfc3339()),
-                "scheduled_end": t.scheduled_end.map(|d| d.to_rfc3339()),
-                "schedule_pinned": t.schedule_pinned,
-                "assignee_id": t.assignee_id,
-                "parent_id": t.parent_id,
-            });
-            stage_local_edit(db, org_id, "task", t.id, &v).await?;
-            (SyncOp::Upsert, v)
-        };
-        changes.push(ChangeRecord {
-            seq: 0,
-            organization_id: org_id,
-            entity_type: "task".into(),
-            entity_id: t.id,
-            op,
-            version: base_ver,
-            changed_at: now,
-            device_id: device_id.into(),
-            actor_user_id: Some(actor_user_id),
-            payload_json: payload,
-        });
-    }
-
-    // 3. time_entries
-    let dirty_entries = time_entries::Entity::find()
-        .filter(time_entries::Column::OrganizationId.eq(org_id))
-        .filter(time_entries::Column::SyncSeq.eq(0))
-        .all(db)
-        .await?;
-    for e in dirty_entries {
-        let base_ver = load_snapshot(db, org_id, e.id)
-            .await?
-            .map(|s| s.sync_version)
-            .unwrap_or(0);
-        if e.deleted_at.is_some() && base_ver == 0 {
-            continue;
-        }
-        let (op, payload) = if let Some(del) = e.deleted_at {
-            (
-                SyncOp::Delete,
-                serde_json::json!({
-                    "deleted": true,
-                    "deleted_at": del.and_utc().to_rfc3339(),
-                    "user_id": e.user_id,
-                    "member_id": e.member_id,
-                }),
-            )
-        } else {
-            let v = serde_json::json!({
-                "description": e.description,
-                "start": e.start.and_utc().to_rfc3339(),
-                "end": e.end_.map(|d| d.and_utc().to_rfc3339()),
-                "billable": e.billable,
-                "type": e.type_,
-                "tags": e.tags,
-                "user_id": e.user_id,
-                "member_id": e.member_id,
-                "project_id": e.project_id,
-                "client_id": e.client_id,
-                "task_id": e.task_id,
-            });
-            stage_local_edit(db, org_id, "time_entry", e.id, &v).await?;
-            (SyncOp::Upsert, v)
-        };
-        changes.push(ChangeRecord {
-            seq: 0,
-            organization_id: org_id,
-            entity_type: "time_entry".into(),
-            entity_id: e.id,
-            op,
-            version: base_ver,
-            changed_at: now,
-            device_id: device_id.into(),
-            actor_user_id: Some(actor_user_id),
-            payload_json: payload,
-        });
-    }
-
-    // 4. notes (private notes only pushed by their author)
-    let dirty_notes = notes::Entity::find()
-        .filter(notes::Column::OrganizationId.eq(org_id))
-        .filter(notes::Column::SyncSeq.eq(0))
-        .all(db)
-        .await?;
-    for n in dirty_notes {
-        if n.visibility == "private" && n.author_id != actor_user_id {
-            continue;
-        }
-        let base_ver = load_snapshot(db, org_id, n.id)
-            .await?
-            .map(|s| s.sync_version)
-            .unwrap_or(0);
-        if n.deleted_at.is_some() && base_ver == 0 {
-            continue;
-        }
-        let (op, payload) = if let Some(del) = n.deleted_at {
-            (
-                SyncOp::Delete,
-                serde_json::json!({
-                    "deleted": true,
-                    "deleted_at": del.and_utc().to_rfc3339(),
-                    "visibility": n.visibility,
-                    "author_id": n.author_id,
-                }),
-            )
-        } else {
-            let v = serde_json::json!({
-                "title": n.title,
-                "body": n.body,
-                "visibility": n.visibility,
-                "author_id": n.author_id,
-                "format": n.format,
-                "project_id": n.project_id,
-                "task_id": n.task_id,
-                "time_entry_id": n.time_entry_id,
-                "parent_note_id": n.parent_note_id,
-                "auto_extract_tasks": n.auto_extract_tasks,
-                "tags": n.tags,
-            });
-            stage_local_edit(db, org_id, "note", n.id, &v).await?;
-            (SyncOp::Upsert, v)
-        };
-        changes.push(ChangeRecord {
-            seq: 0,
-            organization_id: org_id,
-            entity_type: "note".into(),
-            entity_id: n.id,
-            op,
-            version: base_ver,
-            changed_at: now,
-            device_id: device_id.into(),
-            actor_user_id: Some(actor_user_id),
-            payload_json: payload,
-        });
-    }
-
-    Ok(changes)
-}
-
-async fn mark_entity_synced(
-    db: &sea_orm::DatabaseConnection,
-    entity_type: &str,
-    entity_id: Id,
-    new_seq: i64,
-    new_version: i64,
-) -> SjglResult<()> {
-    match entity_type {
-        "project" => {
-            if let Some(m) = projects::Entity::find_by_id(entity_id).one(db).await? {
-                let mut am: projects::ActiveModel = m.into();
-                am = am.reset_all();
-                am.sync_seq = Set(new_seq);
-                am.sync_version = Set(new_version);
-                am.update(db).await?;
-            }
-        }
-        "task" => {
-            if let Some(m) = tasks::Entity::find_by_id(entity_id).one(db).await? {
-                let mut am: tasks::ActiveModel = m.into();
-                am = am.reset_all();
-                am.sync_seq = Set(new_seq);
-                am.sync_version = Set(new_version);
-                am.update(db).await?;
-            }
-        }
-        "time_entry" => {
-            if let Some(m) = time_entries::Entity::find_by_id(entity_id).one(db).await? {
-                let mut am: time_entries::ActiveModel = m.into();
-                am = am.reset_all();
-                am.sync_seq = Set(new_seq);
-                am.sync_version = Set(new_version);
-                am.update(db).await?;
-            }
-        }
-        "note" => {
-            if let Some(m) = notes::Entity::find_by_id(entity_id).one(db).await? {
-                let mut am: notes::ActiveModel = m.into();
-                am = am.reset_all();
-                am.sync_seq = Set(new_seq);
-                am.sync_version = Set(new_version);
-                am.update(db).await?;
-            }
-        }
-        _ => {}
-    }
     Ok(())
 }

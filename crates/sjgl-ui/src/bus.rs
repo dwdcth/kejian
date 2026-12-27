@@ -120,6 +120,10 @@ pub enum WorkerCmd {
     },
     PreviewSchedule,
     ApplySchedule,
+    PairRemote {
+        remote_url: String,
+        token: String,
+    },
     SyncNow {
         remote_url: String,
         token: String,
@@ -133,6 +137,8 @@ pub enum WorkerCmd {
     ResolveConflict {
         conflict_id: Id,
         resolution: Resolution,
+        remote_url: String,
+        token: String,
     },
     RunImport {
         kind: ImportKind,
@@ -175,6 +181,7 @@ pub enum AppMsg {
     ImportFinished(ImportSummary),
     ExportFinished { path: String, summary: String },
     SyncFinished { message: String, ok: bool },
+    RemoteBound { org_id: Id },
     ConflictResolved(Id),
     NoteSaved { note_id: Id, new_body: String, created_count: usize },
     NoteCreated { note_id: Id, is_folder: bool },

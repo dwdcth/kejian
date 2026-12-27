@@ -12,6 +12,7 @@ pub mod icon;
 pub mod notify;
 pub mod rich_canvas;
 pub mod state;
+pub mod sync_engine;
 pub mod theme;
 pub mod tray;
 pub mod views;
