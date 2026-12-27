@@ -92,6 +92,7 @@ pub enum CanvasAction {
     CopyText {
         text: String,
     },
+    RequestPaste,
     DocumentEdited,
 }
 
@@ -103,6 +104,7 @@ pub struct NoteCanvasState {
     pub dirty: bool,
     pub read_only: bool,
     pub open_block_menu: Option<BlockId>,
+    open_block_menu_pos: Option<(f32, f32)>,
     pub slash_selected_idx: usize,
     pub selected_image: Option<BlockId>,
 
@@ -780,6 +782,7 @@ impl NoteCanvasState {
             dirty: false,
             read_only: false,
             open_block_menu: None,
+            open_block_menu_pos: None,
             slash_selected_idx: 0,
             selected_image: None,
             last_synced_md: body.to_string(),
@@ -854,6 +857,7 @@ impl NoteCanvasState {
         self.dirty = false;
         self.last_synced_md = body.to_string();
         self.open_block_menu = None;
+        self.open_block_menu_pos = None;
         self.slash_selected_idx = 0;
         self.selected_image = None;
         self.hovered_image = None;
@@ -937,6 +941,9 @@ impl NoteCanvasState {
         self.hovered_img_bar_idx.hash(&mut h);
         self.hovered_widget_key.hash(&mut h);
         self.open_block_menu.hash(&mut h);
+        self.open_block_menu_pos
+            .map(|(x, y)| (x.round() as i32, y.round() as i32))
+            .hash(&mut h);
         self.selected_image.hash(&mut h);
         self.slash_selected_idx.hash(&mut h);
         self.slash_scroll_top.hash(&mut h);
@@ -1041,6 +1048,7 @@ impl NoteCanvasState {
 
     pub fn dismiss_popovers(&mut self) {
         if self.open_block_menu.take().is_some() {
+            self.open_block_menu_pos = None;
             self.invalidate_layout();
         }
         if let Some((bid, slash_at, _)) = self.session.slash_query() {
@@ -1184,6 +1192,32 @@ impl NoteCanvasState {
     pub fn slash_overlay_item_rect(&self, idx: usize) -> Option<Rect> {
         let g = self.compute_slash_overlay(self.last_canvas_w)?;
         g.items.into_iter().find(|it| it.abs_idx == idx).map(|it| it.rect)
+    }
+
+    pub fn paste_plain_text(&mut self, text: &str) {
+        if self.read_only || text.is_empty() {
+            return;
+        }
+        self.desired_x = None;
+        self.session.paste_text(text);
+        self.dirty = true;
+        self.slash_selected_idx = 0;
+        self.invalidate_layout();
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn block_menu_card(&self) -> Option<Rect> {
+        self.compute_block_menu_overlay(self.last_canvas_w)
+            .map(|g| g.card)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn block_menu_button_rect(&self, label: &str) -> Option<Rect> {
+        let g = self.compute_block_menu_overlay(self.last_canvas_w)?;
+        g.buttons
+            .into_iter()
+            .find(|b| b.label == label)
+            .map(|b| b.rect)
     }
 
     pub fn insert_uploaded_image(&mut self, url: &str, caption: Option<&str>) {
@@ -1509,18 +1543,29 @@ impl NoteCanvasState {
             self.session.select_word_at(pos);
         }
 
-        // 3. 右键打开块菜单
+        // 3. 右键打开块快捷菜单（精准锚定在鼠标指针处）
         if !self.read_only
             && resp.secondary_clicked()
             && let Some((px, py)) = local_ptr
-            && let Some(bid) = self
-                .layout_cache
-                .as_ref()
-                .and_then(|l| l.hit_block_at(px, py))
-                .map(|b| b.block_id)
         {
-            self.open_block_menu = Some(bid);
-            actions.push(CanvasAction::OpenBlockMenu { block_id: bid });
+            let hit_info = self.layout_cache.as_ref().and_then(|l| {
+                let pos = l.hit_pos(px, py);
+                let bid = l
+                    .hit_block_at(px, py)
+                    .map(|b| b.block_id)
+                    .or_else(|| pos.map(|p| p.block));
+                bid.map(|b| (b, pos))
+            });
+            if let Some((bid, pos_opt)) = hit_info {
+                if !self.has_text_selection()
+                    && let Some(pos) = pos_opt
+                {
+                    self.session.set_caret(pos);
+                }
+                self.open_block_menu = Some(bid);
+                self.open_block_menu_pos = Some((px, py));
+                actions.push(CanvasAction::OpenBlockMenu { block_id: bid });
+            }
         }
 
         // 4. IME 输入、预编辑与图片粘贴（阅读模式下禁用变更）
@@ -1787,6 +1832,61 @@ impl NoteCanvasState {
                     BlockMenuAction::SetCallout(bid, ty) => {
                         self.session.set_callout_type(bid, ty)
                     }
+                    BlockMenuAction::CopySelection => {
+                        let txt = self
+                            .session
+                            .copy_selection()
+                            .or_else(|| {
+                                self.session
+                                    .core()
+                                    .block(self.session.current_block_id())
+                                    .map(|b| b.text.plain_text())
+                            })
+                            .unwrap_or_default();
+                        actions.push(CanvasAction::CopyText { text: txt });
+                        false
+                    }
+                    BlockMenuAction::CutSelection => {
+                        if let Some(txt) = self.session.cut_selection() {
+                            actions.push(CanvasAction::CopyText { text: txt });
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    BlockMenuAction::PasteText => {
+                        actions.push(CanvasAction::RequestPaste);
+                        false
+                    }
+                    BlockMenuAction::ClearMarks => {
+                        self.session.clear_inline_marks();
+                        true
+                    }
+                    BlockMenuAction::QuickInsertTodo => {
+                        self.session.turn_current_into(RichBlockKind::Todo);
+                        true
+                    }
+                    BlockMenuAction::QuickInsertColumns => {
+                        if !self.session.add_column_in_active_grid(true) {
+                            self.session.insert_columns(2);
+                        }
+                        true
+                    }
+                    BlockMenuAction::QuickInsertEquation => {
+                        if let Some(pos) =
+                            self.session.insert_display_equation(r"\sum_{i=1}^n x_i^2")
+                        {
+                            let source = self.session.equation_at(pos).unwrap_or_default();
+                            actions.push(CanvasAction::EditEquation { pos, source });
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    BlockMenuAction::QuickInsertDatabase => {
+                        self.session.insert_database("项目数据库", false);
+                        true
+                    }
                     BlockMenuAction::CopyBlockText(bid) => {
                         let txt = self
                             .session
@@ -1815,6 +1915,7 @@ impl NoteCanvasState {
                     }
                 };
                 self.open_block_menu = None;
+                self.open_block_menu_pos = None;
                 self.hovered_block_menu_idx = None;
                 self.invalidate_layout();
                 if mutated {
@@ -1827,6 +1928,7 @@ impl NoteCanvasState {
                 return;
             }
             self.open_block_menu = None;
+            self.open_block_menu_pos = None;
         }
 
         if let Some(ibar) = self.compute_image_toolbar_overlay(self.last_canvas_w) {
@@ -2183,8 +2285,10 @@ impl NoteCanvasState {
                     });
                 } else if self.open_block_menu == Some(block_id) {
                     self.open_block_menu = None;
+                    self.open_block_menu_pos = None;
                 } else {
                     self.open_block_menu = Some(block_id);
+                    self.open_block_menu_pos = None;
                     actions.push(CanvasAction::OpenBlockMenu { block_id });
                 }
             }
@@ -2455,6 +2559,7 @@ impl NoteCanvasState {
         {
             ui.take_key(Key::Escape);
             self.open_block_menu = None;
+            self.open_block_menu_pos = None;
             consumed_escape = true;
         }
         if !consumed_escape && self.selected_image.is_some() && ui.key_pressed_on(resp, Key::Escape)
@@ -4016,6 +4121,14 @@ struct SlashOverlayGeom {
 
 #[derive(Clone)]
 enum BlockMenuAction {
+    CopySelection,
+    CutSelection,
+    PasteText,
+    ClearMarks,
+    QuickInsertTodo,
+    QuickInsertColumns,
+    QuickInsertEquation,
+    QuickInsertDatabase,
     Turn(BlockId, RichBlockKind),
     FoldToggle(BlockId),
     SetBg(BlockId, Option<&'static str>),
@@ -4555,15 +4668,17 @@ impl NoteCanvasState {
         let in_container = self.session.in_container_or_code();
         let extra_rows = usize::from(in_grid) + usize::from(in_container);
 
-        let menu_w = 216.0;
+        let menu_w = 224.0;
         let pad = 6.0;
-        let grid_h = 26.0;
+        let grid_h = 24.0;
         let swatch_h = 22.0;
-        let row_h = 26.0;
-        let div_gap = 9.0;
-        let extra_ctx_h = if is_code || is_callout { grid_h + 6.0 } else { 0.0 };
+        let row_h = 25.0;
+        let div_gap = 7.0;
+        let extra_ctx_h = if is_code || is_callout { grid_h + 5.0 } else { 0.0 };
         let align_row_h = grid_h + 2.0;
+        let quick_rows_h = grid_h * 2.0 + 4.0 + div_gap;
         let menu_h = pad * 2.0
+            + quick_rows_h
             + grid_h * 2.0
             + 4.0
             + div_gap
@@ -4578,12 +4693,59 @@ impl NoteCanvasState {
 
         let (vis_top, vis_bottom) = self.visible_viewport;
         let max_x = (canvas_w - menu_w - 12.0).max(GUTTER_W);
-        let x = (gutter.x + gutter.w + 6.0).clamp(GUTTER_W, max_x);
-        let y = place_vertical_float(gutter.y, gutter.y + gutter.h, menu_h, vis_top, vis_bottom, false);
+        let (x, y) = if let Some((rx, ry)) = self.open_block_menu_pos {
+            (
+                rx.clamp(GUTTER_W, max_x),
+                place_vertical_float(ry, ry + 4.0, menu_h, vis_top, vis_bottom, false),
+            )
+        } else {
+            (
+                (gutter.x + gutter.w + 6.0).clamp(GUTTER_W, max_x),
+                place_vertical_float(gutter.y, gutter.y + gutter.h, menu_h, vis_top, vis_bottom, false),
+            )
+        };
         let card = Rect::new(x, y, menu_w, menu_h);
 
-        let mut buttons = Vec::with_capacity(24);
+        let mut buttons = Vec::with_capacity(34);
         let mut cy = y + pad;
+        let q4_w = (menu_w - pad * 2.0 - 9.0) / 4.0;
+        let clip_ops: [(&'static str, BlockMenuAction); 4] = [
+            ("复制", BlockMenuAction::CopySelection),
+            ("剪切", BlockMenuAction::CutSelection),
+            ("粘贴", BlockMenuAction::PasteText),
+            ("清格式", BlockMenuAction::ClearMarks),
+        ];
+        for (i, (label, action)) in clip_ops.into_iter().enumerate() {
+            buttons.push(BlockMenuButton {
+                rect: Rect::new(x + pad + i as f32 * (q4_w + 3.0), cy, q4_w, grid_h),
+                label,
+                action,
+                is_grid: true,
+                is_danger: false,
+                swatch_bg: None,
+            });
+        }
+        cy += grid_h + 4.0;
+        let quick_ops: [(&'static str, BlockMenuAction); 4] = [
+            ("+待办", BlockMenuAction::QuickInsertTodo),
+            ("+多栏", BlockMenuAction::QuickInsertColumns),
+            ("+公式", BlockMenuAction::QuickInsertEquation),
+            ("+数据表", BlockMenuAction::QuickInsertDatabase),
+        ];
+        for (i, (label, action)) in quick_ops.into_iter().enumerate() {
+            buttons.push(BlockMenuButton {
+                rect: Rect::new(x + pad + i as f32 * (q4_w + 3.0), cy, q4_w, grid_h),
+                label,
+                action,
+                is_grid: true,
+                is_danger: false,
+                swatch_bg: None,
+            });
+        }
+        cy += grid_h;
+        let div0 = cy + 3.5;
+        cy += div_gap;
+
         let cell_w = (menu_w - pad * 2.0 - 8.0) / 3.0;
         let turns: [(&'static str, RichBlockKind); 6] = [
             ("正文", RichBlockKind::Paragraph),
@@ -4760,7 +4922,7 @@ impl NoteCanvasState {
 
         Some(BlockMenuGeom {
             card,
-            dividers_y: vec![div1, div2, div3],
+            dividers_y: vec![div0, div1, div2, div3],
             buttons,
         })
     }

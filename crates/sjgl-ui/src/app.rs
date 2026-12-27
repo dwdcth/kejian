@@ -35,6 +35,13 @@ use crate::worker;
 const DEFAULT_WIN: (f32, f32) = (1280.0, 800.0);
 const MIN_WIN: (f32, f32) = (980.0, 640.0);
 
+/// 笔记标题内联双击重命名触发来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteRenameSource {
+    Tab,
+    Breadcrumb,
+}
+
 /// 笔记界面按修订号/指纹缓存的派生视图数据，避免 60fps 帧循环重复扫描文档与计算 LCS diff。
 #[derive(Default)]
 pub struct NoteUiCache {
@@ -132,6 +139,12 @@ pub struct SjglApp {
     pub note_ui_cache: NoteUiCache,
     pub note_tree_inline_op: Option<crate::state::NoteTreeInlineOp>,
     pub note_tree_inline_draft: String,
+    pub note_tree_inline_focus_req: bool,
+    pub renaming_note_inline: Option<(sjgl_core::Id, NoteRenameSource)>,
+    pub renaming_note_draft: String,
+    pub renaming_note_focus_req: bool,
+    pub context_menu_was_open: bool,
+    pub context_menu_open_this_frame: bool,
     pending_image_insert: bool,
     pub ai_input_draft: String,
     pub selected_task_id: Option<sjgl_core::Id>,
@@ -274,6 +287,12 @@ impl SjglApp {
             note_ui_cache: NoteUiCache::default(),
             note_tree_inline_op: None,
             note_tree_inline_draft: String::new(),
+            note_tree_inline_focus_req: false,
+            renaming_note_inline: None,
+            renaming_note_draft: String::new(),
+            renaming_note_focus_req: false,
+            context_menu_was_open: false,
+            context_menu_open_this_frame: false,
             pending_image_insert: false,
             ai_input_draft: String::new(),
             selected_task_id: first_task_id,
@@ -596,6 +615,13 @@ impl SjglApp {
         self.editing_db_cell = None;
         self.inspecting_db_block = None;
         self.show_page_style_picker = false;
+        if self
+            .renaming_note_inline
+            .is_some_and(|(rid, _)| rid != note_id)
+        {
+            self.renaming_note_inline = None;
+            self.renaming_note_draft.clear();
+        }
     }
 
     pub fn can_nav_back(&self) -> bool {
@@ -949,6 +975,9 @@ impl SjglApp {
                 },
             );
             self.selected_note_id = Some(id);
+            if !self.open_note_tabs.contains(&id) {
+                self.open_note_tabs.push(id);
+            }
             self.selected_folder_id = parent_note_id;
             self.note_body_draft = md;
             self.source_split_dirty = false;
@@ -1007,6 +1036,80 @@ impl SjglApp {
         }
     }
 
+    pub fn start_inline_rename(
+        &mut self,
+        note_id: sjgl_core::Id,
+        source: NoteRenameSource,
+        current_title: &str,
+    ) {
+        self.renaming_note_inline = Some((note_id, source));
+        self.renaming_note_draft = current_title.to_string();
+        self.renaming_note_focus_req = true;
+    }
+
+    pub fn close_other_note_tabs(&mut self, keep_id: sjgl_core::Id) {
+        if !self.open_note_tabs.contains(&keep_id) {
+            return;
+        }
+        self.open_note_tabs.retain(|&id| id == keep_id);
+        if self.selected_note_id != Some(keep_id) {
+            self.select_note(keep_id);
+        }
+    }
+
+    pub fn close_right_note_tabs(&mut self, pivot_id: sjgl_core::Id) {
+        let Some(pos) = self.open_note_tabs.iter().position(|&id| id == pivot_id) else {
+            return;
+        };
+        self.open_note_tabs.truncate(pos + 1);
+        if self
+            .selected_note_id
+            .is_some_and(|sid| !self.open_note_tabs.contains(&sid))
+        {
+            self.select_note(pivot_id);
+        }
+    }
+
+    pub fn duplicate_note(&mut self, note_id: sjgl_core::Id) {
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::DuplicateNote { note_id });
+            return;
+        }
+        let Some(src) = self
+            .snap
+            .notes
+            .iter()
+            .find(|n| n.id == note_id && !n.is_folder)
+            .cloned()
+        else {
+            return;
+        };
+        let new_id = uuid::Uuid::new_v4();
+        let copy_title = format!("{} 副本", src.title);
+        let mut cloned = src;
+        cloned.id = new_id;
+        cloned.title = copy_title.clone();
+        cloned.pinned = false;
+        cloned.updated_label = "刚刚".into();
+        cloned.revisions.clear();
+        self.snap.notes.insert(0, cloned);
+        self.note_ui_cache.wl_fingerprint = 0;
+        self.select_note(new_id);
+        self.push_toast(ToastTone::Success, format!("已复制笔记副本：{copy_title}"));
+    }
+
+    pub fn expand_all_note_folders(&mut self, expand: bool) {
+        if expand {
+            for n in &self.snap.notes {
+                if n.is_folder {
+                    self.expanded_note_folders.insert(n.id);
+                }
+            }
+        } else {
+            self.expanded_note_folders.clear();
+        }
+    }
+
     pub fn rename_note_or_folder(&mut self, note_id: sjgl_core::Id, title: &str) {
         let title = title.trim();
         if title.is_empty() {
@@ -1015,6 +1118,7 @@ impl SjglApp {
         if let Some(n) = self.snap.notes.iter_mut().find(|x| x.id == note_id) {
             n.title = title.to_string();
         }
+        self.note_ui_cache.wl_fingerprint = 0;
         if self.worker_tx.is_some() {
             self.send_cmd(WorkerCmd::RenameNote {
                 note_id,
@@ -1986,6 +2090,8 @@ impl App for SjglApp {
 
         // 绘制弹窗前捕获是否有弹窗打开，防止 Esc 顺带隐藏主窗！
         let modal_was_open = views::modals::any_open(ui);
+        self.context_menu_was_open = self.context_menu_open_this_frame;
+        self.context_menu_open_this_frame = false;
 
         let t = ui.theme();
         let bg = t.background;
@@ -2105,6 +2211,13 @@ impl App for SjglApp {
         if esc_pressed
             && !modal_was_open
             && !modal_is_open
+            && self.renaming_note_inline.is_some()
+        {
+            self.renaming_note_inline = None;
+            self.renaming_note_draft.clear();
+        } else if esc_pressed
+            && !modal_was_open
+            && !modal_is_open
             && self.note_tree_inline_op.is_some()
         {
             self.note_tree_inline_op = None;
@@ -2136,6 +2249,8 @@ impl App for SjglApp {
         } else if esc_pressed && !modal_was_open && !modal_is_open && self.note_focus_mode {
             self.toggle_note_focus_mode();
         } else if should_escape_hide_window(modal_was_open, modal_is_open, esc_pressed)
+            && !self.context_menu_was_open
+            && !self.context_menu_open_this_frame
             && !self.headless_demo
             && self.settings.close_to_tray
             && self.tray.is_some()
@@ -2465,4 +2580,60 @@ pub fn link_first_mention(body: &str, target_title: &str) -> Option<String> {
         out.push(line.to_string());
     }
     changed.then(|| out.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NoteRenameSource, SjglApp};
+    use crate::config::UiSettings;
+
+    #[test]
+    fn inline_rename_duplicate_tabs_and_expand_folders_work() {
+        let mut app = SjglApp::new(UiSettings::default(), None);
+        let first_id = app.selected_note_id.expect("initial note");
+
+        // 1. 双击开始内联重命名 + 重命名提交 + 清空状态
+        app.start_inline_rename(first_id, NoteRenameSource::Tab, "旧标题");
+        assert_eq!(app.renaming_note_inline, Some((first_id, NoteRenameSource::Tab)));
+        assert!(app.renaming_note_focus_req);
+        app.rename_note_or_folder(first_id, "重命名后的标题");
+        let renamed_title = app
+            .snap
+            .notes
+            .iter()
+            .find(|n| n.id == first_id)
+            .map(|n| n.title.clone())
+            .expect("note exists");
+        assert_eq!(renamed_title, "重命名后的标题");
+
+        // 2. 复制副本并打开页签
+        app.duplicate_note(first_id);
+        let copy_id = app.selected_note_id.expect("copy selected");
+        assert_ne!(copy_id, first_id);
+        assert!(app
+            .snap
+            .notes
+            .iter()
+            .any(|n| n.id == copy_id && n.title == "重命名后的标题 副本"));
+
+        // 3. 再新建一篇，测试关闭右侧页签与关闭其他页签
+        app.create_note_in_folder(None);
+        let third_id = app.selected_note_id.expect("third note");
+        assert!(app.open_note_tabs.len() >= 3);
+        app.close_right_note_tabs(copy_id);
+        assert!(!app.open_note_tabs.contains(&third_id));
+        assert_eq!(app.selected_note_id, Some(copy_id));
+
+        app.close_other_note_tabs(first_id);
+        assert_eq!(app.open_note_tabs, vec![first_id]);
+        assert_eq!(app.selected_note_id, Some(first_id));
+
+        // 4. 全部折叠 / 全部展开文件夹
+        let folder_count = app.snap.notes.iter().filter(|n| n.is_folder).count();
+        assert!(folder_count > 0);
+        app.expand_all_note_folders(false);
+        assert!(app.expanded_note_folders.is_empty());
+        app.expand_all_note_folders(true);
+        assert_eq!(app.expanded_note_folders.len(), folder_count);
+    }
 }

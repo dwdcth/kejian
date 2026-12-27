@@ -108,6 +108,15 @@ pub fn render_left_sidebar(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let mut delete_target: Option<sjgl_core::Id> = None;
     let mut move_target: Option<(sjgl_core::Id, Option<sjgl_core::Id>)> = None;
     let mut click_tag: Option<String> = None;
+    let mut new_note_in: Option<sjgl_core::Id> = None;
+    let mut new_subfolder_in: Option<sjgl_core::Id> = None;
+    let mut duplicate_id: Option<sjgl_core::Id> = None;
+    let mut copy_wikilink: Option<String> = None;
+    let mut toggle_pin_id: Option<(sjgl_core::Id, bool)> = None;
+    let mut toggle_vis_id: Option<(sjgl_core::Id, String)> = None;
+    let mut timer_note_id: Option<sjgl_core::Id> = None;
+    let mut expand_all_opt: Option<bool> = None;
+    let mut ctx_menu_active = false;
 
     ui.container(Style::column().w(248).h_fill().bg(surface))
         .children(|ui| {
@@ -176,12 +185,17 @@ pub fn render_left_sidebar(app: &mut SjglApp, ui: &mut Ui<'_>) {
                     };
                     ui.container(inner_card_style(&t).p(6).gap(6))
                         .children(|ui| {
-                            let inp = ui
+                            let inp_resp = ui
                                 .text_input(&mut app.note_tree_inline_draft)
                                 .placeholder(placeholder)
                                 .small()
-                                .w_fill();
-                            if inp.submitted() {
+                                .w_fill()
+                                .response();
+                            if app.note_tree_inline_focus_req {
+                                ui.focus(&inp_resp);
+                                app.note_tree_inline_focus_req = false;
+                            }
+                            if inp_resp.submitted() {
                                 submit_inline = true;
                             }
                             ui.row()
@@ -223,6 +237,27 @@ pub fn render_left_sidebar(app: &mut SjglApp, ui: &mut Ui<'_>) {
                 if root_resp.clicked() {
                     click_root = true;
                 }
+                ui.context_menu(&root_resp).children(|ui| {
+                    ctx_menu_active = true;
+                    if ui.menu_item("新建笔记").clicked() {
+                        click_root = true;
+                        click_new_note = true;
+                    }
+                    if ui.menu_item("新建文件夹").clicked() {
+                        click_root = true;
+                        start_new_folder = true;
+                    }
+                    if ui.menu_item("打开今日日记").clicked() {
+                        click_daily = true;
+                    }
+                    ui.menu_separator();
+                    if ui.menu_item("展开全部文件夹").clicked() {
+                        expand_all_opt = Some(true);
+                    }
+                    if ui.menu_item("折叠全部文件夹").clicked() {
+                        expand_all_opt = Some(false);
+                    }
+                });
             });
 
             divider_h(ui, border);
@@ -319,13 +354,96 @@ pub fn render_left_sidebar(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                             }
                                         });
 
-                                    if resp.clicked() {
+                                    if resp.double_clicked() {
+                                        start_rename = Some((row.id, title.clone()));
+                                    } else if resp.clicked() {
                                         if row.is_folder {
                                             toggle_folder = Some(row.id);
                                         } else {
                                             select_note_id = Some(row.id);
                                         }
                                     }
+                                    let row_parent = item.parent_note_id;
+                                    let row_vis = item.visibility.clone();
+                                    let row_expanded = row.expanded;
+                                    ui.context_menu(&resp).children(|ui| {
+                                        ctx_menu_active = true;
+                                        if row.is_folder {
+                                            if ui.menu_item("在此新建笔记").clicked() {
+                                                new_note_in = Some(row.id);
+                                            }
+                                            if ui.menu_item("新建子文件夹").clicked() {
+                                                new_subfolder_in = Some(row.id);
+                                            }
+                                            if ui
+                                                .menu_item(if row_expanded { "折叠" } else { "展开" })
+                                                .clicked()
+                                            {
+                                                toggle_folder = Some(row.id);
+                                            }
+                                            ui.menu_separator();
+                                            if ui.menu_item("重命名").clicked() {
+                                                start_rename = Some((row.id, title.clone()));
+                                            }
+                                            if row_parent.is_some()
+                                                && ui.menu_item("移至根目录").clicked()
+                                            {
+                                                move_target = Some((row.id, None));
+                                            }
+                                            ui.menu_separator();
+                                            if ui.menu_item("删除文件夹").danger().clicked() {
+                                                delete_target = Some(row.id);
+                                            }
+                                        } else {
+                                            if ui.menu_item("打开笔记").clicked() {
+                                                select_note_id = Some(row.id);
+                                            }
+                                            if ui.menu_item("重命名").clicked() {
+                                                start_rename = Some((row.id, title.clone()));
+                                            }
+                                            if ui.menu_item("复制副本").clicked() {
+                                                duplicate_id = Some(row.id);
+                                            }
+                                            if ui
+                                                .menu_item(format!("复制双链 [[{title}]]"))
+                                                .clicked()
+                                            {
+                                                copy_wikilink = Some(title.clone());
+                                            }
+                                            if ui
+                                                .menu_item(if pinned { "取消置顶" } else { "置顶" })
+                                                .clicked()
+                                            {
+                                                toggle_pin_id = Some((row.id, !pinned));
+                                            }
+                                            let next_vis = if row_vis == "org" {
+                                                "private"
+                                            } else {
+                                                "org"
+                                            };
+                                            let vis_lbl = if row_vis == "org" {
+                                                "设为私密"
+                                            } else {
+                                                "设为组织可见"
+                                            };
+                                            if ui.menu_item(vis_lbl).clicked() {
+                                                toggle_vis_id =
+                                                    Some((row.id, next_vis.to_string()));
+                                            }
+                                            if ui.menu_item("为此笔记开表").clicked() {
+                                                timer_note_id = Some(row.id);
+                                            }
+                                            if row_parent.is_some()
+                                                && ui.menu_item("移至根目录").clicked()
+                                            {
+                                                move_target = Some((row.id, None));
+                                            }
+                                            ui.menu_separator();
+                                            if ui.menu_item("删除笔记").danger().clicked() {
+                                                delete_target = Some(row.id);
+                                            }
+                                        }
+                                    });
                                 });
                             }
                         }
@@ -465,11 +583,16 @@ pub fn render_left_sidebar(app: &mut SjglApp, ui: &mut Ui<'_>) {
             }
         });
 
+    app.context_menu_open_this_frame |= ctx_menu_active;
+
     if click_root {
         app.selected_folder_id = None;
     }
     if click_daily {
         app.open_or_create_daily_note();
+    }
+    if let Some(exp) = expand_all_opt {
+        app.expand_all_note_folders(exp);
     }
     if let Some(tg) = click_tag {
         if app.notes_tag_filter.as_deref() == Some(tg.as_str()) {
@@ -484,18 +607,45 @@ pub fn render_left_sidebar(app: &mut SjglApp, ui: &mut Ui<'_>) {
     if let Some(nid) = select_note_id {
         app.select_note(nid);
     }
-    if click_new_note {
+    if let Some(pid) = new_note_in {
+        app.create_note_in_folder(Some(pid));
+    } else if click_new_note {
         app.create_note_in_folder(app.selected_folder_id);
     }
-    if start_new_folder {
+    if let Some(pid) = new_subfolder_in {
+        app.note_tree_inline_op = Some(NoteTreeInlineOp::CreateFolder {
+            parent_id: Some(pid),
+        });
+        app.note_tree_inline_draft.clear();
+        app.note_tree_inline_focus_req = true;
+    } else if start_new_folder {
         app.note_tree_inline_op = Some(NoteTreeInlineOp::CreateFolder {
             parent_id: app.selected_folder_id,
         });
         app.note_tree_inline_draft.clear();
+        app.note_tree_inline_focus_req = true;
     }
     if let Some((tid, cur_title)) = start_rename {
         app.note_tree_inline_op = Some(NoteTreeInlineOp::Rename { target_id: tid });
         app.note_tree_inline_draft = cur_title;
+        app.note_tree_inline_focus_req = true;
+    }
+    if let Some(did) = duplicate_id {
+        app.duplicate_note(did);
+    }
+    if let Some(wl) = copy_wikilink {
+        app.copy_to_clipboard(&format!("[[{wl}]]"), "已复制双链引用");
+    }
+    if let Some((nid, pin)) = toggle_pin_id {
+        app.update_note_meta(nid, Some(pin), None, None);
+    }
+    if let Some((nid, vis)) = toggle_vis_id {
+        app.update_note_meta(nid, None, None, Some(vis));
+    }
+    if let Some(nid) = timer_note_id
+        && let Some(nv) = app.snap.notes.iter().find(|n| n.id == nid).cloned()
+    {
+        app.start_note_timer(&nv);
     }
     if cancel_inline {
         app.note_tree_inline_op = None;
@@ -553,6 +703,18 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     app.note_canvas.read_only = app.note_read_only;
     let mut select_tab_id: Option<sjgl_core::Id> = None;
     let mut close_tab_id: Option<sjgl_core::Id> = None;
+    let mut close_other_tabs_id: Option<sjgl_core::Id> = None;
+    let mut close_right_tabs_id: Option<sjgl_core::Id> = None;
+    let mut start_inline_rename: Option<(sjgl_core::Id, crate::app::NoteRenameSource, String)> =
+        None;
+    let mut commit_inline_rename: Option<sjgl_core::Id> = None;
+    let mut cancel_inline_rename = false;
+    let mut tab_duplicate_id: Option<sjgl_core::Id> = None;
+    let mut tab_delete_id: Option<sjgl_core::Id> = None;
+    let mut tab_copy_wl: Option<String> = None;
+    let mut tab_toggle_pin: Option<(sjgl_core::Id, bool)> = None;
+    let mut tab_timer_id: Option<sjgl_core::Id> = None;
+    let mut ctx_menu_active = false;
     let mut click_save = false;
     let mut click_timer_note = false;
     let mut click_export_md = false;
@@ -636,7 +798,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
         app.note_ui_cache.stats_key = stats_key;
     }
     let doc_stats = app.note_ui_cache.stats.clone();
-    let open_tabs: Vec<(sjgl_core::Id, String)> = app
+    let open_tabs: Vec<(sjgl_core::Id, String, bool)> = app
         .open_note_tabs
         .iter()
         .filter_map(|id| {
@@ -644,7 +806,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                 .notes
                 .iter()
                 .find(|n| n.id == *id && !n.is_folder)
-                .map(|n| (n.id, n.title.clone()))
+                .map(|n| (n.id, n.title.clone(), n.pinned))
         })
         .collect();
     let find_matches: Vec<(sjgl_notes::fdl_core::model::BlockId, usize, usize)> =
@@ -656,22 +818,103 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
         };
 
     ui.column().w_fill().gap(8).children(|ui| {
-        // 已打开文档页签栏（思源多标签页体验）
+        // 已打开文档页签栏（思源多标签页体验：单击切换 · 双击内联改名 · 右键快捷菜单）
         if !open_tabs.is_empty() {
             ui.flow().w_fill().gap(4).items_center().children(|ui| {
-                for (tid, ttitle) in &open_tabs {
+                for (tab_pos, (tid, ttitle, tpinned)) in open_tabs.iter().enumerate() {
                     let is_act = app.selected_note_id == Some(*tid);
                     let dirty_dot = if is_act && canvas_dirty { " •" } else { "" };
+                    let is_renaming_tab = !read_only
+                        && app.renaming_note_inline
+                            == Some((*tid, crate::app::NoteRenameSource::Tab));
+                    let has_right_tabs = tab_pos + 1 < open_tabs.len();
                     ui.key(format!("tab-{tid}"), |ui| {
                         ui.row().gap(0).items_center().children(|ui| {
-                            let btn = ui.button(format!("{ttitle}{dirty_dot}"));
-                            let clicked = if is_act {
-                                btn.primary().small().clicked()
+                            if is_renaming_tab {
+                                let inp_resp = ui
+                                    .text_input(&mut app.renaming_note_draft)
+                                    .small()
+                                    .w(148)
+                                    .response();
+                                if app.renaming_note_focus_req {
+                                    ui.focus(&inp_resp);
+                                    app.renaming_note_focus_req = false;
+                                }
+                                if ui.key_pressed(cpui::Key::Escape) {
+                                    cancel_inline_rename = true;
+                                } else if inp_resp.submitted() || inp_resp.lost_focus() {
+                                    commit_inline_rename = Some(*tid);
+                                }
                             } else {
-                                btn.outline().small().clicked()
-                            };
-                            if clicked {
-                                select_tab_id = Some(*tid);
+                                let btn = ui
+                                    .button(format!("{ttitle}{dirty_dot}"))
+                                    .tooltip("单击切换 · 双击重命名 · 右键更多操作");
+                                let tab_resp = if is_act {
+                                    btn.primary().small().response()
+                                } else {
+                                    btn.outline().small().response()
+                                };
+                                if !read_only && tab_resp.double_clicked() {
+                                    start_inline_rename = Some((
+                                        *tid,
+                                        crate::app::NoteRenameSource::Tab,
+                                        ttitle.clone(),
+                                    ));
+                                } else if tab_resp.clicked() {
+                                    select_tab_id = Some(*tid);
+                                }
+                                ui.context_menu(&tab_resp).children(|ui| {
+                                    ctx_menu_active = true;
+                                    if ui.menu_item("重命名").disabled(read_only).clicked() {
+                                        start_inline_rename = Some((
+                                            *tid,
+                                            crate::app::NoteRenameSource::Tab,
+                                            ttitle.clone(),
+                                        ));
+                                    }
+                                    if ui.menu_item("复制副本").disabled(read_only).clicked() {
+                                        tab_duplicate_id = Some(*tid);
+                                    }
+                                    if ui
+                                        .menu_item(format!("复制双链 [[{ttitle}]]"))
+                                        .clicked()
+                                    {
+                                        tab_copy_wl = Some(ttitle.clone());
+                                    }
+                                    if ui
+                                        .menu_item(if *tpinned { "取消置顶" } else { "置顶" })
+                                        .clicked()
+                                    {
+                                        tab_toggle_pin = Some((*tid, !*tpinned));
+                                    }
+                                    if ui.menu_item("为此笔记开表").clicked() {
+                                        tab_timer_id = Some(*tid);
+                                    }
+                                    ui.menu_separator();
+                                    if open_tabs.len() > 1
+                                        && ui.menu_item("关闭当前页签").clicked()
+                                    {
+                                        close_tab_id = Some(*tid);
+                                    }
+                                    if open_tabs.len() > 1
+                                        && ui.menu_item("关闭其他页签").clicked()
+                                    {
+                                        close_other_tabs_id = Some(*tid);
+                                    }
+                                    if has_right_tabs && ui.menu_item("关闭右侧页签").clicked()
+                                    {
+                                        close_right_tabs_id = Some(*tid);
+                                    }
+                                    ui.menu_separator();
+                                    if ui
+                                        .menu_item("删除笔记")
+                                        .danger()
+                                        .disabled(read_only)
+                                        .clicked()
+                                    {
+                                        tab_delete_id = Some(*tid);
+                                    }
+                                });
                             }
                             if open_tabs.len() > 1
                                 && ui
@@ -737,11 +980,98 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                             go_forward = true;
                         }
                         if let Some(ref crumb) = active_breadcrumb {
-                            let display_crumb = match doc_icon.as_deref() {
-                                Some(ic) if !ic.is_empty() => format!("{ic} {crumb}"),
-                                _ => crumb.clone(),
-                            };
-                            ui.text(display_crumb).text_sm().font_semibold().truncate();
+                            if !read_only
+                                && let Some(ref note) = active_note
+                                && app.renaming_note_inline
+                                    == Some((note.id, crate::app::NoteRenameSource::Breadcrumb))
+                            {
+                                let inp_resp = ui
+                                    .text_input(&mut app.renaming_note_draft)
+                                    .small()
+                                    .w(200)
+                                    .response();
+                                if app.renaming_note_focus_req {
+                                    ui.focus(&inp_resp);
+                                    app.renaming_note_focus_req = false;
+                                }
+                                if ui.key_pressed(cpui::Key::Escape) {
+                                    cancel_inline_rename = true;
+                                } else if inp_resp.submitted() || inp_resp.lost_focus() {
+                                    commit_inline_rename = Some(note.id);
+                                }
+                            } else {
+                                let display_crumb = match doc_icon.as_deref() {
+                                    Some(ic) if !ic.is_empty() => format!("{ic} {crumb}"),
+                                    _ => crumb.clone(),
+                                };
+                                let ((), crumb_resp) = ui
+                                    .container(Style::row().items_center().px(4).py(2).rounded(radius_sm))
+                                    .children_with_response(|ui| {
+                                        ui.text(display_crumb)
+                                            .text_sm()
+                                            .font_semibold()
+                                            .truncate()
+                                            .tooltip("双击重命名 · 右键快捷操作");
+                                    });
+                                if let Some(ref note) = active_note {
+                                    if !read_only && crumb_resp.double_clicked() {
+                                        start_inline_rename = Some((
+                                            note.id,
+                                            crate::app::NoteRenameSource::Breadcrumb,
+                                            note.title.clone(),
+                                        ));
+                                    }
+                                    let n_id = note.id;
+                                    let n_title = note.title.clone();
+                                    ui.context_menu(&crumb_resp).children(|ui| {
+                                        ctx_menu_active = true;
+                                        if ui
+                                            .menu_item("重命名笔记")
+                                            .disabled(read_only)
+                                            .clicked()
+                                        {
+                                            start_inline_rename = Some((
+                                                n_id,
+                                                crate::app::NoteRenameSource::Breadcrumb,
+                                                n_title.clone(),
+                                            ));
+                                        }
+                                        if ui
+                                            .menu_item("复制副本")
+                                            .disabled(read_only)
+                                            .clicked()
+                                        {
+                                            tab_duplicate_id = Some(n_id);
+                                        }
+                                        if ui
+                                            .menu_item(format!("复制双链 [[{n_title}]]"))
+                                            .clicked()
+                                        {
+                                            tab_copy_wl = Some(n_title.clone());
+                                        }
+                                        if ui.menu_item("导出 .md").clicked() {
+                                            click_export_md = true;
+                                        }
+                                        ui.menu_separator();
+                                        if ui
+                                            .menu_item("设置图标与封面")
+                                            .disabled(read_only)
+                                            .clicked()
+                                        {
+                                            toggle_style_picker = true;
+                                        }
+                                        if ui.menu_item("切换专注模式").clicked() {
+                                            toggle_focus = true;
+                                        }
+                                        if ui
+                                            .menu_item(if read_only { "切回编辑模式" } else { "切换只读模式" })
+                                            .clicked()
+                                        {
+                                            toggle_read_only = true;
+                                        }
+                                    });
+                                }
+                            }
                         } else {
                             ui.text("笔记工作区").text_sm().font_semibold();
                         }
@@ -1858,6 +2188,19 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
             CanvasAction::CopyText { text } => {
                 app.copy_to_clipboard(&text, "已复制块文本");
             }
+            CanvasAction::RequestPaste => {
+                if !app.note_read_only {
+                    match crate::worker::paste_text() {
+                        Ok(txt) if !txt.is_empty() => {
+                            app.note_canvas.paste_plain_text(&txt);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            app.push_toast(crate::bus::ToastTone::Danger, err);
+                        }
+                    }
+                }
+            }
             CanvasAction::EditEquation { pos, source } => {
                 if !app.note_read_only {
                     app.editing_equation = Some((pos, source));
@@ -2127,6 +2470,42 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
             _ => {}
         }
         app.note_editor_mode = next_mode;
+    }
+
+    app.context_menu_open_this_frame |= ctx_menu_active;
+
+    if cancel_inline_rename {
+        app.renaming_note_inline = None;
+        app.renaming_note_draft.clear();
+    } else if let Some(rid) = commit_inline_rename {
+        let draft = std::mem::take(&mut app.renaming_note_draft);
+        app.renaming_note_inline = None;
+        app.rename_note_or_folder(rid, &draft);
+    } else if let Some((rid, src, cur_title)) = start_inline_rename {
+        app.start_inline_rename(rid, src, &cur_title);
+    }
+    if let Some(did) = tab_duplicate_id {
+        app.duplicate_note(did);
+    }
+    if let Some(wl) = tab_copy_wl {
+        app.copy_to_clipboard(&format!("[[{wl}]]"), "已复制双链引用");
+    }
+    if let Some((nid, pin)) = tab_toggle_pin {
+        app.update_note_meta(nid, Some(pin), None, None);
+    }
+    if let Some(nid) = tab_timer_id
+        && let Some(nv) = app.snap.notes.iter().find(|n| n.id == nid).cloned()
+    {
+        app.start_note_timer(&nv);
+    }
+    if let Some(cid) = close_other_tabs_id {
+        app.close_other_note_tabs(cid);
+    }
+    if let Some(cid) = close_right_tabs_id {
+        app.close_right_note_tabs(cid);
+    }
+    if let Some(did) = tab_delete_id {
+        app.delete_note_or_folder(did);
     }
 
     if toggle_sidebar {

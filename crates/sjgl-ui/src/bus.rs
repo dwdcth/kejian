@@ -83,6 +83,9 @@ pub enum WorkerCmd {
         note_id: Id,
         title: String,
     },
+    DuplicateNote {
+        note_id: Id,
+    },
     MoveNote {
         note_id: Id,
         parent_note_id: Option<Id>,

@@ -1239,3 +1239,70 @@ fn nested_columns_click_navigation_multi_cols_and_ctrl_enter_escape() {
         "clicking blank area below trailing grid must focus a top-level paragraph"
     );
 }
+
+#[test]
+fn right_click_opens_context_menu_at_pointer_and_runs_quick_insert() {
+    let mut app = HarnessApp::new("右键快捷菜单测试行", false);
+    app.canvas.set_visible_viewport(0.0, 600.0);
+    let mut target = Offscreen::new(820.0, 600.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(app.theme);
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+
+    // 在 x=320 右键点击，菜单应贴近指针 x≈320 打开（而非停留在左侧 gutter 42）
+    ctx.input.pointer = Some((320.0, 26.0));
+    ctx.input.secondary = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.secondary = false;
+    ctx.frame(&mut target, &mut app);
+
+    assert!(app.canvas.open_block_menu.is_some());
+    let card = app.canvas.block_menu_card().expect("context menu card");
+    assert!(
+        card.x >= 300.0 && card.x <= 340.0,
+        "expected context menu anchored near pointer x=320, got {card:?}"
+    );
+
+    // 点击右键菜单中的 "+多栏" 快捷插入按钮
+    let cols_btn = app
+        .canvas
+        .block_menu_button_rect("+多栏")
+        .expect("+多栏 button in context menu");
+    ctx.input.pointer = Some((cols_btn.x + cols_btn.w * 0.5, cols_btn.y + cols_btn.h * 0.5));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+
+    assert!(app.canvas.open_block_menu.is_none());
+    assert!(
+        app.canvas.to_docxml().contains("<grid>"),
+        "expected +多栏 quick action to insert grid block"
+    );
+
+    // 再次右键并点击 "+数据表" 快捷插入内联数据库
+    ctx.input.pointer = Some((260.0, 26.0));
+    ctx.input.secondary = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.secondary = false;
+    ctx.frame(&mut target, &mut app);
+
+    let db_btn = app
+        .canvas
+        .block_menu_button_rect("+数据表")
+        .expect("+数据表 button in context menu");
+    ctx.input.pointer = Some((db_btn.x + db_btn.w * 0.5, db_btn.y + db_btn.h * 0.5));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+
+    assert!(
+        app.canvas.to_docxml().contains("<sjgl-db>"),
+        "expected +数据表 quick action to insert inline database"
+    );
+}

@@ -70,6 +70,12 @@ pub fn copy_text(text: &str) -> Result<(), String> {
         .map_err(|e| format!("写入剪贴板失败：{e}"))
 }
 
+pub fn paste_text() -> Result<String, String> {
+    clipboard()?
+        .get_text()
+        .map_err(|e| format!("读取剪贴板失败：{e}"))
+}
+
 /// 启动唯一后台 Tokio 运行时线程，返回异步无界命令发送端。
 pub fn spawn_worker(bus: UiBus) -> tokio::sync::mpsc::UnboundedSender<WorkerCmd> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
@@ -447,6 +453,45 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                 .update_meta(org_id, note_id, Some(title.clone()), None, None, None, None)
                 .await?;
             bus.toast(ToastTone::Success, format!("已重命名为：{title}"));
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::DuplicateNote { note_id } => {
+            let (backend, org_id, user_id, _) = require_ctx(st)?;
+            let svc = NotesService::new(backend.db().clone());
+            let src = svc.get_note(org_id, note_id).await?;
+            if src.format == "folder" {
+                return Ok(());
+            }
+            let src_format = src.format_enum();
+            let copy_title = format!("{} 副本", src.title);
+            let tags: Vec<String> = serde_json::from_value(src.tags).unwrap_or_default();
+            let visibility = if src.visibility == "private" {
+                NoteVisibility::Private
+            } else {
+                NoteVisibility::Org
+            };
+            let created = svc
+                .create_note(NewNote {
+                    organization_id: org_id,
+                    author_id: user_id,
+                    visibility,
+                    title: copy_title.clone(),
+                    format: src_format,
+                    body: src.body,
+                    project_id: src.project_id,
+                    task_id: src.task_id,
+                    time_entry_id: src.time_entry_id,
+                    parent_note_id: src.parent_note_id,
+                    tags,
+                    auto_extract_tasks: src.auto_extract_tasks,
+                    device_id: Some(backend.device_id().to_string()),
+                })
+                .await?;
+            bus.send(AppMsg::NoteCreated {
+                note_id: created.id,
+                is_folder: false,
+            });
+            bus.toast(ToastTone::Success, format!("已复制笔记副本：{copy_title}"));
             reload_and_send(st, bus).await?;
         }
         WorkerCmd::MoveNote {
