@@ -103,7 +103,14 @@ pub struct SjglApp {
     // ── 视图业务快照与局部编辑草稿 ──
     pub snap: WorkspaceSnapshot,
     pub quick_capture_draft: String,
+    pub quick_capture_focus_req: bool,
+    pub timeline_timer_draft: String,
     pub new_task_draft: String,
+    pub task_search: String,
+    pub task_filter: crate::state::TaskFilter,
+    pub adding_task_in_project: Option<sjgl_core::Id>,
+    pub project_task_draft: String,
+    pub project_task_focus_req: bool,
     pub note_search: String,
     pub note_body_draft: String,
     pub source_split_dirty: bool,
@@ -251,7 +258,14 @@ impl SjglApp {
 
             snap,
             quick_capture_draft: String::new(),
+            quick_capture_focus_req: false,
+            timeline_timer_draft: String::new(),
             new_task_draft: String::new(),
+            task_search: String::new(),
+            task_filter: crate::state::TaskFilter::All,
+            adding_task_in_project: None,
+            project_task_draft: String::new(),
+            project_task_focus_req: false,
             note_search: String::new(),
             note_body_draft: first_note_md,
             source_split_dirty: false,
@@ -411,8 +425,212 @@ impl SjglApp {
         if self.worker_tx.is_some() {
             self.send_cmd(WorkerCmd::QuickCapture(text));
         } else {
-            self.push_toast(ToastTone::Success, format!("演示模式已录入：{text}"));
+            let local_now = chrono::Local::now();
+            let ctx = sjgl_core::short_syntax::ParseContext::new(
+                local_now.date_naive(),
+                chrono::Utc::now(),
+                *local_now.offset(),
+            );
+            let parsed = sjgl_core::short_syntax::parse(&text, &ctx);
+            if let Some(range) = parsed.time {
+                let desc = if parsed.title.trim().is_empty() {
+                    "快速记录工时".to_string()
+                } else {
+                    parsed.title.clone()
+                };
+                use chrono::Timelike;
+                let s_local = range.start.with_timezone(&chrono::Local);
+                let e_local = range.end.with_timezone(&chrono::Local);
+                let start_min = (s_local.hour() * 60 + s_local.minute()) as i32;
+                let end_min = (e_local.hour() * 60 + e_local.minute()) as i32;
+                self.snap.timeline_blocks.push(crate::state::TimelineBlock {
+                    id: uuid::Uuid::new_v4(),
+                    title: desc.clone(),
+                    project: parsed
+                        .project
+                        .clone()
+                        .unwrap_or_else(|| "当前工作区".into()),
+                    kind: crate::state::BlockKind::Actual,
+                    day_idx: 0,
+                    start_min,
+                    end_min: end_min.max(start_min + 15),
+                    lane: 0,
+                    lane_count: 1,
+                    color: self.settings.accent_seed,
+                    running: false,
+                    pinned: false,
+                });
+                let dur_secs = (range.end - range.start).num_seconds().max(0);
+                self.snap.today_cumulative_secs += dur_secs;
+                self.snap.today_wall_clock_secs += dur_secs;
+                self.push_toast(ToastTone::Success, format!("演示模式已记录工时：{desc}"));
+            } else {
+                let matched_proj = parsed.project.as_deref().and_then(|pn| {
+                    self.snap
+                        .projects
+                        .iter()
+                        .find(|p| p.name.to_lowercase().contains(&pn.to_lowercase()))
+                });
+                let project_id = matched_proj.map(|p| p.id);
+                let project_name = matched_proj
+                    .map(|p| p.name.clone())
+                    .or_else(|| parsed.project.clone())
+                    .unwrap_or_else(|| "收件箱".into());
+                let title = if parsed.title.trim().is_empty() {
+                    text.clone()
+                } else {
+                    parsed.title.clone()
+                };
+                let est = parsed.estimate_minutes.unwrap_or(30);
+                let id = uuid::Uuid::new_v4();
+                self.snap.tasks.insert(
+                    0,
+                    TaskVm {
+                        id,
+                        title: title.clone(),
+                        project_id,
+                        project_name: project_name.clone(),
+                        status: sjgl_core::TaskStatus::Todo,
+                        priority: 500,
+                        estimate_minutes: est,
+                        spent_minutes: 0,
+                        due_label: parsed
+                            .deadline
+                            .or(parsed.date)
+                            .map(|d| d.format("%Y-%m-%d").to_string()),
+                        scheduled_label: None,
+                        schedule_pinned: false,
+                        overdue: false,
+                        today: parsed.date == Some(local_now.date_naive()),
+                        tags: parsed.tags.clone(),
+                        deps: vec![],
+                        linked_notes: vec![],
+                    },
+                );
+                self.selected_task_id = Some(id);
+                self.push_toast(
+                    ToastTone::Success,
+                    format!("演示模式已创建任务：{title}（{project_name} · {est}m）"),
+                );
+            }
         }
+    }
+
+    pub fn create_project_task(&mut self, title: &str, project_id: Option<sjgl_core::Id>) {
+        let clean = title.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateTask {
+                title: clean.to_string(),
+                project_id,
+                estimate_minutes: None,
+            });
+        } else {
+            let project_name = project_id
+                .and_then(|pid| self.snap.projects.iter().find(|p| p.id == pid))
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "收件箱".into());
+            let id = uuid::Uuid::new_v4();
+            self.snap.tasks.insert(
+                0,
+                TaskVm {
+                    id,
+                    title: clean.to_string(),
+                    project_id,
+                    project_name: project_name.clone(),
+                    status: sjgl_core::TaskStatus::Todo,
+                    priority: 500,
+                    estimate_minutes: 30,
+                    spent_minutes: 0,
+                    due_label: None,
+                    scheduled_label: None,
+                    schedule_pinned: false,
+                    overdue: false,
+                    today: true,
+                    tags: vec![],
+                    deps: vec![],
+                    linked_notes: vec![],
+                },
+            );
+            self.selected_task_id = Some(id);
+            self.push_toast(
+                ToastTone::Success,
+                format!("已添加到 {project_name}：{clean}"),
+            );
+        }
+    }
+
+    pub fn create_note_with_markdown(
+        &mut self,
+        title: &str,
+        body_md: &str,
+        tags: Vec<String>,
+    ) {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return;
+        }
+        self.active_tab = Tab::Notes;
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateNoteWithBody {
+                title: clean_title.to_string(),
+                body_md: body_md.to_string(),
+                project_id: None,
+                parent_note_id: self.selected_folder_id,
+                tags,
+            });
+        } else {
+            let id = uuid::Uuid::new_v4();
+            let body = sjgl_notes::engine::markdown_to_docxml(body_md, clean_title);
+            self.snap.notes.insert(
+                0,
+                NoteVm {
+                    id,
+                    title: clean_title.to_string(),
+                    visibility: "org".into(),
+                    body: body.clone(),
+                    project_id: None,
+                    project_name: None,
+                    task_id: None,
+                    parent_note_id: self.selected_folder_id,
+                    format: sjgl_core::NoteFormat::Docxml,
+                    is_folder: false,
+                    pinned: false,
+                    archived: false,
+                    auto_extract_tasks: true,
+                    tags,
+                    updated_label: "刚刚".into(),
+                    outline: vec![],
+                    backlinks: vec![],
+                    revisions: vec![],
+                },
+            );
+            self.note_ui_cache.wl_fingerprint = 0;
+            self.select_note(id);
+            self.push_toast(ToastTone::Success, format!("已保存为新笔记：{clean_title}"));
+        }
+    }
+
+    pub fn set_report_group_by(&mut self, key: String) {
+        self.snap.report_group_by = key.clone();
+        self.send_cmd(WorkerCmd::SetReportGroupBy(key));
+    }
+
+    pub fn clear_ai_messages(&mut self) {
+        self.snap.ai_messages.clear();
+        self.push_toast(ToastTone::Info, "已清空当前会话显示");
+    }
+
+    pub fn jump_to_task(&mut self, task_id: sjgl_core::Id) {
+        self.selected_task_id = Some(task_id);
+        self.active_tab = Tab::Tasks;
+    }
+
+    pub fn open_note_by_title(&mut self, title: &str) {
+        self.active_tab = Tab::Notes;
+        self.open_or_create_wikilink(title);
     }
 
     pub fn create_inbox_task(&mut self, title: &str) {
@@ -491,12 +709,13 @@ impl SjglApp {
                 task_id: None,
             });
         } else {
+            let started_hhmm = chrono::Local::now().format("%H:%M").to_string();
             self.snap.running_timers.push(crate::state::RunningTimerVm {
                 id: uuid::Uuid::new_v4(),
                 title: title.to_string(),
                 project: "当前工作区".into(),
                 elapsed_secs: 0,
-                started_hhmm: "15:10".into(),
+                started_hhmm,
                 color: self.settings.accent_seed,
             });
             self.push_toast(ToastTone::Success, format!("计时已开始：{title}"));
@@ -1681,12 +1900,34 @@ impl SjglApp {
         let mut org_sel = self.snap.active_org_id;
         let mut switch_org_to = None;
         let mut submitted_quick = false;
+        let mut clear_quick = false;
         let mut stop_all = false;
+        let mut stop_one: Option<sjgl_core::Id> = None;
+        let mut start_quick = false;
+        let mut open_palette = false;
+        let mut trigger_sync = false;
         let mut toggle_theme = false;
         let mut jump_conflicts = false;
+        let mut jump_timeline = false;
+        let mut ctx_menu_active = false;
+        let focus_quick = std::mem::take(&mut self.quick_capture_focus_req);
+        let quick_preview = {
+            let trimmed = self.quick_capture_draft.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let local_now = chrono::Local::now();
+                let ctx = sjgl_core::short_syntax::ParseContext::new(
+                    local_now.date_naive(),
+                    chrono::Utc::now(),
+                    *local_now.offset(),
+                );
+                Some(sjgl_core::short_syntax::parse(trimmed, &ctx))
+            }
+        };
 
         ui.column().w_fill().bg(surface).children(|ui| {
-            // 第一行：品牌 + 组织切换 + 快速录入 + 运行中计时胶囊 + 冲突徽章 + 主题/帮助/右栏开关
+            // 第一行：品牌 + 组织切换 + 快速录入 + 命令面板 + 计时胶囊 + 同步徽章 + 主题/右栏开关
             ui.row()
                 .w_fill()
                 .px(14)
@@ -1709,11 +1950,20 @@ impl SjglApp {
                     ui.row().w(Sizing::FILL).gap(6).items_center().children(|ui| {
                         let resp = ui
                             .text_input(&mut self.quick_capture_draft)
-                            .placeholder("快速录入：+项目 #tag 30m @今天 !周五 / @time 09:00-10:30 …")
+                            .placeholder("快速录入 (⌘L)：+项目 #tag 30m @今天 !周五 / @time 09:00-10:30 …")
                             .icon(IconName::Zap)
                             .small()
-                            .w_fill();
+                            .w_fill()
+                            .response();
+                        if focus_quick {
+                            ui.focus(&resp);
+                        }
                         if resp.submitted() {
+                            submitted_quick = true;
+                        }
+                        if !self.quick_capture_draft.trim().is_empty()
+                            && ui.button("录入").primary().small().clicked()
+                        {
                             submitted_quick = true;
                         }
                         if ui
@@ -1722,7 +1972,7 @@ impl SjglApp {
                             .small()
                             .icon(IconName::Help)
                             .icon_only()
-                            .tooltip("Short Syntax 速查")
+                            .tooltip("Short Syntax 与快捷键速查 (⌘/)")
                             .clicked()
                         {
                             self.show_help_modal = true;
@@ -1731,19 +1981,63 @@ impl SjglApp {
 
                     // 右侧状态胶囊组
                     ui.row().gap(6).items_center().children(|ui| {
+                        if ui
+                            .button("⌘K")
+                            .outline()
+                            .small()
+                            .icon(IconName::Search)
+                            .tooltip("命令面板与快速跳转 (⌘K / ⌘P)")
+                            .clicked()
+                        {
+                            open_palette = true;
+                        }
+
                         let running_n = self.snap.running_timers.len();
                         if running_n > 0 {
-                            if ui
-                                .button(format!("{running_n} ⏱ 停止"))
+                            let first_elapsed = self.snap.running_timers[0].elapsed_secs;
+                            let timers_snapshot: Vec<(sjgl_core::Id, String)> = self
+                                .snap
+                                .running_timers
+                                .iter()
+                                .map(|tm| (tm.id, tm.title.clone()))
+                                .collect();
+                            let resp = ui
+                                .button(format!(
+                                    "{running_n} ⏱ {}",
+                                    crate::theme::fmt_hms(first_elapsed)
+                                ))
                                 .danger()
                                 .small()
-                                .tooltip("停止全部运行中计时器")
-                                .clicked()
-                            {
+                                .tooltip("点击停止全部运行中计时器；右键可单独停止")
+                                .response();
+                            if resp.clicked() {
                                 stop_all = true;
                             }
-                        } else {
-                            ui.badge("0 ⏱").tone(Tone::Neutral);
+                            ui.context_menu(&resp).children(|ui| {
+                                ctx_menu_active = true;
+                                for (tid, ttitle) in &timers_snapshot {
+                                    ui.key(*tid, |ui| {
+                                        if ui.menu_item(format!("停止：{ttitle}")).clicked() {
+                                            stop_one = Some(*tid);
+                                        }
+                                    });
+                                }
+                                ui.menu_separator();
+                                if ui.menu_item("前往时间轴").clicked() {
+                                    jump_timeline = true;
+                                }
+                                if ui.menu_item("停止全部计时器").danger().clicked() {
+                                    stop_all = true;
+                                }
+                            });
+                        } else if ui
+                            .button("▶ 计时")
+                            .outline()
+                            .small()
+                            .tooltip("一键开始专注计时")
+                            .clicked()
+                        {
+                            start_quick = true;
                         }
 
                         let conflict_n = self.snap.conflicts.len();
@@ -1758,8 +2052,15 @@ impl SjglApp {
                                 jump_conflicts = true;
                             }
                             let _ = danger;
-                        } else {
-                            ui.badge("已同步").tone(Tone::Success);
+                        } else if ui
+                            .button("↻ 已同步")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Refresh)
+                            .tooltip("点击立即双向同步")
+                            .clicked()
+                        {
+                            trigger_sync = true;
                             let _ = success;
                         }
 
@@ -1788,13 +2089,58 @@ impl SjglApp {
                                 IconName::PanelRightCollapsed
                             })
                             .icon_only()
-                            .tooltip("折叠/展开右侧上下文面板")
+                            .tooltip("折叠/展开右侧上下文面板 (⌘⇧\\)")
                             .clicked()
                         {
                             self.right_panel_open = !self.right_panel_open;
                         }
                     });
                 });
+
+            // 实时 Short Syntax 解析预览条（输入非空时出现）
+            if let Some(ref parsed) = quick_preview {
+                ui.row()
+                    .w_fill()
+                    .px(14)
+                    .py(4)
+                    .gap(6)
+                    .items_center()
+                    .bg(t.muted.alpha(0.65))
+                    .children(|ui| {
+                        if parsed.time.is_some() {
+                            ui.badge("工时记录").tone(Tone::Success);
+                        } else {
+                            ui.badge("新建任务").tone(Tone::Accent);
+                        }
+                        let title_preview = if parsed.title.trim().is_empty() {
+                            "（回车提交）"
+                        } else {
+                            parsed.title.trim()
+                        };
+                        ui.text(title_preview).text_sm().font_medium().truncate();
+                        if let Some(ref proj) = parsed.project {
+                            ui.badge(format!("+{proj}")).primary();
+                        }
+                        if let Some(est) = parsed.estimate_minutes {
+                            ui.badge(format!("估时 {est}m")).tone(Tone::Neutral);
+                        }
+                        if let Some(d) = parsed.date {
+                            ui.badge(format!("@{}", d.format("%m/%d"))).tone(Tone::Neutral);
+                        }
+                        if let Some(dl) = parsed.deadline {
+                            ui.badge(format!("!{}", dl.format("%m/%d"))).tone(Tone::Warning);
+                        }
+                        for tg in parsed.tags.iter().take(3) {
+                            ui.key(tg.as_str(), |ui| {
+                                ui.badge(format!("#{tg}")).tone(Tone::Neutral);
+                            });
+                        }
+                        ui.spacer();
+                        if ui.button("清空").ghost().small().clicked() {
+                            clear_quick = true;
+                        }
+                    });
+            }
 
             divider_h(ui, border.alpha(0.6));
 
@@ -1806,7 +2152,7 @@ impl SjglApp {
                 .gap(4)
                 .items_center()
                 .children(|ui| {
-                    for tab in Tab::ALL {
+                    for (idx, tab) in Tab::ALL.into_iter().enumerate() {
                         let sel = self.active_tab == tab;
                         ui.key(tab.label(), |ui| {
                             let badge = match tab {
@@ -1835,7 +2181,9 @@ impl SjglApp {
                                 _ => String::new(),
                             };
                             let text = format!("{}{badge}", tab.label());
-                            let btn = ui.button(text);
+                            let btn = ui
+                                .button(text)
+                                .tooltip(format!("{} (Alt+{})", tab.label(), idx + 1));
                             let clicked = if sel {
                                 btn.primary().small().clicked()
                             } else {
@@ -1854,15 +2202,36 @@ impl SjglApp {
             divider_h(ui, border);
         });
 
+        self.context_menu_open_this_frame |= ctx_menu_active;
+
         if let Some(oid) = switch_org_to {
             self.switch_org(oid);
+        }
+        if clear_quick {
+            self.quick_capture_draft.clear();
         }
         if submitted_quick {
             let raw = std::mem::take(&mut self.quick_capture_draft);
             self.submit_quick_capture(&raw);
         }
-        if stop_all {
+        if open_palette {
+            self.show_command_palette = true;
+            self.palette_query.clear();
+            self.palette_selected_idx = 0;
+        }
+        if start_quick {
+            self.start_quick_timer("专注计时");
+        }
+        if let Some(tid) = stop_one {
+            self.stop_timer(tid);
+        } else if stop_all {
             self.stop_all_timers();
+        }
+        if trigger_sync {
+            self.sync_now();
+        }
+        if jump_timeline {
+            self.active_tab = Tab::Timeline;
         }
         if jump_conflicts {
             self.active_tab = Tab::SyncConflicts;
@@ -2167,6 +2536,8 @@ impl App for SjglApp {
                 self.show_command_palette = true;
                 self.palette_query.clear();
                 self.palette_selected_idx = 0;
+            } else if ui.shortcut_pressed(Shortcut::command('l')) {
+                self.quick_capture_focus_req = true;
             } else if ui.shortcut_pressed(Shortcut::command('\\').shift()) {
                 self.right_panel_open = !self.right_panel_open;
             } else if ui.shortcut_pressed(Shortcut::command('\\')) && self.active_tab == Tab::Notes
@@ -2209,6 +2580,13 @@ impl App for SjglApp {
 
         let esc_pressed = ui.key_pressed(Key::Escape);
         if esc_pressed
+            && !modal_was_open
+            && !modal_is_open
+            && self.adding_task_in_project.is_some()
+        {
+            self.adding_task_in_project = None;
+            self.project_task_draft.clear();
+        } else if esc_pressed
             && !modal_was_open
             && !modal_is_open
             && self.renaming_note_inline.is_some()

@@ -34,6 +34,10 @@ pub fn render_all(app: &mut SjglApp, ui: &mut Ui<'_>) {
 pub enum PaletteAction {
     SwitchTab(Tab),
     OpenNote(Id),
+    OpenTask(Id),
+    OpenDailyNote,
+    FocusQuickCapture,
+    PreviewSchedule,
     CreateNote(Option<String>),
     ToggleTimer,
     ToggleFocus,
@@ -50,15 +54,22 @@ pub struct PaletteEntry {
     pub action: PaletteAction,
 }
 
-/// 纯函数：按查询词过滤命令面板条目（快速命令 + 8 大页面 + 笔记标题/标签 + 新建兜底）。
-pub fn build_palette_entries(query: &str, notes: &[(Id, String, Vec<String>)]) -> Vec<PaletteEntry> {
+/// 纯函数：按查询词过滤命令面板条目（快速命令 + 笔记 + 任务 + 8 大页面 + 新建兜底）。
+pub fn build_palette_entries(
+    query: &str,
+    notes: &[(Id, String, Vec<String>)],
+    tasks: &[(Id, String, String, bool)],
+) -> Vec<PaletteEntry> {
     let q_trim = query.trim();
     let q_lower = q_trim.to_lowercase();
     let matches = |text: &str| q_lower.is_empty() || text.to_lowercase().contains(&q_lower);
 
     let mut out = Vec::new();
-    let core_commands: [(&str, &str, PaletteAction); 6] = [
+    let core_commands: [(&str, &str, PaletteAction); 9] = [
         ("新建笔记", "⌘N", PaletteAction::CreateNote(None)),
+        ("打开今日日记", "Daily", PaletteAction::OpenDailyNote),
+        ("聚焦快速录入", "⌘L", PaletteAction::FocusQuickCapture),
+        ("预览自动排班", "CPM", PaletteAction::PreviewSchedule),
         ("开始 / 停止计时器", "Timer", PaletteAction::ToggleTimer),
         ("切换专注写作模式", "⌘.", PaletteAction::ToggleFocus),
         ("切换明暗主题", "Theme", PaletteAction::ToggleDark),
@@ -84,7 +95,7 @@ pub fn build_palette_entries(query: &str, notes: &[(Id, String, Vec<String>)]) -
         }
         let tags_joined = tags.join(" ");
         if matches(title) || (!q_lower.is_empty() && matches(&tags_joined)) {
-            if note_count < 8 || !q_lower.is_empty() {
+            if note_count < 6 || !q_lower.is_empty() {
                 out.push(PaletteEntry {
                     label: title.clone(),
                     hint: if tags.is_empty() {
@@ -96,6 +107,24 @@ pub fn build_palette_entries(query: &str, notes: &[(Id, String, Vec<String>)]) -
                     action: PaletteAction::OpenNote(*id),
                 });
                 note_count += 1;
+            }
+        }
+    }
+
+    let mut task_count = 0usize;
+    for (id, title, proj_name, done) in tasks {
+        if q_lower.is_empty() && *done {
+            continue;
+        }
+        if matches(title) || (!q_lower.is_empty() && matches(proj_name)) {
+            if task_count < 6 || !q_lower.is_empty() {
+                out.push(PaletteEntry {
+                    label: title.clone(),
+                    hint: proj_name.clone(),
+                    badge: "任务",
+                    action: PaletteAction::OpenTask(*id),
+                });
+                task_count += 1;
             }
         }
     }
@@ -130,7 +159,7 @@ pub fn build_palette_entries(query: &str, notes: &[(Id, String, Vec<String>)]) -
         });
     }
 
-    out.truncate(18);
+    out.truncate(22);
     out
 }
 
@@ -362,6 +391,7 @@ fn render_help_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
                 help_row(ui, "@time 09:00-10:30", "直接记录工时区间（笔记与顶栏通用）");
                 divider_h(ui, t.border);
                 help_row(ui, "⌘/Ctrl+K / ⌘/Ctrl+P", "打开全局命令与笔记快速切换面板");
+                help_row(ui, "⌘/Ctrl+L", "聚焦顶栏快速录入框（支持实时语法预览）");
                 help_row(ui, "Alt+1 .. Alt+8", "直达时间轴/任务/排班/笔记/报表/AI/冲突/设置");
                 help_row(ui, "⌘/Ctrl+\\ · ⌘/Ctrl+Shift+\\", "切换笔记目录边栏 · 切换右侧上下文面板");
                 help_row(ui, "⌘/Ctrl+N · ⌘/Ctrl+S · ⌘/Ctrl+F", "新建笔记 · 保存笔记 · 查找（F3 / Shift+F3）");
@@ -401,7 +431,20 @@ fn render_command_palette(app: &mut SjglApp, ui: &mut Ui<'_>) {
         .filter(|n| !n.is_folder)
         .map(|n| (n.id, n.title.clone(), n.tags.clone()))
         .collect();
-    let entries = build_palette_entries(&app.palette_query, &notes_summary);
+    let tasks_summary: Vec<(Id, String, String, bool)> = app
+        .snap
+        .tasks
+        .iter()
+        .map(|tk| {
+            (
+                tk.id,
+                tk.title.clone(),
+                tk.project_name.clone(),
+                tk.status == sjgl_core::TaskStatus::Done,
+            )
+        })
+        .collect();
+    let entries = build_palette_entries(&app.palette_query, &notes_summary, &tasks_summary);
     if entries.is_empty() {
         app.palette_selected_idx = 0;
     } else if app.palette_selected_idx >= entries.len() {
@@ -475,6 +518,8 @@ fn render_command_palette(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                 ui.row().gap(6).items_center().children(|ui| {
                                     ui.badge(entry.badge).tone(if entry.badge == "笔记" {
                                         Tone::Accent
+                                    } else if entry.badge == "任务" {
+                                        Tone::Warning
                                     } else if entry.badge == "新建" {
                                         Tone::Success
                                     } else {
@@ -516,6 +561,18 @@ fn render_command_palette(app: &mut SjglApp, ui: &mut Ui<'_>) {
             PaletteAction::OpenNote(id) => {
                 app.active_tab = Tab::Notes;
                 app.select_note(id);
+            }
+            PaletteAction::OpenTask(id) => app.jump_to_task(id),
+            PaletteAction::OpenDailyNote => {
+                app.active_tab = Tab::Notes;
+                app.open_or_create_daily_note();
+            }
+            PaletteAction::FocusQuickCapture => {
+                app.quick_capture_focus_req = true;
+            }
+            PaletteAction::PreviewSchedule => {
+                app.active_tab = Tab::Schedule;
+                app.preview_schedule();
             }
             PaletteAction::CreateNote(Some(title)) => {
                 app.active_tab = Tab::Notes;
@@ -566,20 +623,34 @@ mod tests {
             (id1, "产品周报".to_string(), vec!["M6".to_string()]),
             (id2, "架构设计".to_string(), vec!["rust".to_string()]),
         ];
+        let tid1 = uuid::Uuid::new_v4();
+        let tid2 = uuid::Uuid::new_v4();
+        let tasks = vec![
+            (tid1, "压测同步链路".to_string(), "同步引擎".to_string(), false),
+            (tid2, "已归档任务".to_string(), "文档".to_string(), true),
+        ];
 
-        let all = build_palette_entries("", &notes);
+        let all = build_palette_entries("", &notes, &tasks);
         assert!(all.iter().any(|e| e.action == PaletteAction::ToggleTimer));
+        assert!(all.iter().any(|e| e.action == PaletteAction::OpenDailyNote));
+        assert!(all.iter().any(|e| e.action == PaletteAction::FocusQuickCapture));
+        assert!(all.iter().any(|e| e.action == PaletteAction::PreviewSchedule));
         assert!(all.iter().any(|e| e.action == PaletteAction::OpenNote(id1)));
+        assert!(all.iter().any(|e| e.action == PaletteAction::OpenTask(tid1)));
+        assert!(!all.iter().any(|e| e.action == PaletteAction::OpenTask(tid2)));
 
-        let by_tag = build_palette_entries("rust", &notes);
+        let by_tag = build_palette_entries("rust", &notes, &tasks);
         assert!(by_tag.iter().any(|e| e.action == PaletteAction::OpenNote(id2)));
 
-        let missing = build_palette_entries("全新思路", &notes);
+        let by_task = build_palette_entries("同步引擎", &notes, &tasks);
+        assert!(by_task.iter().any(|e| e.action == PaletteAction::OpenTask(tid1)));
+
+        let missing = build_palette_entries("全新思路", &notes, &tasks);
         assert!(missing
             .iter()
             .any(|e| e.action == PaletteAction::CreateNote(Some("全新思路".into()))));
 
-        let exact = build_palette_entries("产品周报", &notes);
+        let exact = build_palette_entries("产品周报", &notes, &tasks);
         assert!(!exact
             .iter()
             .any(|e| matches!(e.action, PaletteAction::CreateNote(Some(_)))));

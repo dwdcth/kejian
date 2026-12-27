@@ -79,6 +79,14 @@ pub enum WorkerCmd {
         parent_note_id: Option<Id>,
         is_folder: bool,
     },
+    CreateNoteWithBody {
+        title: String,
+        body_md: String,
+        project_id: Option<Id>,
+        parent_note_id: Option<Id>,
+        tags: Vec<String>,
+    },
+    SetReportGroupBy(String),
     RenameNote {
         note_id: Id,
         title: String,

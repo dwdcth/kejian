@@ -86,6 +86,124 @@ pub enum NotesSidebarMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskFilter {
+    All,
+    Open,
+    Doing,
+    Done,
+    Overdue,
+}
+
+/// 纯函数：按状态筛选与关键词匹配任务（匹配标题、项目名或标签）。
+pub fn matches_task_filter(tk: &TaskVm, filter: TaskFilter, query: &str) -> bool {
+    let status_ok = match filter {
+        TaskFilter::All => true,
+        TaskFilter::Open => matches!(tk.status, TaskStatus::Todo | TaskStatus::Doing),
+        TaskFilter::Doing => tk.status == TaskStatus::Doing,
+        TaskFilter::Done => tk.status == TaskStatus::Done,
+        TaskFilter::Overdue => {
+            tk.overdue && tk.status != TaskStatus::Done && tk.status != TaskStatus::Dropped
+        }
+    };
+    if !status_ok {
+        return false;
+    }
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    tk.title.to_lowercase().contains(&q)
+        || tk.project_name.to_lowercase().contains(&q)
+        || tk.tags.iter().any(|tg| tg.to_lowercase().contains(&q))
+}
+
+/// 中文星期简称（`"一"` .. `"日"`）。
+pub fn weekday_zh(wd: chrono::Weekday) -> &'static str {
+    match wd {
+        chrono::Weekday::Mon => "一",
+        chrono::Weekday::Tue => "二",
+        chrono::Weekday::Wed => "三",
+        chrono::Weekday::Thu => "四",
+        chrono::Weekday::Fri => "五",
+        chrono::Weekday::Sat => "六",
+        chrono::Weekday::Sun => "日",
+    }
+}
+
+/// 格式化中文日期徽章，如 `"2026-12-27 周日"`。
+pub fn format_zh_date_badge(date: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    format!("{} 周{}", date.format("%Y-%m-%d"), weekday_zh(date.weekday()))
+}
+
+/// 生成当周周一至周五的表头，如 `["周一 12/21", ..., "周五 12/25"]`。
+pub fn format_week_headers(today: chrono::NaiveDate) -> [String; 5] {
+    use chrono::Datelike;
+    let monday = today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+    std::array::from_fn(|i| {
+        let d = monday + chrono::Duration::days(i as i64);
+        format!("周{} {}", weekday_zh(d.weekday()), d.format("%m/%d"))
+    })
+}
+
+/// 生成甘特图日列表头（第 0 天标“今”，其余标星期）。
+pub fn format_gantt_day_label(base: chrono::NaiveDate, offset_days: usize) -> String {
+    use chrono::Datelike;
+    let d = base + chrono::Duration::days(offset_days as i64);
+    if offset_days == 0 {
+        format!("{} 今", d.format("%m/%d"))
+    } else {
+        format!("{} {}", d.format("%m/%d"), weekday_zh(d.weekday()))
+    }
+}
+
+/// 判断甘特图偏移日是否为周末。
+pub fn is_weekend_day(base: chrono::NaiveDate, offset_days: usize) -> bool {
+    use chrono::Datelike;
+    matches!(
+        (base + chrono::Duration::days(offset_days as i64)).weekday(),
+        chrono::Weekday::Sat | chrono::Weekday::Sun
+    )
+}
+
+/// 生成报表 Markdown 汇总表格（含合计行），用于一键复制或存为新笔记。
+pub fn format_report_markdown(group_by: &str, currency: &str, rows: &[ReportRowVm]) -> String {
+    let group_label = REPORT_GROUP_KEYS
+        .iter()
+        .find(|(k, _)| *k == group_by)
+        .map(|(_, v)| *v)
+        .unwrap_or(group_by);
+    let mut out = format!("# 工时报表汇总（按{group_label}）\n\n");
+    out.push_str("| 分组 | 条目数 | 任务累计 | 去重墙钟 | 预估金额 |\n");
+    out.push_str("| --- | ---: | ---: | ---: | ---: |\n");
+    let mut total_entries = 0usize;
+    let mut total_cum = 0i64;
+    let mut total_wall = 0i64;
+    let mut total_cost = 0i64;
+    for r in rows {
+        total_entries += r.entries;
+        total_cum += r.cumulative_secs;
+        total_wall += r.wall_clock_secs;
+        total_cost += r.cost_cents;
+        let key_esc = r.key.replace('|', "\\|");
+        out.push_str(&format!(
+            "| {key_esc} | {} | {} | {} | {} |\n",
+            r.entries,
+            crate::theme::fmt_hours_decimal(r.cumulative_secs),
+            crate::theme::fmt_hours_decimal(r.wall_clock_secs),
+            crate::theme::fmt_cents(r.cost_cents, currency),
+        ));
+    }
+    out.push_str(&format!(
+        "| **合计** | **{total_entries}** | **{}** | **{}** | **{}** |\n",
+        crate::theme::fmt_hours_decimal(total_cum),
+        crate::theme::fmt_hours_decimal(total_wall),
+        crate::theme::fmt_cents(total_cost, currency),
+    ));
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockKind {
     /// 实际工时块（实心）。
     Actual,
@@ -1806,5 +1924,71 @@ mod tests {
         assert_eq!(bls.len(), 1);
         assert_eq!(bls[0].1, "同步协议 3-way 合并记录");
         assert!(mentions.is_empty());
+    }
+
+    #[test]
+    fn task_filter_calendar_labels_and_report_markdown_work() {
+        let snap = WorkspaceSnapshot::demo();
+        let open_n = snap
+            .tasks
+            .iter()
+            .filter(|tk| matches_task_filter(tk, TaskFilter::Open, ""))
+            .count();
+        let doing_n = snap
+            .tasks
+            .iter()
+            .filter(|tk| matches_task_filter(tk, TaskFilter::Doing, ""))
+            .count();
+        let done_n = snap
+            .tasks
+            .iter()
+            .filter(|tk| matches_task_filter(tk, TaskFilter::Done, ""))
+            .count();
+        let overdue_n = snap
+            .tasks
+            .iter()
+            .filter(|tk| matches_task_filter(tk, TaskFilter::Overdue, ""))
+            .count();
+        assert_eq!(open_n + done_n, snap.tasks.len());
+        assert_eq!(doing_n, 1);
+        assert_eq!(done_n, 1);
+        assert_eq!(overdue_n, 2);
+        assert!(snap
+            .tasks
+            .iter()
+            .any(|tk| matches_task_filter(tk, TaskFilter::All, "WAYLAND")));
+        assert!(!snap
+            .tasks
+            .iter()
+            .any(|tk| matches_task_filter(tk, TaskFilter::Done, "wayland")));
+
+        let sun = chrono::NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+        assert_eq!(format_zh_date_badge(sun), "2026-12-27 周日");
+        let wk = format_week_headers(sun);
+        assert_eq!(wk[0], "周一 12/21");
+        assert_eq!(wk[4], "周五 12/25");
+        assert_eq!(format_gantt_day_label(sun, 0), "12/27 今");
+        assert_eq!(format_gantt_day_label(sun, 1), "12/28 一");
+        assert!(is_weekend_day(sun, 0));
+        assert!(!is_weekend_day(sun, 1));
+        assert!(is_weekend_day(sun, 6));
+
+        let md = format_report_markdown(
+            "project",
+            "CNY",
+            &[ReportRowVm {
+                key: "核心 | 研发".into(),
+                cumulative_secs: 7200,
+                wall_clock_secs: 5400,
+                cost_cents: 12000,
+                entries: 3,
+            }],
+        );
+        assert!(md.contains("按项目"));
+        assert!(md.contains("核心 \\| 研发"));
+        assert!(md.contains("2.00h"));
+        assert!(md.contains("1.50h"));
+        assert!(md.contains("¥120.00"));
+        assert!(md.contains("**合计**"));
     }
 }

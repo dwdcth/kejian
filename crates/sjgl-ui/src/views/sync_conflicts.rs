@@ -68,16 +68,26 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
         ui.container(card_style(&t).p(12)).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.icon(IconName::Server).size(16).text_color(accent);
-                ui.text_input(&mut app.settings.remote_url)
+                if ui
+                    .text_input(&mut app.settings.remote_url)
                     .placeholder("远端 Server URL（如 https://sync.sjgl.local:8787）")
                     .w_fill()
-                    .small();
-                ui.text_input(&mut app.settings.remote_token)
+                    .small()
+                    .submitted()
+                {
+                    do_sync = true;
+                }
+                if ui
+                    .text_input(&mut app.settings.remote_token)
                     .placeholder("Bearer Token（仅存本地）")
                     .password()
                     .revealable()
                     .w(210)
-                    .small();
+                    .small()
+                    .submitted()
+                {
+                    do_sync = true;
+                }
                 if ui.button("立即同步").primary().small().icon(IconName::Refresh).clicked() {
                     do_sync = true;
                 }
@@ -111,14 +121,29 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                 });
                 divider_h(ui, border);
 
-                // 表头
-                ui.row().w_fill().gap(8).children(|ui| {
+                // 表头 + 批量选择快捷按钮
+                let field_count = app.snap.conflicts[idx].fields.len();
+                let mut pick_all_opt: Option<bool> = None;
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.text("字段").text_sm().font_semibold().muted();
+                    if !is_delete_conflict && field_count > 1 {
+                        if ui.button("全部选本地").outline().small().clicked() {
+                            pick_all_opt = Some(false);
+                        }
+                        if ui.button("全部选远端").outline().small().clicked() {
+                            pick_all_opt = Some(true);
+                        }
+                    }
                     ui.spacer();
                     ui.badge("Base（共同祖先）");
                     ui.badge("Local（本机）").primary();
                     ui.badge("Remote（远端）").warning();
                 });
+                if let Some(pick_remote) = pick_all_opt {
+                    for f in &mut app.snap.conflicts[idx].fields {
+                        f.pick_remote = pick_remote;
+                    }
+                }
 
                 for field in &mut app.snap.conflicts[idx].fields {
                     ui.key(field.field.clone(), |ui| {

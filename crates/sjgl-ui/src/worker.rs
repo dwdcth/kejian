@@ -111,6 +111,7 @@ struct WorkerState {
     org_id: Option<Id>,
     user_id: Option<Id>,
     member_id: Option<Id>,
+    report_group_by: String,
     last_preview: Option<SchedulePreview>,
     auto_sync: Option<AutoSyncCfg>,
     sync_in_flight: Arc<AtomicBool>,
@@ -140,6 +141,7 @@ async fn worker_loop(
         org_id: None,
         user_id: None,
         member_id: None,
+        report_group_by: "project".into(),
         last_preview: None,
         auto_sync: None,
         sync_in_flight: Arc::new(AtomicBool::new(false)),
@@ -444,6 +446,44 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                     format!("已创建笔记：{title}")
                 },
             );
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::CreateNoteWithBody {
+            title,
+            body_md,
+            project_id,
+            parent_note_id,
+            tags,
+        } => {
+            let (backend, org_id, user_id, _) = require_ctx(st)?;
+            let svc = NotesService::new(backend.db().clone());
+            let body = sjgl_notes::engine::markdown_to_docxml(&body_md, &title);
+            let created = svc
+                .create_note(NewNote {
+                    organization_id: org_id,
+                    author_id: user_id,
+                    visibility: NoteVisibility::Org,
+                    title: title.clone(),
+                    format: NoteFormat::Docxml,
+                    body,
+                    project_id,
+                    task_id: None,
+                    time_entry_id: None,
+                    parent_note_id,
+                    tags,
+                    auto_extract_tasks: true,
+                    device_id: Some(backend.device_id().to_string()),
+                })
+                .await?;
+            bus.send(AppMsg::NoteCreated {
+                note_id: created.id,
+                is_folder: false,
+            });
+            bus.toast(ToastTone::Success, format!("已保存为新笔记：{title}"));
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::SetReportGroupBy(key) => {
+            st.report_group_by = key;
             reload_and_send(st, bus).await?;
         }
         WorkerCmd::RenameNote { note_id, title } => {
@@ -1494,11 +1534,13 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
         .all(db)
         .await?;
     let mut task_counts: BTreeMap<Id, usize> = BTreeMap::new();
+    let mut task_names: BTreeMap<Id, String> = BTreeMap::new();
     let today_date = Utc::now().date_naive();
     let mut task_vms = Vec::with_capacity(db_tasks.len());
     let mut today_est = 0i32;
 
     for t in &db_tasks {
+        task_names.insert(t.id, t.name.clone());
         if let Some(pid) = t.project_id {
             *task_counts.entry(pid).or_default() += 1;
         }
@@ -1553,6 +1595,28 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
         })
         .collect();
 
+    let db_members = members::Entity::find()
+        .filter(members::Column::OrganizationId.eq(org_id))
+        .filter(members::Column::DeletedAt.is_null())
+        .all(db)
+        .await?;
+    let mut member_vms = Vec::new();
+    let mut member_names: BTreeMap<Id, String> = BTreeMap::new();
+    for m in db_members {
+        let u = users::Entity::find_by_id(m.user_id).one(db).await?;
+        let (name, email) = u
+            .map(|x| (x.name, x.email))
+            .unwrap_or_else(|| ("成员".into(), "".into()));
+        member_names.insert(m.id, name.clone());
+        member_vms.push(MemberVm {
+            id: m.id,
+            name,
+            email,
+            role: m.role.unwrap_or_else(|| "employee".into()),
+            rate_cents: m.billable_rate,
+        });
+    }
+
     let now_utc = Utc::now();
     let now_naive = now_utc.naive_utc();
     let db_entries = time_entries::Entity::find()
@@ -1574,7 +1638,35 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
         let (s, en) = e.interval_at(now_naive);
         let secs = (en - s).num_seconds().max(0);
         let cost = (secs as f64 * e.billable_rate.unwrap_or(0) as f64 / 3600.0).round() as i64;
-        let bucket = report_map.entry(pname.clone()).or_default();
+        let bucket_key = match st.report_group_by.as_str() {
+            "task" => e
+                .task_id
+                .and_then(|tid| task_names.get(&tid).cloned())
+                .unwrap_or_else(|| "未关联任务".into()),
+            "day" => s.format("%Y-%m-%d").to_string(),
+            "week" => s.format("%G-W%V").to_string(),
+            "month" => s.format("%Y-%m").to_string(),
+            "year" => s.format("%Y").to_string(),
+            "billable" => if e.billable { "可计费" } else { "非计费" }.into(),
+            "description" => {
+                let d = e.description.trim();
+                if d.is_empty() {
+                    "(无描述)".into()
+                } else {
+                    d.to_string()
+                }
+            }
+            "user" => member_names
+                .get(&e.member_id)
+                .cloned()
+                .unwrap_or_else(|| "成员".into()),
+            "tag" => serde_json::from_value::<Vec<String>>(e.tags.clone())
+                .ok()
+                .and_then(|v| v.into_iter().find(|t| !t.trim().is_empty()))
+                .unwrap_or_else(|| "无标签".into()),
+            "project" | "client" | "type" | _ => pname.clone(),
+        };
+        let bucket = report_map.entry(bucket_key).or_default();
         bucket.0 += secs;
         bucket.1.push((s, en));
         bucket.2 += cost;
@@ -1903,26 +1995,6 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
         })
         .collect();
 
-    let db_members = members::Entity::find()
-        .filter(members::Column::OrganizationId.eq(org_id))
-        .filter(members::Column::DeletedAt.is_null())
-        .all(db)
-        .await?;
-    let mut member_vms = Vec::new();
-    for m in db_members {
-        let u = users::Entity::find_by_id(m.user_id).one(db).await?;
-        let (name, email) = u
-            .map(|x| (x.name, x.email))
-            .unwrap_or_else(|| ("成员".into(), "".into()));
-        member_vms.push(MemberVm {
-            id: m.id,
-            name,
-            email,
-            role: m.role.unwrap_or_else(|| "employee".into()),
-            rate_cents: m.billable_rate,
-        });
-    }
-
     let saved_allows: Vec<String> = settings::Entity::find()
         .filter(settings::Column::Key.eq(ALLOWLIST_SETTING_KEY))
         .filter(settings::Column::OrganizationId.eq(org_id))
@@ -2023,7 +2095,7 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
             member_loads,
         },
         report_rows,
-        report_group_by: "project".into(),
+        report_group_by: st.report_group_by.clone(),
         ai_messages,
         ai_pending,
         providers,

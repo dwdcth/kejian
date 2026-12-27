@@ -5,6 +5,7 @@ use cpui::{Color, Font, IconName, Rect, Sizing, Style, Tone, Ui};
 use sjgl_sched::DiagnosticSeverity;
 
 use crate::app::SjglApp;
+use crate::state::{format_gantt_day_label, is_weekend_day, Tab};
 use crate::theme::{card_style, divider_h, fmt_minutes, inner_card_style};
 
 pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
@@ -16,10 +17,15 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let success = t.success;
     let fg = t.foreground;
     let muted_fg = t.muted_foreground;
+    let today = chrono::Local::now().date_naive();
 
     let mut do_preview = false;
     let mut do_apply = false;
     let mut do_export_proj = false;
+    let mut jump_task: Option<sjgl_core::Id> = None;
+    let mut toggle_pin: Option<sjgl_core::Id> = None;
+    let mut start_task_timer: Option<sjgl_core::Id> = None;
+    let mut ctx_menu_active = false;
 
     ui.column().w_fill().gap(12).children(|ui| {
         ui.container(card_style(&t).p(12)).children(|ui| {
@@ -76,15 +82,21 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
 
                     p.rect(Rect::new(0.0, 0.0, w, h), pt.surface);
 
-                    // 日列网格
+                    // 日列网格（含周末浅底与真实日期表头）
+                    for d in 0..days as usize {
+                        let x = label_w + d as f32 * day_w;
+                        if is_weekend_day(today, d) {
+                            p.rect(Rect::new(x, 0.0, day_w, h), pt.muted.alpha(0.5));
+                        }
+                    }
                     for d in 0..=days as usize {
                         let x = label_w + d as f32 * day_w;
                         p.line((x, 0.0), (x, h), 1.0, pt.border.alpha(0.65));
                         if d < days as usize {
                             p.text(
-                                Font::mono(10.5),
+                                Font::mono(10.0),
                                 (x + 5.0, 7.0),
-                                format!("D+{}", d),
+                                format_gantt_day_label(today, d),
                                 muted_fg,
                             );
                         }
@@ -153,38 +165,107 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
             });
             divider_h(ui, border);
             for ch in &sched.preview_changes {
+                let is_pinned = app
+                    .snap
+                    .tasks
+                    .iter()
+                    .find(|tk| tk.id == ch.task_id)
+                    .is_some_and(|tk| tk.schedule_pinned);
                 ui.key(ch.task_id, |ui| {
-                    ui.row()
-                        .w_fill()
-                        .px(10)
-                        .py(6)
-                        .gap(8)
-                        .items_center()
-                        .justify_between()
-                        .bg(t.muted)
-                        .rounded(t.radius_sm)
-                        .children(|ui| {
-                            ui.text(&ch.title).text_sm().font_semibold().truncate();
+                    let ((), resp) = ui
+                        .container(
+                            Style::row()
+                                .w_fill()
+                                .px(10)
+                                .py(6)
+                                .gap(8)
+                                .items_center()
+                                .justify_between()
+                                .bg(t.muted)
+                                .rounded(t.radius_sm),
+                        )
+                        .children_with_response(|ui| {
+                            if ui
+                                .button(&ch.title)
+                                .ghost()
+                                .small()
+                                .tooltip("点击跳转到任务详情")
+                                .clicked()
+                            {
+                                jump_task = Some(ch.task_id);
+                            }
                             ui.row().gap(6).items_center().children(|ui| {
                                 ui.text(&ch.old_span).text_sm().muted().mono();
                                 ui.icon(IconName::ArrowRight).size(13).text_color(accent);
                                 ui.text(&ch.new_span).text_sm().font_semibold().mono();
+                                if ui
+                                    .button(if is_pinned { "已锁" } else { "锁定" })
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Lock)
+                                    .tooltip(if is_pinned {
+                                        "取消排班锁定"
+                                    } else {
+                                        "锁定此任务排班槽位"
+                                    })
+                                    .clicked()
+                                {
+                                    toggle_pin = Some(ch.task_id);
+                                }
                             });
                         });
+                    ui.context_menu(&resp).children(|ui| {
+                        ctx_menu_active = true;
+                        if ui.menu_item("查看任务详情").clicked() {
+                            jump_task = Some(ch.task_id);
+                        }
+                        if ui
+                            .menu_item(if is_pinned {
+                                "取消锁定排班"
+                            } else {
+                                "锁定排班"
+                            })
+                            .clicked()
+                        {
+                            toggle_pin = Some(ch.task_id);
+                        }
+                        if ui.menu_item("开始计时").clicked() {
+                            start_task_timer = Some(ch.task_id);
+                        }
+                    });
                 });
             }
             if !sched.unscheduled.is_empty() {
                 divider_h(ui, border);
                 for (name, reason) in &sched.unscheduled {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.badge("未排入").warning();
-                        ui.text(name).text_sm().font_semibold();
-                        ui.text(reason).text_sm().muted().truncate();
+                    let matched_id = app
+                        .snap
+                        .tasks
+                        .iter()
+                        .find(|tk| tk.title == *name)
+                        .map(|tk| tk.id);
+                    ui.key(format!("unsched-{name}"), |ui| {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.badge("未排入").warning();
+                            if ui
+                                .button(name)
+                                .ghost()
+                                .small()
+                                .tooltip("点击在任务视图查看")
+                                .clicked()
+                                && let Some(tid) = matched_id
+                            {
+                                jump_task = Some(tid);
+                            }
+                            ui.text(reason).text_sm().muted().truncate();
+                        });
                     });
                 }
             }
         });
     });
+
+    app.context_menu_open_this_frame |= ctx_menu_active;
 
     if do_preview {
         app.preview_schedule();
@@ -194,6 +275,19 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     }
     if do_export_proj {
         app.request_export_dialog(crate::bus::ExportKind::Proj);
+    }
+    if let Some(tid) = jump_task {
+        app.jump_to_task(tid);
+    }
+    if let Some(tid) = toggle_pin {
+        app.toggle_task_pin(tid);
+    }
+    if let Some(tid) = start_task_timer {
+        if let Some(tk) = app.snap.tasks.iter().find(|x| x.id == tid).cloned() {
+            app.start_task_timer(&tk);
+        } else {
+            let _ = Tab::Tasks;
+        }
     }
 }
 

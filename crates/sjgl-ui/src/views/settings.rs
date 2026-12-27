@@ -389,12 +389,16 @@ fn render_appearance_desktop(app: &mut SjglApp, ui: &mut Ui<'_>) {
             divider_h(ui, border);
             ui.row().w_fill().items_center().justify_between().children(|ui| {
                 ui.text("界面配色").text_sm();
+                let prev_dark = app.settings.dark_mode;
                 ui.segmented(&mut app.settings.dark_mode)
                     .small()
                     .children(|g| {
                         g.item(false, "浅色");
                         g.item(true, "深色");
                     });
+                if app.settings.dark_mode != prev_dark {
+                    save_settings = true;
+                }
             });
             ui.row().w_fill().items_center().justify_between().children(|ui| {
                 ui.text("强调色预设").text_sm();
@@ -403,17 +407,26 @@ fn render_appearance_desktop(app: &mut SjglApp, ui: &mut Ui<'_>) {
                         let sel = app.settings.accent_seed == p.seed;
                         ui.key(p.name, |ui| {
                             let sw = Color::hex(p.seed);
-                            let btn = ui.button(p.name);
-                            let clicked = if sel {
-                                btn.primary().small().clicked()
-                            } else {
-                                btn.outline().small().clicked()
-                            };
-                            if clicked {
-                                app.settings.accent_seed = p.seed;
-                                save_settings = true;
-                            }
-                            let _ = sw;
+                            ui.row().gap(4).items_center().children(|ui| {
+                                ui.container(
+                                    cpui::Style::row()
+                                        .w(10)
+                                        .h(10)
+                                        .rounded(5)
+                                        .bg(sw),
+                                )
+                                .children(|_| {});
+                                let btn = ui.button(p.name);
+                                let clicked = if sel {
+                                    btn.primary().small().clicked()
+                                } else {
+                                    btn.outline().small().clicked()
+                                };
+                                if clicked {
+                                    app.settings.accent_seed = p.seed;
+                                    save_settings = true;
+                                }
+                            });
                         });
                     }
                 });
@@ -489,6 +502,13 @@ fn render_appearance_desktop(app: &mut SjglApp, ui: &mut Ui<'_>) {
 
 pub fn render_right(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
+    let db_path = app.settings.resolved_db_path();
+    let db_file = db_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sjgl.sqlite")
+        .to_string();
+    let mut copy_db_path = false;
     ui.column().w_fill().gap(10).children(|ui| {
         ui.text("关于 sjgl 桌面端").text_sm().font_semibold();
         ui.container(inner_card_style(&t)).children(|ui| {
@@ -496,7 +516,19 @@ pub fn render_right(app: &mut SjglApp, ui: &mut Ui<'_>) {
             ui.text("• 零 WebKitGTK / GTK / soup 动态库\n• 原生标题栏 decorations(true)\n• SQLite 本地优先 + 可选 Server 同步\n• 许可证：AGPL-3.0-or-later")
                 .text_sm()
                 .muted();
-            ui.badge(format!("db: {}", app.settings.resolved_db_path().file_name().and_then(|n| n.to_str()).unwrap_or("sjgl.sqlite")));
+            ui.badge(format!("db: {db_file}"));
+            if ui
+                .button("复制数据库路径")
+                .outline()
+                .small()
+                .icon(IconName::Copy)
+                .clicked()
+            {
+                copy_db_path = true;
+            }
         });
     });
+    if copy_db_path {
+        app.copy_to_clipboard(&db_path.display().to_string(), "已复制数据库路径");
+    }
 }

@@ -4,7 +4,7 @@ use cpui::{Align, Font, IconName, Rect, Sizing, TableColumn, Tone, Ui};
 
 use crate::app::SjglApp;
 use crate::bus::ExportKind;
-use crate::state::REPORT_GROUP_KEYS;
+use crate::state::{format_report_markdown, REPORT_GROUP_KEYS};
 use crate::theme::{
     card_style, divider_h, fmt_cents, fmt_hours_decimal, inner_card_style, stat_card,
 };
@@ -27,6 +27,9 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
         .collect();
     let mut group_sel = app.snap.report_group_by.clone();
+    let mut group_changed: Option<String> = None;
+    let mut copy_md = false;
+    let mut save_md_note = false;
     let mut export_kind: Option<ExportKind> = None;
 
     let total_cum: i64 = app.snap.report_rows.iter().map(|r| r.cumulative_secs).sum();
@@ -47,10 +50,30 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                         ui.text("双口径工时报表").text_size(18).font_bold();
                         ui.text("分组：").text_sm().muted();
                         if ui.select(&mut group_sel, &group_opts).small().w(120).changed() {
-                            app.snap.report_group_by = group_sel.clone();
+                            group_changed = Some(group_sel.clone());
                         }
                     });
                     ui.row().gap(8).items_center().children(|ui| {
+                        if ui
+                            .button("复制汇总")
+                            .outline()
+                            .small()
+                            .icon(IconName::Copy)
+                            .tooltip("将当前报表复制为 Markdown 表格")
+                            .clicked()
+                        {
+                            copy_md = true;
+                        }
+                        if ui
+                            .button("存为笔记")
+                            .outline()
+                            .small()
+                            .icon(IconName::FilePlus)
+                            .tooltip("将当前汇总报表保存为新笔记")
+                            .clicked()
+                        {
+                            save_md_note = true;
+                        }
                         if ui.button("导出 CSV").outline().small().icon(IconName::Download).clicked() {
                             export_kind = Some(ExportKind::Csv);
                         }
@@ -207,6 +230,22 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
         }
     });
 
+    if let Some(key) = group_changed {
+        app.set_report_group_by(key);
+    }
+    if copy_md {
+        let md = format_report_markdown(&app.snap.report_group_by, &currency, &app.snap.report_rows);
+        app.copy_to_clipboard(&md, "已复制报表 Markdown 汇总");
+    }
+    if save_md_note {
+        let md = format_report_markdown(&app.snap.report_group_by, &currency, &app.snap.report_rows);
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        app.create_note_with_markdown(
+            &format!("工时报表汇总 {today}"),
+            &md,
+            vec!["报表".into()],
+        );
+    }
     if let Some(kind) = export_kind {
         app.request_export_dialog(kind);
     }
@@ -219,6 +258,8 @@ pub fn render_right(app: &mut SjglApp, ui: &mut Ui<'_>) {
         .active_org()
         .map(|o| o.currency.clone())
         .unwrap_or_else(|| "CNY".into());
+    let mut copy_row_text: Option<String> = None;
+
     ui.column().w_fill().gap(12).children(|ui| {
         ui.text("报表口径说明").text_sm().font_semibold();
         ui.container(inner_card_style(&t)).children(|ui| {
@@ -232,23 +273,36 @@ pub fn render_right(app: &mut SjglApp, ui: &mut Ui<'_>) {
                 .muted();
         });
         if let Some(r) = app.snap.report_rows.get(idx) {
+            let cum_s = fmt_hours_decimal(r.cumulative_secs);
+            let wall_s = fmt_hours_decimal(r.wall_clock_secs);
+            let cost_s = fmt_cents(r.cost_cents, &currency);
             ui.container(inner_card_style(&t)).children(|ui| {
                 ui.text(format!("当前分组：{}", r.key))
                     .text_sm()
                     .font_bold();
-                ui.text(format!("累计：{}", fmt_hours_decimal(r.cumulative_secs)))
-                    .text_sm()
-                    .mono();
-                ui.text(format!("墙钟：{}", fmt_hours_decimal(r.wall_clock_secs)))
-                    .text_sm()
-                    .mono();
-                ui.text(format!("金额：{}", fmt_cents(r.cost_cents, &currency)))
-                    .text_sm()
-                    .mono();
+                ui.text(format!("累计：{cum_s}")).text_sm().mono();
+                ui.text(format!("墙钟：{wall_s}")).text_sm().mono();
+                ui.text(format!("金额：{cost_s}")).text_sm().mono();
                 ui.text(format!("记录数：{} 条", r.entries))
                     .text_sm()
                     .muted();
+                if ui
+                    .button("复制本组明细")
+                    .outline()
+                    .small()
+                    .icon(IconName::Copy)
+                    .clicked()
+                {
+                    copy_row_text = Some(format!(
+                        "{}｜累计 {cum_s}｜墙钟 {wall_s}｜金额 {cost_s}｜{} 条",
+                        r.key, r.entries
+                    ));
+                }
             });
         }
     });
+
+    if let Some(txt) = copy_row_text {
+        app.copy_to_clipboard(&txt, "已复制分组明细");
+    }
 }
