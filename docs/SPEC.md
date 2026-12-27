@@ -1,7 +1,7 @@
 # sjgl 冻结架构与实施规格书（v1.0）
 
 > 生成日期：2026-12-26 · 全部决策已与用户逐项确认。
-> 许可证：`AGPL-3.0-or-later`（整合 `/mnt/s790/project/solidtime/rust`）。
+> 许可证：`AGPL-3.0-or-later`（整合 `solidtime/rust`）。
 > `APP_ID`：`io.sjgl.desktop` · 配置目录：`dirs::config_dir()/sjgl` · 数据目录：`dirs::data_local_dir()/sjgl`。
 
 ---
@@ -21,21 +21,21 @@
 | D9 | 计时与重叠规则 | **组织级策略开关**：默认允许同一成员**多并行计时器 + 时间块交叉**（时间轴自动分 lane），聚合统计双口径输出（「任务累计时长」+「去重墙钟时长」）；组织可切换为严格互斥模式（兼容 `solidtime` 默认 `still-running`/重叠守卫）。 |
 | D10 | 平台与桌面集成 | 跨平台代码规范（`decorations(true)` 原生标题栏、`cpui-desktop` 托盘 + close-to-tray + 单实例 + 全局快速录入热键 + `cpui-notify` 久跑/逾期提醒，兼容 `cargo-zigbuild`），**一期真机/无头验收以 Linux（Wayland + `cpui::Offscreen` 离屏 PNG 回归测试）为主**。 |
 | D11 | `solidtime` 裁剪与导入 | **删除** `inertia.rs` 与 `ziggy_routes.json`；**保留** `oauth`/`twofactor`/`mail`（桌面默认不启 SMTP）/`storage`（S3 feature-gated）与原 10 个导入器；**新增** `pagico3` v3 SQLite 导入器、`quiet.md` 库导入器、`SiYuan` 数据库/笔记本导入器（复用 `fdl_core::siyuan` 并按需扩展）。 |
-| D12 | 仓库与执行方式 | `/mnt/s790/project/sjgl` Cargo Workspace（edition 2024）；`wJ:p2` Claude Code 连续推进 **M0 → M6**，协调者每 10 分钟巡检纠偏，**暂不执行 `git commit`/`git push`**，终审独立验收通过后统一提交。 |
+| D12 | 仓库与执行方式 | `sjgl/` Cargo Workspace（edition 2024）；分阶段推进 **M0 → M6**，每阶段自测绿灯与审查验收后提交。 |
 | D13 | 笔记内随时记录任务与时间（2026-12-26 增补，均选 A） | ① **自动提取开关**：`notes.auto_extract_tasks`（`bool`, default `true`）；保存笔记时自动提取 `- [ ]`/`- [x]` 任务行（复用 Short Syntax：`+项目 #tag 30m @日期 !deadline`）与 `- @time <HH:MM-HH:MM \| YYYY-MM-DD HH:MM-HH:MM \| @45m> <描述>` 工时行；普通清单加 `#nolink` 或关闭该笔记开关即跳过，避免误建垃圾任务。② **行尾短锚点**：已同步入库的任务/工时行尾自动附加 `^t_<8hex>` / `^e_<8hex>` 块 ID（导出 `.md` 仍可读；预览区隐藏锚点、渲染为状态/工时胶囊 + `▶` 开表按钮）。严禁文本模糊匹配重复创建——统一走 DB 锚点关联表 `note_entity_refs`（`anchor_id` per-org 唯一）保证幂等与双向联动；删除行不物理删历史任务/工时，仅解绑 ref。 |
 
 ---
 
 ## 2. 参考资产路径（只读参考 / 拷贝来源）
 
-- `solidtime/rust`：`/mnt/s790/project/solidtime/rust`（`axum 0.8 + sea-orm 1.1`、15 组集成测试基线、`entities.rs`、`migration.rs`、`repository.rs`、`routes.rs`、`aggregation.rs`、`permissions.rs`、`oauth.rs`、`twofactor.rs`、`mail.rs`、`storage.rs`、`audit.rs`、`scheduler.rs`）。
-- `rumi-ocr`：`/mnt/s790/project/rumi-ocr`
-  - 共享后端门面范式：[core/src/backend.rs](/mnt/s790/project/rumi-ocr/core/src/backend.rs)
-  - 离线内嵌与内容协商：[server/src/web.rs](/mnt/s790/project/rumi-ocr/server/src/web.rs) + [server/src/http.rs](/mnt/s790/project/rumi-ocr/server/src/http.rs)
-  - CPUI 0.4.3 异步总线与壳层：[ui/src/bus.rs](/mnt/s790/project/rumi-ocr/ui/src/bus.rs)、[ui/src/main.rs](/mnt/s790/project/rumi-ocr/ui/src/main.rs)、[ui/src/tray.rs](/mnt/s790/project/rumi-ocr/ui/src/tray.rs)、[ui/src/hotkey.rs](/mnt/s790/project/rumi-ocr/ui/src/hotkey.rs)
-- 技能/设计参考（可只读参考本机技能文件）：
-  - `/home/banshan/.agents/skills/cpui-desktop-dev/SKILL.md`
-  - `/home/banshan/.agents/skills/cpui-ui-design/SKILL.md`
+- `solidtime/rust`（`axum 0.8 + sea-orm 1.1`、15 组集成测试基线、`entities.rs`、`migration.rs`、`repository.rs`、`routes.rs`、`aggregation.rs`、`permissions.rs`、`oauth.rs`、`twofactor.rs`、`mail.rs`、`storage.rs`、`audit.rs`、`scheduler.rs`）。
+- `rumi-ocr`：
+  - 共享后端门面范式：`core/src/backend.rs`
+  - 离线内嵌与内容协商：`server/src/web.rs` + `server/src/http.rs`
+  - CPUI 0.4.3 异步总线与壳层：`ui/src/bus.rs`、`ui/src/main.rs`、`ui/src/tray.rs`、`ui/src/hotkey.rs`
+- 技能/设计参考：
+  - `cpui-desktop-dev`
+  - `cpui-ui-design`
 - 外部上游：
   - `https://github.com/s1dashu/quiet-md` @ `3dfcda41ac218eb246b3f60d8e014aa1f4f4d15e` (MIT)
   - `https://github.com/alanbld/utf8proj` @ `92d96268159035cc2b53a34467dab6c64d1f0a98` (Apache-2.0)
@@ -45,7 +45,7 @@
 ## 3. Workspace 目录结构
 
 ```text
-/mnt/s790/project/sjgl/
+sjgl/
 ├── Cargo.toml                  # Workspace (edition = 2024, resolver = "3")
 ├── AGENTS.md
 ├── LICENSE                     # AGPL-3.0-or-later
@@ -212,7 +212,7 @@
   - 初始化 Cargo Workspace、拉取并精简 `upstream/quiet-md`（生成 `patches/quiet-md/*.patch` 与 `docs/UPSTREAM.md`）、确认 `utf8proj` 依赖可用（如不足则同样建 `upstream/utf8proj`）。
   - 门禁：`cargo check --workspace` 零错误；验证单个测试二进制同时链接 `sea-orm(sqlx-sqlite)` + `fdl_core` **无 `libsqlite3-sys` 符号冲突**。
 - **M1：`sjgl-core` 迁移 + 扩展 Schema + 并行计时/策略**
-  - 从 `/mnt/s790/project/solidtime/rust` 迁移核心模块（删除 `inertia.rs`/`ziggy_routes.json`），拆出 `SjglBackend` 门面，完成 M0003+ 扩展迁移（同步列/tasks/task_dependencies/calendars/fixed_events/notes/change_log/sync_conflicts/ai_*/settings，**含 D13：`notes.auto_extract_tasks` 列与 `note_entity_refs` 表**），实现组织级并行计时开关 + 双口径聚合（累计 vs 去重墙钟）+ Short Syntax 解析器。
+  - 从 `solidtime/rust` 迁移核心模块（删除 `inertia.rs`/`ziggy_routes.json`），拆出 `SjglBackend` 门面，完成 M0003+ 扩展迁移（同步列/tasks/task_dependencies/calendars/fixed_events/notes/change_log/sync_conflicts/ai_*/settings，**含 D13：`notes.auto_extract_tasks` 列与 `note_entity_refs` 表**），实现组织级并行计时开关 + 双口径聚合（累计 vs 去重墙钟）+ Short Syntax 解析器。
   - 门禁：原有 `solidtime` 核心测试全部迁入并绿灯 + 新增并行计时/重叠策略/双口径聚合/DAG 环检测/Short Syntax 单测。
 - **M2：`sjgl-sync` 双向增量同步 + 3-way 合并 + 冲突可视化内核**
   - 实现 `change_log`、push/pull、RBAC 写入校验、tombstone、3-way 字段级合并、`sync_conflicts` 生成与裁决（`keep_local`/`keep_remote`/`merge`）、SSE 事件广播通道。

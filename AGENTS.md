@@ -6,7 +6,7 @@
 
 ## 绝对红线
 
-1. **禁止修改外部参考仓库**：`/mnt/s790/project/solidtime` 和 `/mnt/s790/project/rumi-ocr` 仅作只读参考与拷贝源，绝不修改其任何文件。
+1. **禁止修改外部参考仓库**：外部参考仓库（如 `solidtime`、`rumi-ocr`）仅作只读参考与拷贝源，绝不修改其任何文件。
 2. **禁止 `git push` / `git commit`**：除非协调者明确通知，所有改动留在工作区，留待终审独立验收后统一处理。
 3. **禁止并发冲突与残留调试物**：不留 `todo!()`、`unimplemented!()`、`dbg!()`、临时 `DIAG-` 打印或无意义 `println!`；所有测试必须使用临时目录或内存库（`sqlite::memory:`），绝不触碰真实 `~` 用户数据目录。
 4. **`upstream/` 与 `patches/` 维护规范**：

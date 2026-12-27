@@ -62,8 +62,8 @@ sjgl-sched 集成时确认 6 处缺口并全部绕开，无需改上游：
 | 引用方式 | `include_str!` 静态打进二进制（D7：零外部 CDN、零 Node 构建） |
 
 ## 4. 参考仓库（只读，永不修改）
-- `/mnt/s790/project/solidtime/rust`：axum 0.8 + sea-orm 1.1 业务源码（M1 迁移源）。
-- `/mnt/s790/project/rumi-ocr`：共享后端门面范式（`core/src/backend.rs`）、离线内嵌与内容协商（`server/src/web.rs`/`http.rs`）、CPUI 0.4.3 壳层范式（`ui/src/bus.rs`/`main.rs`/`tray.rs`/`hotkey.rs`）。
+- `solidtime/rust`：axum 0.8 + sea-orm 1.1 业务源码（M1 迁移源）。
+- `rumi-ocr`：共享后端门面范式（`core/src/backend.rs`）、离线内嵌与内容协商（`server/src/web.rs`/`http.rs`）、CPUI 0.4.3 壳层范式（`ui/src/bus.rs`/`main.rs`/`tray.rs`/`hotkey.rs`）。
 
 ## 5. 单一 SQLite 红线验证（M0 门禁）
 - `cargo tree -i libsqlite3-sys` → 唯一 `libsqlite3-sys v0.30.1`，唯一路径 `sqlx-sqlite v0.8.6 ← sqlx ← sea-orm v1.1.20`（fdl_core 默认构建不含任何 sqlite crate）；

@@ -5,9 +5,9 @@ set -euo pipefail
 export LC_ALL=C
 
 REPO_ROOT="$(cd "$(dirname -- "$0")/.." && pwd)"
-SDK="${MACOS_SDK:-/home/banshan/.cache/jiyi-cross/MacOSX14.5.sdk}"
-DMG_BIN="${DMG_BIN:-/mnt/s790/cache/rumi-cross/bin/dmg}"
-AUDIT="${AUDIT_SCRIPT:-$HOME/.agents/skills/rust-cross-compile/scripts/audit_binary.py}"
+SDK="${MACOS_SDK:-}"
+DMG_BIN="${DMG_BIN:-$(command -v dmg || true)}"
+AUDIT="${AUDIT_SCRIPT:-}"
 VERSION="${VERSION:-0.1.0}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/dist}"
 TARGET="aarch64-apple-darwin"
@@ -21,9 +21,8 @@ for req in xorriso 7z python3; do
   command -v "$req" >/dev/null 2>&1 || { echo "Missing required tool: $req" >&2; exit 1; }
 done
 test -x /sbin/fsck.hfsplus || { echo "Missing /sbin/fsck.hfsplus" >&2; exit 1; }
-test -x "$DMG_BIN" || { echo "Missing executable dmg tool: $DMG_BIN" >&2; exit 1; }
-test -d "$SDK" || { echo "Missing macOS SDK: $SDK" >&2; exit 1; }
-test -f "$AUDIT" || { echo "Missing audit script: $AUDIT" >&2; exit 1; }
+test -n "$DMG_BIN" && test -x "$DMG_BIN" || { echo "Missing dmg tool. Set DMG_BIN=/path/to/dmg (from libdmg-hfsplus)." >&2; exit 1; }
+test -n "$SDK" && test -d "$SDK" || { echo "Missing macOS SDK. Set MACOS_SDK=/path/to/MacOSX14.5.sdk." >&2; exit 1; }
 
 mkdir -p "$OUT_DIR"
 
@@ -45,8 +44,12 @@ TARGET_DIR="$(
 
 UI_BIN="$TARGET_DIR/$TARGET/release/sjgl-ui"
 CLI_BIN="$TARGET_DIR/$TARGET/release/sjgl-cli"
-python3 "$AUDIT" macos "$UI_BIN" --arch arm64
-python3 "$AUDIT" macos "$CLI_BIN" --arch arm64
+if [[ -n "$AUDIT" && -f "$AUDIT" ]]; then
+  python3 "$AUDIT" macos "$UI_BIN" --arch arm64
+  python3 "$AUDIT" macos "$CLI_BIN" --arch arm64
+else
+  echo "INFO: AUDIT_SCRIPT not set; skipping Mach-O pre-audit."
+fi
 
 WORK="$(mktemp -d /tmp/sjgl-dmg-work.XXXXXX)"
 cleanup() {
@@ -329,8 +332,11 @@ print(f"Applications symlink extracted by 7z as: {link_target!r}")
 with open(hfs_path, "rb") as f:
     assert b"/Applications" in f.read(), "Raw HFS+ missing /Applications symlink target"
 
-print(run(["python3", audit_py, "macos", v_ui, "--arch", "arm64"]).stdout.strip())
-print(run(["python3", audit_py, "macos", v_cli, "--arch", "arm64"]).stdout.strip())
+if audit_py and os.path.isfile(audit_py):
+    print(run(["python3", audit_py, "macos", v_ui, "--arch", "arm64"]).stdout.strip())
+    print(run(["python3", audit_py, "macos", v_cli, "--arch", "arm64"]).stdout.strip())
+else:
+    print("INFO: AUDIT_SCRIPT not set; skipping Mach-O post-DMG audit.")
 
 os.replace(new_dmg, dmg_path)
 digest = sha256(dmg_path)
