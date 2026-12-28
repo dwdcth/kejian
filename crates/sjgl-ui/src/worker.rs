@@ -403,6 +403,144 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             bus.toast(ToastTone::Info, format!("已停止 {count} 个运行中计时器"));
             reload_and_send(st, bus).await?;
         }
+        WorkerCmd::CreateTimeEntry {
+            title,
+            project_id,
+            task_id,
+            start,
+            end,
+        } => {
+            let (backend, org_id, user_id, member_id) = require_ctx(st)?;
+            let ctx = local_parse_context();
+            let parsed = short_syntax::parse(&title, &ctx);
+            let resolved_proj = if project_id.is_some() {
+                project_id
+            } else if let Some(ref pname) = parsed.project {
+                projects::Entity::find()
+                    .filter(projects::Column::OrganizationId.eq(org_id))
+                    .filter(projects::Column::DeletedAt.is_null())
+                    .all(backend.db())
+                    .await?
+                    .into_iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(pname))
+                    .map(|p| p.id)
+            } else {
+                None
+            };
+            let clean_title = if title.trim().is_empty() {
+                "时间记录"
+            } else {
+                title.trim()
+            };
+            backend
+                .create_time_entry(
+                    org_id,
+                    user_id,
+                    member_id,
+                    resolved_proj,
+                    task_id,
+                    clean_title,
+                    true,
+                    vec![],
+                    start,
+                    end,
+                )
+                .await?;
+            bus.toast(
+                ToastTone::Success,
+                if end.is_none() {
+                    format!("计时已开始：{clean_title}")
+                } else {
+                    format!("已记录工时：{clean_title}")
+                },
+            );
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::UpdateTimeEntry {
+            entry_id,
+            title,
+            project_id,
+            start,
+            end,
+        } => {
+            let (backend, org_id, _, _) = require_ctx(st)?;
+            if let Err(e) = backend
+                .update_time_entry(
+                    org_id,
+                    entry_id,
+                    None,
+                    project_id,
+                    None,
+                    start,
+                    end,
+                    None,
+                    None,
+                    title,
+                    None,
+                )
+                .await
+            {
+                bus.send(AppMsg::Error(e.to_string()));
+                reload_and_send(st, bus).await?;
+                return Ok(());
+            }
+            bus.toast(ToastTone::Info, "时间记录已更新");
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::DeleteTimeEntry(entry_id) => {
+            let (backend, org_id, _, _) = require_ctx(st)?;
+            backend.delete_time_entry(org_id, entry_id).await?;
+            bus.toast(ToastTone::Info, "已删除时间记录");
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::SplitTimeEntry { entry_id, split_at } => {
+            let (backend, org_id, user_id, member_id) = require_ctx(st)?;
+            let existing = backend
+                .repos()
+                .time_entry_find_in_org(entry_id, org_id)
+                .await?
+                .ok_or_else(|| SjglError::NotFound("time entry".into()))?;
+            let Some(orig_end) = existing.end_ else {
+                return Err(SjglError::BadRequest("运行中的计时无法拆分，请先停止".into()));
+            };
+            let split_naive = split_at.naive_utc();
+            if split_naive <= existing.start || split_naive >= orig_end {
+                return Err(SjglError::BadRequest("拆分时间必须位于起止区间内部".into()));
+            }
+            let orig_end_utc = chrono::DateTime::<Utc>::from_naive_utc_and_offset(orig_end, Utc);
+            let tags: Vec<Uuid> = serde_json::from_value(existing.tags.clone()).unwrap_or_default();
+            backend
+                .update_time_entry(
+                    org_id,
+                    entry_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(Some(split_at)),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            backend
+                .create_time_entry(
+                    org_id,
+                    user_id,
+                    member_id,
+                    existing.project_id,
+                    existing.task_id,
+                    &existing.description,
+                    existing.billable,
+                    tags,
+                    split_at,
+                    Some(orig_end_utc),
+                )
+                .await?;
+            bus.toast(ToastTone::Success, "已拆分为两段连续时间记录");
+            reload_and_send(st, bus).await?;
+        }
         WorkerCmd::CreateTask {
             title,
             project_id,
@@ -1709,6 +1847,9 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
 
     let now_utc = Utc::now();
     let now_naive = now_utc.naive_utc();
+    let today_local = chrono::Local::now().date_naive();
+    let win_start = today_local - chrono::Duration::days(60);
+    let win_end = today_local + chrono::Duration::days(14);
     let db_entries = time_entries::Entity::find()
         .filter(time_entries::Column::OrganizationId.eq(org_id))
         .filter(time_entries::Column::DeletedAt.is_null())
@@ -1716,9 +1857,18 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
         .all(db)
         .await?;
     let mut running_timers = Vec::new();
-    let mut today_intervals: Vec<(Id, NaiveDateTime, NaiveDateTime)> = Vec::new();
+    let mut today_raw_intervals = Vec::new();
+    let mut today_cum = 0i64;
+    let mut timeline_blocks = Vec::new();
+    let mut blocks_by_date: BTreeMap<chrono::NaiveDate, Vec<(Id, NaiveDateTime, NaiveDateTime)>> =
+        BTreeMap::new();
     let mut report_map: BTreeMap<String, (i64, Vec<(NaiveDateTime, NaiveDateTime)>, i64, usize)> =
         BTreeMap::new();
+
+    use chrono::{Datelike, Timelike};
+    let to_local = |dt: NaiveDateTime| {
+        chrono::DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc).with_timezone(&chrono::Local)
+    };
 
     for e in &db_entries {
         let (pname, pcolor) = e
@@ -1733,10 +1883,10 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
                 .task_id
                 .and_then(|tid| task_names.get(&tid).cloned())
                 .unwrap_or_else(|| "未关联任务".into()),
-            "day" => s.format("%Y-%m-%d").to_string(),
-            "week" => s.format("%G-W%V").to_string(),
-            "month" => s.format("%Y-%m").to_string(),
-            "year" => s.format("%Y").to_string(),
+            "day" => to_local(s).format("%Y-%m-%d").to_string(),
+            "week" => to_local(s).format("%G-W%V").to_string(),
+            "month" => to_local(s).format("%Y-%m").to_string(),
+            "year" => to_local(s).format("%Y").to_string(),
             "billable" => if e.billable { "可计费" } else { "非计费" }.into(),
             "description" => {
                 let d = e.description.trim();
@@ -1762,56 +1912,141 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
         bucket.2 += cost;
         bucket.3 += 1;
 
+        let s_loc = to_local(s);
         if e.end_.is_none() && e.member_id == member_id {
             running_timers.push(RunningTimerVm {
                 id: e.id,
                 title: e.description.clone(),
                 project: pname.clone(),
                 elapsed_secs: secs,
-                started_hhmm: e.start.format("%H:%M").to_string(),
+                started_hhmm: s_loc.format("%H:%M").to_string(),
                 color: pcolor,
             });
         }
-        if e.start.date() == today_date {
-            today_intervals.push((e.id, s, en));
+        let d_loc = s_loc.date_naive();
+        if d_loc == today_local {
+            today_cum += secs;
+            today_raw_intervals.push((s, en));
+        }
+        if d_loc >= win_start && d_loc <= win_end {
+            blocks_by_date.entry(d_loc).or_default().push((e.id, s, en));
         }
     }
 
-    let lane_map = assign_lanes(&today_intervals);
-    let max_lanes = lane_map.values().copied().max().map(|m| m + 1).unwrap_or(1);
-    let mut timeline_blocks = Vec::new();
-    let mut today_cum = 0i64;
-    let mut today_raw_intervals = Vec::new();
-    for (id, s, en) in &today_intervals {
-        let secs = (*en - *s).num_seconds().max(0);
-        today_cum += secs;
-        today_raw_intervals.push((*s, *en));
-        if let Some(entry) = db_entries.iter().find(|e| &e.id == id) {
-            let (pname, pcolor) = entry
-                .project_id
-                .and_then(|pid| proj_names.get(&pid).cloned())
-                .unwrap_or_else(|| ("未归属".into(), 0x3B63D6));
-            let smin = s.format("%H").to_string().parse::<i32>().unwrap_or(9) * 60
-                + s.format("%M").to_string().parse::<i32>().unwrap_or(0);
-            let emin = en.format("%H").to_string().parse::<i32>().unwrap_or(10) * 60
-                + en.format("%M").to_string().parse::<i32>().unwrap_or(0);
-            timeline_blocks.push(TimelineBlock {
-                id: *id,
-                title: entry.description.clone(),
-                project: pname,
-                kind: BlockKind::Actual,
-                day_idx: 0,
-                start_min: smin,
-                end_min: emin.max(smin + 15),
-                lane: lane_map.get(id).copied().unwrap_or(0),
-                lane_count: max_lanes,
-                color: pcolor,
-                running: entry.end_.is_none(),
-                pinned: false,
-            });
+    for (date, intervals) in blocks_by_date {
+        let lane_map = assign_lanes(&intervals);
+        let max_lanes = lane_map.values().copied().max().map(|m| m + 1).unwrap_or(1);
+        for (id, s, en) in intervals {
+            if let Some(entry) = db_entries.iter().find(|e| e.id == id) {
+                let (pname, pcolor) = entry
+                    .project_id
+                    .and_then(|pid| proj_names.get(&pid).cloned())
+                    .unwrap_or_else(|| ("未归属".into(), 0x3B63D6));
+                let s_loc = to_local(s);
+                let en_loc = to_local(en);
+                let smin = (s_loc.hour() * 60 + s_loc.minute()) as i32;
+                let emin = if en_loc.date_naive() > date {
+                    1440
+                } else {
+                    (en_loc.hour() * 60 + en_loc.minute()) as i32
+                };
+                timeline_blocks.push(TimelineBlock {
+                    id,
+                    title: entry.description.clone(),
+                    project: pname,
+                    project_id: entry.project_id,
+                    task_id: entry.task_id,
+                    tags: crate::timeline_canvas::extract_inline_tags(&entry.description),
+                    kind: BlockKind::Actual,
+                    date,
+                    day_idx: date.weekday().num_days_from_monday() as usize,
+                    start_min: smin.clamp(0, 1435),
+                    end_min: emin.clamp(smin + 5, 1440),
+                    lane: lane_map.get(&id).copied().unwrap_or(0),
+                    lane_count: max_lanes,
+                    color: pcolor,
+                    running: entry.end_.is_none(),
+                    pinned: false,
+                });
+            }
         }
     }
     let today_wall = sjgl_core::aggregation::wall_clock_seconds(&today_raw_intervals);
+
+    // 补充排班计划块与固定日程块（对齐演示与真实库时间轴）
+    for t in &db_tasks {
+        if let (Some(ss), Some(se)) = (t.scheduled_start, t.scheduled_end) {
+            let s_loc = ss.with_timezone(&chrono::Local);
+            let e_loc = se.with_timezone(&chrono::Local);
+            let d = s_loc.date_naive();
+            if d >= win_start && d <= win_end {
+                let smin = (s_loc.hour() * 60 + s_loc.minute()) as i32;
+                let emin = if e_loc.date_naive() > d {
+                    1440
+                } else {
+                    (e_loc.hour() * 60 + e_loc.minute()) as i32
+                };
+                let (pname, pcolor) = t
+                    .project_id
+                    .and_then(|pid| proj_names.get(&pid).cloned())
+                    .unwrap_or_else(|| ("收件箱".into(), 0xD97706));
+                timeline_blocks.push(TimelineBlock {
+                    id: t.id,
+                    title: t.name.clone(),
+                    project: pname,
+                    project_id: t.project_id,
+                    task_id: Some(t.id),
+                    tags: crate::timeline_canvas::extract_inline_tags(&t.name),
+                    kind: BlockKind::Planned,
+                    date: d,
+                    day_idx: d.weekday().num_days_from_monday() as usize,
+                    start_min: smin.clamp(0, 1435),
+                    end_min: emin.clamp(smin + 15, 1440),
+                    lane: 0,
+                    lane_count: 1,
+                    color: pcolor,
+                    running: false,
+                    pinned: t.schedule_pinned,
+                });
+            }
+        }
+    }
+    let db_fixed = sjgl_core::entities::fixed_events::Entity::find()
+        .filter(sjgl_core::entities::fixed_events::Column::OrganizationId.eq(org_id))
+        .filter(sjgl_core::entities::fixed_events::Column::DeletedAt.is_null())
+        .all(db)
+        .await?;
+    for fe in db_fixed {
+        let s_loc = fe.start.with_timezone(&chrono::Local);
+        let e_loc = fe.end.with_timezone(&chrono::Local);
+        let d = s_loc.date_naive();
+        if d >= win_start && d <= win_end {
+            let smin = (s_loc.hour() * 60 + s_loc.minute()) as i32;
+            let emin = if e_loc.date_naive() > d {
+                1440
+            } else {
+                (e_loc.hour() * 60 + e_loc.minute()) as i32
+            };
+            timeline_blocks.push(TimelineBlock {
+                id: fe.id,
+                title: fe.title.clone(),
+                project: "固定日程".into(),
+                project_id: None,
+                task_id: None,
+                tags: crate::timeline_canvas::extract_inline_tags(&fe.title),
+                kind: BlockKind::Fixed,
+                date: d,
+                day_idx: d.weekday().num_days_from_monday() as usize,
+                start_min: smin.clamp(0, 1435),
+                end_min: emin.clamp(smin + 15, 1440),
+                lane: 0,
+                lane_count: 1,
+                color: 0x64748B,
+                running: false,
+                pinned: true,
+            });
+        }
+    }
 
     let report_rows: Vec<ReportRowVm> = report_map
         .into_iter()

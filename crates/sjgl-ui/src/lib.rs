@@ -14,6 +14,7 @@ pub mod rich_canvas;
 pub mod state;
 pub mod sync_engine;
 pub mod theme;
+pub mod timeline_canvas;
 pub mod tray;
 pub mod views;
 pub mod worker;

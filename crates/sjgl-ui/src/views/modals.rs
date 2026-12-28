@@ -4,7 +4,7 @@
 //! - 一次性 bool 触发器（`show_*_modal`）消费一次后调用 `ui.open_dialog(...)`；
 //! - `App::ui` 在调用本函数前记录 `modal_was_open`，阻止 `Esc` 误隐藏主窗。
 
-use cpui::{Color, IconName, Key, Shortcut, Style, Tone, Ui};
+use cpui::{Color, IconName, Key, Shortcut, Sizing, Style, Tone, Ui};
 use sjgl_core::{Id, Resolution};
 
 use crate::app::SjglApp;
@@ -15,12 +15,14 @@ pub const DLG_CONFLICT: &str = "sjgl-conflict-modal";
 pub const DLG_AI_CONFIRM: &str = "sjgl-ai-confirm-modal";
 pub const DLG_HELP: &str = "sjgl-help-modal";
 pub const DLG_COMMAND_PALETTE: &str = "sjgl-command-palette";
+pub const DLG_TIME_RECORD_EDIT: &str = "sjgl-time-record-edit";
 
 pub fn any_open(ui: &Ui<'_>) -> bool {
     ui.is_dialog_open(DLG_CONFLICT)
         || ui.is_dialog_open(DLG_AI_CONFIRM)
         || ui.is_dialog_open(DLG_HELP)
         || ui.is_dialog_open(DLG_COMMAND_PALETTE)
+        || ui.is_dialog_open(DLG_TIME_RECORD_EDIT)
 }
 
 pub fn render_all(app: &mut SjglApp, ui: &mut Ui<'_>) {
@@ -28,6 +30,7 @@ pub fn render_all(app: &mut SjglApp, ui: &mut Ui<'_>) {
     render_ai_confirm_modal(app, ui);
     render_help_modal(app, ui);
     render_command_palette(app, ui);
+    render_time_record_modal(app, ui);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -403,6 +406,13 @@ fn render_help_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
                 help_row(ui, "/ 菜单：Tab / Enter / Home / End / Ctrl+N/P", "键盘高速浏览并插入块命令");
                 help_row(ui, "Esc", "优先关闭当前浮层或弹窗；无弹窗时隐藏主窗至托盘");
                 divider_h(ui, t.border);
+                help_row(ui, "时间轴 · 拖拽空白", "拉选起止时段并弹出补录对话框（磁吸邻近块边缘）");
+                help_row(ui, "时间轴 · 拖上下边缘 / 整块", "直接调整起止时间或跨天移动（按住 Shift 1 分钟微调）");
+                help_row(ui, "时间轴 · 双击空白 / 记录", "空白自动填补相邻空隙补录；记录直接打开编辑弹窗");
+                help_row(ui, "时间轴 · ⌘+滚轮 / 双指 / = - 0", "缩放时间刻度 · 0 复位工作时段 (08:00–19:00)");
+                help_row(ui, "时间轴 · ← / → / T / D / W / N / R", "切换周期 · 今天 · 日/周 · 智能补录 · 启停主计时");
+                help_row(ui, "时间轴 · Delete / Enter / #标签", "删/编选中块；点击标签 pill 筛选高亮，右键直接开表");
+                divider_h(ui, t.border);
                 ui.row().w_fill().justify_end().children(|ui| {
                     if ui.button("知道了").primary().small().clicked() {
                         close_now = true;
@@ -596,6 +606,519 @@ fn render_command_palette(app: &mut SjglApp, ui: &mut Ui<'_>) {
         }
     } else if close_now {
         ui.close_dialog(DLG_COMMAND_PALETTE);
+    }
+}
+
+fn render_time_record_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
+    if app.show_time_record_modal {
+        app.show_time_record_modal = false;
+        ui.open_dialog(DLG_TIME_RECORD_EDIT);
+    }
+    if !ui.is_dialog_open(DLG_TIME_RECORD_EDIT) {
+        return;
+    }
+
+    use crate::state::{TimeRecordHelperTab, TimeRecordMode};
+    use crate::timeline_canvas::{
+        extract_inline_tags, format_duration_hm, format_hhmm, parse_duration_input, parse_hhmm,
+    };
+    use chrono::Timelike;
+
+    let t = ui.theme();
+    let accent = t.accent;
+    let border = t.border;
+    let muted_fg = t.muted_foreground;
+    let shift = ui.input().shift;
+    let step_m = if shift { 15 } else { 5 };
+
+    let is_edit = app.time_record_modal.editing_id.is_some();
+    let locked_completed = is_edit && app.time_record_modal.editing_was_completed;
+    let editing_id = app.time_record_modal.editing_id;
+    let dlg_title = if is_edit {
+        "编辑时间记录"
+    } else {
+        "新建时间记录"
+    };
+
+    // 汇总最近活动与常用 #tag 供快捷下拉托盘使用
+    let mut recent_descs: Vec<String> = Vec::new();
+    let mut recent_tags: Vec<String> = Vec::new();
+    for b in app.snap.timeline_blocks.iter().rev() {
+        if b.kind == crate::state::BlockKind::Actual {
+            let trimmed = b.title.trim();
+            if !trimmed.is_empty()
+                && !recent_descs
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(trimmed))
+                && recent_descs.len() < 6
+            {
+                recent_descs.push(trimmed.to_string());
+            }
+        }
+        for tg in &b.tags {
+            if !recent_tags.iter().any(|x| x.eq_ignore_ascii_case(tg)) && recent_tags.len() < 10 {
+                recent_tags.push(tg.clone());
+            }
+        }
+    }
+    let proj_opts: Vec<(String, String)> = std::iter::once((String::new(), "未归属项目".into()))
+        .chain(
+            app.snap
+                .projects
+                .iter()
+                .map(|p| (p.id.to_string(), p.name.clone())),
+        )
+        .collect();
+
+    let mut save_now = false;
+    let mut cancel_now = false;
+    let mut delete_now = false;
+    let mut split_now = false;
+    let mut resume_now = false;
+    let mut snap_prev_now = false;
+    let mut snap_next_now = false;
+    let mut sync_duration_from_bounds = false;
+    let mut apply_duration_to_end = false;
+
+    ui.dialog(DLG_TIME_RECORD_EDIT)
+        .title(dlg_title)
+        .children(|ui| {
+            ui.column().w_fill().gap(12).children(|ui| {
+                // ── 1. 描述（对齐 TimeTagger：图标标题 + 自动聚焦输入框 + 最近/标签/预设快捷条 + 实时标签回显）──
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.row().gap(6).items_center().children(|ui| {
+                        ui.icon(IconName::Edit).size(14).text_color(accent);
+                        ui.text("描述").text_sm().font_semibold();
+                    });
+                    let desc_resp = ui
+                        .text_input(&mut app.time_record_modal.description)
+                        .placeholder("输入工作内容，支持 #标签 与 +项目名…")
+                        .w_fill()
+                        .response();
+                    if app.time_record_modal.focus_desc_req {
+                        ui.focus(&desc_resp);
+                        app.time_record_modal.focus_desc_req = false;
+                    }
+                    if desc_resp.submitted() {
+                        save_now = true;
+                    }
+
+                    // 描述栏下方：左 = 实时标签回显，右 = 最近/标签/预设 快捷开关
+                    let parsed_tags = extract_inline_tags(&app.time_record_modal.description);
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .children(|ui| {
+                            ui.flow()
+                                .w(Sizing::FILL)
+                                .gap(4)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text("标签：").text_sm().muted();
+                                    if parsed_tags.is_empty() {
+                                        ui.badge("#未分类").tone(Tone::Neutral);
+                                    } else {
+                                        for tg in &parsed_tags {
+                                            ui.badge(format!("#{tg}")).tone(Tone::Warning);
+                                        }
+                                    }
+                                });
+                            ui.row().gap(4).items_center().children(|ui| {
+                                for (tab, lbl) in [
+                                    (TimeRecordHelperTab::Recent, "最近 ▾"),
+                                    (TimeRecordHelperTab::Tags, "标签 ▾"),
+                                    (TimeRecordHelperTab::Presets, "项目 ▾"),
+                                ] {
+                                    let active = app.time_record_modal.helper_tab == Some(tab);
+                                    let btn = if active {
+                                        ui.button(lbl).primary().small()
+                                    } else {
+                                        ui.button(lbl).outline().small()
+                                    };
+                                    if btn.clicked() {
+                                        app.time_record_modal.helper_tab =
+                                            if active { None } else { Some(tab) };
+                                    }
+                                }
+                            });
+                        });
+
+                    // 展开的快捷选择托盘
+                    if let Some(htab) = app.time_record_modal.helper_tab {
+                        ui.container(inner_card_style(&t).p(8).gap(5))
+                            .children(|ui| {
+                                ui.flow().w_fill().gap(4).items_center().children(|ui| {
+                                    match htab {
+                                        TimeRecordHelperTab::Recent => {
+                                            if recent_descs.is_empty() {
+                                                ui.text("暂无最近记录").text_sm().muted();
+                                            }
+                                            for desc in &recent_descs {
+                                                ui.key(format!("tr-rec-{desc}"), |ui| {
+                                                    if ui.button(desc).outline().small().clicked() {
+                                                        app.time_record_modal.description =
+                                                            desc.clone();
+                                                        app.time_record_modal.helper_tab = None;
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        TimeRecordHelperTab::Tags => {
+                                            if recent_tags.is_empty() {
+                                                ui.text("暂无常用标签").text_sm().muted();
+                                            }
+                                            for tg in &recent_tags {
+                                                let exists = parsed_tags
+                                                    .iter()
+                                                    .any(|x| x.eq_ignore_ascii_case(tg));
+                                                ui.key(format!("tr-tag-{tg}"), |ui| {
+                                                    let btn = if exists {
+                                                        ui.button(format!("#{tg}"))
+                                                            .primary()
+                                                            .small()
+                                                    } else {
+                                                        ui.button(format!("#{tg}"))
+                                                            .outline()
+                                                            .small()
+                                                    };
+                                                    if btn.clicked() && !exists {
+                                                        let d =
+                                                            &mut app.time_record_modal.description;
+                                                        if !d.is_empty() && !d.ends_with(' ') {
+                                                            d.push(' ');
+                                                        }
+                                                        d.push('#');
+                                                        d.push_str(tg);
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        TimeRecordHelperTab::Presets => {
+                                            for (pid, pname) in &proj_opts {
+                                                let selected =
+                                                    app.time_record_modal.project_id_str == *pid;
+                                                ui.key(format!("tr-proj-{pid}"), |ui| {
+                                                    let btn = if selected {
+                                                        ui.button(pname).primary().small()
+                                                    } else {
+                                                        ui.button(pname).outline().small()
+                                                    };
+                                                    if btn.clicked() {
+                                                        app.time_record_modal.project_id_str =
+                                                            pid.clone();
+                                                        app.time_record_modal.helper_tab = None;
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                });
+
+                divider_h(ui, border);
+
+                // ── 2. 时间（对齐 TimeTagger 三态模式 + 行级 +/- 步进 + 时长反算结束时间）──
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .children(|ui| {
+                            ui.row().gap(6).items_center().children(|ui| {
+                                ui.icon(IconName::Clock).size(14).text_color(accent);
+                                ui.text("时间").text_sm().font_semibold();
+                            });
+                            if locked_completed {
+                                ui.badge("已完成记录（不可重启为运行中）").tone(Tone::Neutral);
+                            } else {
+                                ui.segmented(&mut app.time_record_modal.mode)
+                                    .small()
+                                    .children(|g| {
+                                        g.item(TimeRecordMode::StartNow, "现在开始");
+                                        g.item(TimeRecordMode::StartedEarlier, "更早开始");
+                                        g.item(TimeRecordMode::AlreadyDone, "已完成");
+                                    });
+                            }
+                        });
+
+                    if app.time_record_modal.mode == TimeRecordMode::StartNow {
+                        let now_str = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+                        ui.container(inner_card_style(&t).p(9)).children(|ui| {
+                            ui.row().gap(6).items_center().children(|ui| {
+                                ui.icon(IconName::Play).size(14).text_color(t.success);
+                                ui.text(format!("将从当前时刻（{now_str}）立即启动实时计时"))
+                                    .text_sm()
+                                    .muted();
+                            });
+                        });
+                    } else {
+                        // 开始行
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            ui.icon(IconName::Play).size(14).text_color(muted_fg);
+                            ui.text_input(&mut app.time_record_modal.date_str)
+                                .placeholder("YYYY-MM-DD")
+                                .small()
+                                .w(116);
+                            if ui
+                                .text_input(&mut app.time_record_modal.start_hhmm)
+                                .placeholder("HH:MM")
+                                .small()
+                                .w(74)
+                                .changed()
+                            {
+                                sync_duration_from_bounds = true;
+                            }
+                            if ui
+                                .button("+")
+                                .outline()
+                                .small()
+                                .tooltip("增加 5 分钟（Shift +15m）")
+                                .clicked()
+                                && let Some(s) = parse_hhmm(&app.time_record_modal.start_hhmm)
+                            {
+                                app.time_record_modal.start_hhmm =
+                                    format_hhmm((s + step_m).min(1435));
+                                sync_duration_from_bounds = true;
+                            }
+                            if ui
+                                .button("−")
+                                .outline()
+                                .small()
+                                .tooltip("减少 5 分钟（Shift -15m）")
+                                .clicked()
+                                && let Some(s) = parse_hhmm(&app.time_record_modal.start_hhmm)
+                            {
+                                app.time_record_modal.start_hhmm = format_hhmm((s - step_m).max(0));
+                                sync_duration_from_bounds = true;
+                            }
+                            if is_edit && ui.button("贴齐前块").ghost().small().clicked() {
+                                snap_prev_now = true;
+                            }
+                        });
+
+                        // 结束行 + 时长行（仅「已完成」模式展示）
+                        if app.time_record_modal.mode == TimeRecordMode::AlreadyDone {
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.icon(IconName::Stop).size(14).text_color(muted_fg);
+                                ui.text_input(&mut app.time_record_modal.end_date_str)
+                                    .placeholder("YYYY-MM-DD")
+                                    .small()
+                                    .w(116);
+                                if ui
+                                    .text_input(&mut app.time_record_modal.end_hhmm)
+                                    .placeholder("HH:MM")
+                                    .small()
+                                    .w(74)
+                                    .changed()
+                                {
+                                    sync_duration_from_bounds = true;
+                                }
+                                if ui
+                                    .button("+")
+                                    .outline()
+                                    .small()
+                                    .tooltip("增加 5 分钟（Shift +15m）")
+                                    .clicked()
+                                    && let Some(e) = parse_hhmm(&app.time_record_modal.end_hhmm)
+                                {
+                                    app.time_record_modal.end_hhmm =
+                                        format_hhmm((e + step_m).min(1440));
+                                    sync_duration_from_bounds = true;
+                                }
+                                if ui
+                                    .button("−")
+                                    .outline()
+                                    .small()
+                                    .tooltip("减少 5 分钟（Shift -15m）")
+                                    .clicked()
+                                    && let Some(e) = parse_hhmm(&app.time_record_modal.end_hhmm)
+                                {
+                                    app.time_record_modal.end_hhmm =
+                                        format_hhmm((e - step_m).max(5));
+                                    sync_duration_from_bounds = true;
+                                }
+                                if is_edit && ui.button("贴齐后块").ghost().small().clicked() {
+                                    snap_next_now = true;
+                                }
+                            });
+
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.icon(IconName::Timer).size(14).text_color(muted_fg);
+                                ui.text("时长").text_sm().muted();
+                                let dur_inp = ui
+                                    .text_input(&mut app.time_record_modal.duration_str)
+                                    .placeholder("0h 29m")
+                                    .small()
+                                    .w(104)
+                                    .response();
+                                if dur_inp.changed() || dur_inp.submitted() {
+                                    apply_duration_to_end = true;
+                                }
+                                if ui.button("结束=现在").outline().small().clicked() {
+                                    let now = chrono::Local::now();
+                                    app.time_record_modal.end_date_str =
+                                        now.date_naive().format("%Y-%m-%d").to_string();
+                                    app.time_record_modal.end_hhmm =
+                                        format_hhmm((now.hour() * 60 + now.minute()) as i32);
+                                    sync_duration_from_bounds = true;
+                                }
+                                let valid_dur = match (
+                                    parse_hhmm(&app.time_record_modal.start_hhmm),
+                                    parse_hhmm(&app.time_record_modal.end_hhmm),
+                                ) {
+                                    (Some(s), Some(e))
+                                        if e > s
+                                            || app.time_record_modal.end_date_str
+                                                > app.time_record_modal.date_str =>
+                                    {
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                if !valid_dur {
+                                    ui.badge("结束须晚于开始").tone(Tone::Danger);
+                                }
+                            });
+                        }
+                    }
+
+                    // 项目归属行
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text("归属项目").text_sm().muted();
+                        ui.select(&mut app.time_record_modal.project_id_str, &proj_opts)
+                            .small()
+                            .w(210);
+                    });
+                });
+
+                divider_h(ui, border);
+
+                // ── 3. 操作栏 ──
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.row().gap(6).items_center().children(|ui| {
+                            if is_edit {
+                                if ui
+                                    .button("删除")
+                                    .danger()
+                                    .small()
+                                    .icon(IconName::Trash)
+                                    .clicked()
+                                {
+                                    delete_now = true;
+                                }
+                                if !app.time_record_modal.is_running()
+                                    && ui.button("中间拆分").outline().small().clicked()
+                                {
+                                    split_now = true;
+                                }
+                                if ui
+                                    .button("继续计时")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Play)
+                                    .clicked()
+                                {
+                                    resume_now = true;
+                                }
+                            }
+                        });
+                        ui.row().gap(6).items_center().children(|ui| {
+                            if ui.button("取消").ghost().small().clicked() {
+                                cancel_now = true;
+                            }
+                            if ui
+                                .button(if is_edit { "保存" } else { "创建" })
+                                .primary()
+                                .small()
+                                .icon(if is_edit {
+                                    IconName::Save
+                                } else {
+                                    IconName::Plus
+                                })
+                                .clicked()
+                            {
+                                save_now = true;
+                            }
+                        });
+                    });
+            });
+        });
+
+    if sync_duration_from_bounds
+        && let (Some(s), Some(e)) = (
+            parse_hhmm(&app.time_record_modal.start_hhmm),
+            parse_hhmm(&app.time_record_modal.end_hhmm),
+        )
+        && e > s
+    {
+        app.time_record_modal.duration_str = format_duration_hm(e - s);
+    }
+    if apply_duration_to_end
+        && let (Some(s), Some(mins)) = (
+            parse_hhmm(&app.time_record_modal.start_hhmm),
+            parse_duration_input(&app.time_record_modal.duration_str),
+        )
+    {
+        let total = s + mins;
+        if total <= 1440 {
+            app.time_record_modal.end_date_str = app.time_record_modal.date_str.clone();
+            app.time_record_modal.end_hhmm = format_hhmm(total);
+        } else if let Ok(d) =
+            chrono::NaiveDate::parse_from_str(app.time_record_modal.date_str.trim(), "%Y-%m-%d")
+        {
+            let days = total / 1440;
+            let rem = total % 1440;
+            app.time_record_modal.end_date_str =
+                (d + chrono::Duration::days(i64::from(days)))
+                    .format("%Y-%m-%d")
+                    .to_string();
+            app.time_record_modal.end_hhmm = format_hhmm(rem);
+        }
+    }
+
+    if save_now {
+        if app.submit_time_record_modal() {
+            ui.close_dialog(DLG_TIME_RECORD_EDIT);
+        }
+    } else if cancel_now {
+        ui.close_dialog(DLG_TIME_RECORD_EDIT);
+    } else if delete_now && let Some(id) = editing_id {
+        app.delete_timeline_block(id);
+        ui.close_dialog(DLG_TIME_RECORD_EDIT);
+    } else if split_now && let Some(id) = editing_id {
+        app.split_timeline_block(id);
+        ui.close_dialog(DLG_TIME_RECORD_EDIT);
+    } else if resume_now && let Some(id) = editing_id {
+        app.resume_timeline_block(id);
+        ui.close_dialog(DLG_TIME_RECORD_EDIT);
+    } else if snap_prev_now && let Some(id) = editing_id {
+        app.snap_timeline_block_to_neighbor(id, true);
+        if let Some(blk) = app.snap.timeline_blocks.iter().find(|b| b.id == id) {
+            app.time_record_modal.start_hhmm = format_hhmm(blk.start_min);
+            if blk.end_min > blk.start_min {
+                app.time_record_modal.duration_str =
+                    format_duration_hm(blk.end_min - blk.start_min);
+            }
+        }
+    } else if snap_next_now && let Some(id) = editing_id {
+        app.snap_timeline_block_to_neighbor(id, false);
+        if let Some(blk) = app.snap.timeline_blocks.iter().find(|b| b.id == id) {
+            app.time_record_modal.end_hhmm = format_hhmm(blk.end_min);
+            if blk.end_min > blk.start_min {
+                app.time_record_modal.duration_str =
+                    format_duration_hm(blk.end_min - blk.start_min);
+            }
+        }
     }
 }
 

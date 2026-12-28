@@ -45,6 +45,25 @@ pub enum WorkerCmd {
     },
     StopTimer(Id),
     StopAllTimers,
+    CreateTimeEntry {
+        title: String,
+        project_id: Option<Id>,
+        task_id: Option<Id>,
+        start: chrono::DateTime<chrono::Utc>,
+        end: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    UpdateTimeEntry {
+        entry_id: Id,
+        title: Option<String>,
+        project_id: Option<Option<Id>>,
+        start: Option<chrono::DateTime<chrono::Utc>>,
+        end: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    },
+    DeleteTimeEntry(Id),
+    SplitTimeEntry {
+        entry_id: Id,
+        split_at: chrono::DateTime<chrono::Utc>,
+    },
     CreateTask {
         title: String,
         project_id: Option<Id>,

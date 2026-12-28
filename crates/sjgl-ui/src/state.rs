@@ -136,8 +136,8 @@ pub fn format_zh_date_badge(date: chrono::NaiveDate) -> String {
     format!("{} 周{}", date.format("%Y-%m-%d"), weekday_zh(date.weekday()))
 }
 
-/// 生成当周周一至周五的表头，如 `["周一 12/21", ..., "周五 12/25"]`。
-pub fn format_week_headers(today: chrono::NaiveDate) -> [String; 5] {
+/// 生成当周周一至周日的表头，如 `["周一 12/28", ..., "周日 01/03"]`。
+pub fn format_week_headers(today: chrono::NaiveDate) -> [String; 7] {
     use chrono::Datelike;
     let monday = today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
     std::array::from_fn(|i| {
@@ -218,10 +218,15 @@ pub struct TimelineBlock {
     pub id: Id,
     pub title: String,
     pub project: String,
+    pub project_id: Option<Id>,
+    pub task_id: Option<Id>,
+    pub tags: Vec<String>,
     pub kind: BlockKind,
-    /// 0..=6（周视图中的列；日视图统一使用 0）。
+    /// 本地自然日（用于日/周跨天导航、筛选与拖拽更新）。
+    pub date: chrono::NaiveDate,
+    /// 0..=6（兼容字段；渲染层优先按 `date` 对齐可见日期列）。
     pub day_idx: usize,
-    /// 相对于当日 00:00 的分钟数（如 9:00 = 540）。
+    /// 相对于当日 00:00 的分钟数（0..=1440）。
     pub start_min: i32,
     pub end_min: i32,
     pub lane: usize,
@@ -229,6 +234,49 @@ pub struct TimelineBlock {
     pub color: u32,
     pub running: bool,
     pub pinned: bool,
+}
+
+/// 新建/编辑时间记录弹窗模式（对齐 TimeTagger 三态：现在开始 / 更早开始 / 已完成）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimeRecordMode {
+    StartNow,
+    StartedEarlier,
+    #[default]
+    AlreadyDone,
+}
+
+/// 弹窗描述栏下方展开的快捷辅助面板。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeRecordHelperTab {
+    Recent,
+    Tags,
+    Presets,
+}
+
+/// 时间记录新建/编辑弹窗表单状态（TimeTagger 风格快速补录与微调）。
+#[derive(Debug, Clone, Default)]
+pub struct TimeRecordModalState {
+    pub editing_id: Option<Id>,
+    pub editing_was_completed: bool,
+    pub mode: TimeRecordMode,
+    pub description: String,
+    pub project_id_str: String,
+    pub date_str: String,
+    pub end_date_str: String,
+    pub start_hhmm: String,
+    pub end_hhmm: String,
+    pub duration_str: String,
+    pub helper_tab: Option<TimeRecordHelperTab>,
+    pub focus_desc_req: bool,
+}
+
+impl TimeRecordModalState {
+    pub fn is_running(&self) -> bool {
+        matches!(
+            self.mode,
+            TimeRecordMode::StartNow | TimeRecordMode::StartedEarlier
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1077,120 +1125,203 @@ impl WorkspaceSnapshot {
                     task_count: 1,
                 },
             ],
-            timeline_blocks: vec![
-                TimelineBlock {
-                    id: Uuid::from_u128(0x6001),
-                    title: "晨会 · Sprint 14 同步".into(),
-                    project: "固定日程".into(),
-                    kind: BlockKind::Fixed,
-                    day_idx: 0,
-                    start_min: 9 * 60,
-                    end_min: 9 * 60 + 30,
-                    lane: 0,
-                    lane_count: 1,
-                    color: 0x64748B,
-                    running: false,
-                    pinned: true,
-                },
-                TimelineBlock {
-                    id: Uuid::from_u128(0x6002),
-                    title: "实现 SlotPacker 15min 装箱".into(),
-                    project: "sjgl 桌面工作台".into(),
-                    kind: BlockKind::Actual,
-                    day_idx: 0,
-                    start_min: 9 * 60 + 45,
-                    end_min: 11 * 60 + 30,
-                    lane: 0,
-                    lane_count: 2,
-                    color: 0x3B63D6,
-                    running: false,
-                    pinned: false,
-                },
-                TimelineBlock {
-                    id: Uuid::from_u128(0x6003),
-                    title: "Code Review · PR #42 3-way merge".into(),
-                    project: "双向同步引擎 v1".into(),
-                    kind: BlockKind::Actual,
-                    day_idx: 0,
-                    start_min: 10 * 60 + 30,
-                    end_min: 11 * 60 + 45,
-                    lane: 1,
-                    lane_count: 2,
-                    color: 0x0D9488,
-                    running: false,
-                    pinned: false,
-                },
-                TimelineBlock {
-                    id: Uuid::from_u128(0x6004),
-                    title: "联调 CPUI 0.4.3 离屏截图".into(),
-                    project: "sjgl 桌面工作台".into(),
-                    kind: BlockKind::Actual,
-                    day_idx: 0,
-                    start_min: 13 * 60 + 30,
-                    end_min: 15 * 60 + 10,
-                    lane: 0,
-                    lane_count: 2,
-                    color: 0x3B63D6,
-                    running: true,
-                    pinned: false,
-                },
-                TimelineBlock {
-                    id: Uuid::from_u128(0x6005),
-                    title: "撰写 D13 锚点设计笔记".into(),
-                    project: "Quiet.md 迁移文档".into(),
-                    kind: BlockKind::Actual,
-                    day_idx: 0,
-                    start_min: 14 * 60,
-                    end_min: 15 * 60 + 10,
-                    lane: 1,
-                    lane_count: 2,
-                    color: 0x7C3AED,
-                    running: true,
-                    pinned: false,
-                },
-                TimelineBlock {
-                    id: Uuid::from_u128(0x6006),
-                    title: "自动排班冲突回归测试".into(),
-                    project: "sjgl 桌面工作台".into(),
-                    kind: BlockKind::Planned,
-                    day_idx: 0,
-                    start_min: 15 * 60 + 30,
-                    end_min: 17 * 60,
-                    lane: 0,
-                    lane_count: 1,
-                    color: 0xD97706,
-                    running: false,
-                    pinned: true,
-                },
-                TimelineBlock {
-                    id: Uuid::from_u128(0x6007),
-                    title: "客户验收周会 (UTC+8)".into(),
-                    project: "固定日程".into(),
-                    kind: BlockKind::Fixed,
-                    day_idx: 1,
-                    start_min: 10 * 60,
-                    end_min: 11 * 60,
-                    lane: 0,
-                    lane_count: 1,
-                    color: 0x64748B,
-                    running: false,
-                    pinned: true,
-                },
-                TimelineBlock {
-                    id: Uuid::from_u128(0x6008),
-                    title: "SiYuan .sy 资源包验证".into(),
-                    project: "Quiet.md 迁移文档".into(),
-                    kind: BlockKind::Planned,
-                    day_idx: 2,
-                    start_min: 13 * 60 + 30,
-                    end_min: 16 * 60,
-                    lane: 0,
-                    lane_count: 1,
-                    color: 0x7C3AED,
-                    running: false,
-                    pinned: false,
-                },
-            ],
+            timeline_blocks: {
+                use chrono::Datelike;
+                let today = chrono::Local::now().date_naive();
+                let monday = today
+                    - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+                let day_d = |offset: i64| today + chrono::Duration::days(offset);
+                let mon_offset = |idx: i64| monday + chrono::Duration::days(idx);
+                let mut blocks = vec![
+                    TimelineBlock {
+                        id: Uuid::from_u128(0x6001),
+                        title: "晨会 · Sprint 14 同步 #会议".into(),
+                        project: "固定日程".into(),
+                        project_id: None,
+                        task_id: None,
+                        tags: vec!["会议".into()],
+                        kind: BlockKind::Fixed,
+                        date: today,
+                        day_idx: today.weekday().num_days_from_monday() as usize,
+                        start_min: 9 * 60,
+                        end_min: 9 * 60 + 30,
+                        lane: 0,
+                        lane_count: 1,
+                        color: 0x64748B,
+                        running: false,
+                        pinned: true,
+                    },
+                    TimelineBlock {
+                        id: Uuid::from_u128(0x6002),
+                        title: "实现 SlotPacker 15min 装箱 #开发".into(),
+                        project: "sjgl 桌面工作台".into(),
+                        project_id: Some(p_core),
+                        task_id: Some(t3),
+                        tags: vec!["开发".into()],
+                        kind: BlockKind::Actual,
+                        date: today,
+                        day_idx: today.weekday().num_days_from_monday() as usize,
+                        start_min: 9 * 60 + 45,
+                        end_min: 11 * 60 + 30,
+                        lane: 0,
+                        lane_count: 2,
+                        color: 0x3B63D6,
+                        running: false,
+                        pinned: false,
+                    },
+                    TimelineBlock {
+                        id: Uuid::from_u128(0x6003),
+                        title: "Code Review · PR #42 3-way merge #评审 #同步".into(),
+                        project: "双向同步引擎 v1".into(),
+                        project_id: Some(p_sync),
+                        task_id: Some(t4),
+                        tags: vec!["评审".into(), "同步".into()],
+                        kind: BlockKind::Actual,
+                        date: today,
+                        day_idx: today.weekday().num_days_from_monday() as usize,
+                        start_min: 10 * 60 + 30,
+                        end_min: 11 * 60 + 45,
+                        lane: 1,
+                        lane_count: 2,
+                        color: 0x0D9488,
+                        running: false,
+                        pinned: false,
+                    },
+                    TimelineBlock {
+                        id: Uuid::from_u128(0x6004),
+                        title: "联调 CPUI 0.4.3 离屏截图 #开发".into(),
+                        project: "sjgl 桌面工作台".into(),
+                        project_id: Some(p_core),
+                        task_id: Some(t5),
+                        tags: vec!["开发".into()],
+                        kind: BlockKind::Actual,
+                        date: today,
+                        day_idx: today.weekday().num_days_from_monday() as usize,
+                        start_min: 13 * 60 + 30,
+                        end_min: 15 * 60 + 10,
+                        lane: 0,
+                        lane_count: 2,
+                        color: 0x3B63D6,
+                        running: true,
+                        pinned: false,
+                    },
+                    TimelineBlock {
+                        id: Uuid::from_u128(0x6005),
+                        title: "撰写 D13 锚点设计笔记 #文档".into(),
+                        project: "Quiet.md 迁移文档".into(),
+                        project_id: Some(p_docs),
+                        task_id: Some(t6),
+                        tags: vec!["文档".into()],
+                        kind: BlockKind::Actual,
+                        date: today,
+                        day_idx: today.weekday().num_days_from_monday() as usize,
+                        start_min: 14 * 60,
+                        end_min: 15 * 60 + 10,
+                        lane: 1,
+                        lane_count: 2,
+                        color: 0x7C3AED,
+                        running: true,
+                        pinned: false,
+                    },
+                    TimelineBlock {
+                        id: Uuid::from_u128(0x6006),
+                        title: "自动排班冲突回归测试 #开发".into(),
+                        project: "sjgl 桌面工作台".into(),
+                        project_id: Some(p_core),
+                        task_id: Some(t3),
+                        tags: vec!["开发".into()],
+                        kind: BlockKind::Planned,
+                        date: today,
+                        day_idx: today.weekday().num_days_from_monday() as usize,
+                        start_min: 15 * 60 + 30,
+                        end_min: 17 * 60,
+                        lane: 0,
+                        lane_count: 1,
+                        color: 0xD97706,
+                        running: false,
+                        pinned: true,
+                    },
+                    TimelineBlock {
+                        id: Uuid::from_u128(0x6007),
+                        title: "客户验收周会 (UTC+8) #会议".into(),
+                        project: "固定日程".into(),
+                        project_id: None,
+                        task_id: None,
+                        tags: vec!["会议".into()],
+                        kind: BlockKind::Fixed,
+                        date: mon_offset(1),
+                        day_idx: 1,
+                        start_min: 10 * 60,
+                        end_min: 11 * 60,
+                        lane: 0,
+                        lane_count: 1,
+                        color: 0x64748B,
+                        running: false,
+                        pinned: true,
+                    },
+                    TimelineBlock {
+                        id: Uuid::from_u128(0x6008),
+                        title: "SiYuan .sy 资源包验证 #文档".into(),
+                        project: "Quiet.md 迁移文档".into(),
+                        project_id: Some(p_docs),
+                        task_id: Some(t6),
+                        tags: vec!["文档".into()],
+                        kind: BlockKind::Planned,
+                        date: mon_offset(2),
+                        day_idx: 2,
+                        start_min: 13 * 60 + 30,
+                        end_min: 16 * 60,
+                        lane: 0,
+                        lane_count: 1,
+                        color: 0x7C3AED,
+                        running: false,
+                        pinned: false,
+                    },
+                ];
+                let d_prev = day_d(-1);
+                if d_prev >= monday {
+                    blocks.push(TimelineBlock {
+                        id: Uuid::from_u128(0x6009),
+                        title: "WAL 与每日热备验证 #同步".into(),
+                        project: "双向同步引擎 v1".into(),
+                        project_id: Some(p_sync),
+                        task_id: Some(t4),
+                        tags: vec!["同步".into()],
+                        kind: BlockKind::Actual,
+                        date: d_prev,
+                        day_idx: d_prev.weekday().num_days_from_monday() as usize,
+                        start_min: 10 * 60,
+                        end_min: 12 * 60,
+                        lane: 0,
+                        lane_count: 1,
+                        color: 0x0D9488,
+                        running: false,
+                        pinned: false,
+                    });
+                }
+                let d_next = mon_offset(3);
+                if d_next != today {
+                    blocks.push(TimelineBlock {
+                        id: Uuid::from_u128(0x600a),
+                        title: "设计评审与性能压测 #评审".into(),
+                        project: "sjgl 桌面工作台".into(),
+                        project_id: Some(p_core),
+                        task_id: Some(t5),
+                        tags: vec!["评审".into()],
+                        kind: BlockKind::Actual,
+                        date: d_next,
+                        day_idx: d_next.weekday().num_days_from_monday() as usize,
+                        start_min: 14 * 60,
+                        end_min: 16 * 60,
+                        lane: 0,
+                        lane_count: 1,
+                        color: 0x3B63D6,
+                        running: false,
+                        pinned: false,
+                    });
+                }
+                blocks
+            },
             running_timers: vec![
                 RunningTimerVm {
                     id: Uuid::from_u128(0x6004),
@@ -1967,6 +2098,7 @@ mod tests {
         let wk = format_week_headers(sun);
         assert_eq!(wk[0], "周一 12/21");
         assert_eq!(wk[4], "周五 12/25");
+        assert_eq!(wk[6], "周日 12/27");
         assert_eq!(format_gantt_day_label(sun, 0), "12/27 今");
         assert_eq!(format_gantt_day_label(sun, 1), "12/28 一");
         assert!(is_weekend_day(sun, 0));

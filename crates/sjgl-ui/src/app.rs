@@ -99,13 +99,17 @@ pub struct SjglApp {
     pub notes_sidebar_mode: crate::state::NotesSidebarMode,
     pub notes_tag_filter: Option<String>,
     pub timeline_range: TimelineRange,
+    pub timeline_anchor_date: chrono::NaiveDate,
+    pub timeline_canvas: crate::timeline_canvas::TimelineCanvasState,
     pub settings_sub_tab: SettingsSubTab,
 
     // ── 视图业务快照与局部编辑草稿 ──
     pub snap: WorkspaceSnapshot,
     pub quick_capture_draft: String,
     pub quick_capture_focus_req: bool,
+    pub header_text_focused: bool,
     pub timeline_timer_draft: String,
+    pub timeline_text_focused: bool,
     pub new_task_draft: String,
     pub task_search: String,
     pub task_filter: crate::state::TaskFilter,
@@ -181,6 +185,8 @@ pub struct SjglApp {
     pub show_ai_confirm_modal: bool,
     pub show_help_modal: bool,
     pub show_command_palette: bool,
+    pub show_time_record_modal: bool,
+    pub time_record_modal: crate::state::TimeRecordModalState,
     pub palette_query: String,
     pub palette_selected_idx: usize,
     pending_toasts: Vec<(ToastTone, String)>,
@@ -262,12 +268,16 @@ impl SjglApp {
             notes_sidebar_mode: crate::state::NotesSidebarMode::Tree,
             notes_tag_filter: None,
             timeline_range: TimelineRange::Day,
+            timeline_anchor_date: chrono::Local::now().date_naive(),
+            timeline_canvas: crate::timeline_canvas::TimelineCanvasState::default(),
             settings_sub_tab: SettingsSubTab::ImportExport,
 
             snap,
             quick_capture_draft: String::new(),
             quick_capture_focus_req: false,
+            header_text_focused: false,
             timeline_timer_draft: String::new(),
+            timeline_text_focused: false,
             new_task_draft: String::new(),
             task_search: String::new(),
             task_filter: crate::state::TaskFilter::All,
@@ -341,6 +351,8 @@ impl SjglApp {
             show_ai_confirm_modal: false,
             show_help_modal: false,
             show_command_palette: false,
+            show_time_record_modal: false,
+            time_record_modal: crate::state::TimeRecordModalState::default(),
             palette_query: String::new(),
             palette_selected_idx: 0,
             pending_toasts: Vec::new(),
@@ -465,8 +477,13 @@ impl SjglApp {
                         .project
                         .clone()
                         .unwrap_or_else(|| "当前工作区".into()),
+                    project_id: None,
+                    task_id: None,
+                    tags: crate::timeline_canvas::extract_inline_tags(&desc),
                     kind: crate::state::BlockKind::Actual,
-                    day_idx: 0,
+                    date: s_local.date_naive(),
+                    day_idx: chrono::Datelike::weekday(&s_local.date_naive()).num_days_from_monday()
+                        as usize,
                     start_min,
                     end_min: end_min.max(start_min + 15),
                     lane: 0,
@@ -475,6 +492,7 @@ impl SjglApp {
                     running: false,
                     pinned: false,
                 });
+                crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
                 let dur_secs = (range.end - range.start).num_seconds().max(0);
                 self.snap.today_cumulative_secs += dur_secs;
                 self.snap.today_wall_clock_secs += dur_secs;
@@ -724,17 +742,627 @@ impl SjglApp {
                 task_id: None,
             });
         } else {
-            let started_hhmm = chrono::Local::now().format("%H:%M").to_string();
+            use chrono::{Datelike, Timelike};
+            let local_now = chrono::Local::now();
+            let started_hhmm = local_now.format("%H:%M").to_string();
+            let smin = (local_now.hour() * 60 + local_now.minute()) as i32;
+            let tid = uuid::Uuid::new_v4();
             self.snap.running_timers.push(crate::state::RunningTimerVm {
-                id: uuid::Uuid::new_v4(),
+                id: tid,
                 title: title.to_string(),
                 project: "当前工作区".into(),
                 elapsed_secs: 0,
                 started_hhmm,
                 color: self.settings.accent_seed,
             });
+            self.snap.timeline_blocks.push(crate::state::TimelineBlock {
+                id: tid,
+                title: title.to_string(),
+                project: "当前工作区".into(),
+                project_id: None,
+                task_id: None,
+                tags: crate::timeline_canvas::extract_inline_tags(title),
+                kind: crate::state::BlockKind::Actual,
+                date: local_now.date_naive(),
+                day_idx: local_now.date_naive().weekday().num_days_from_monday() as usize,
+                start_min: smin.clamp(0, 1425),
+                end_min: (smin + 15).clamp(15, 1440),
+                lane: 0,
+                lane_count: 1,
+                color: self.settings.accent_seed,
+                running: true,
+                pinned: false,
+            });
+            crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
             self.push_toast(ToastTone::Success, format!("计时已开始：{title}"));
         }
+    }
+
+    pub fn timeline_shift_period(&mut self, delta: i64) {
+        let step = if self.timeline_range == TimelineRange::Week {
+            delta * 7
+        } else {
+            delta
+        };
+        self.timeline_anchor_date += chrono::Duration::days(step);
+    }
+
+    pub fn timeline_jump_today(&mut self) {
+        self.timeline_anchor_date = chrono::Local::now().date_naive();
+    }
+
+    pub fn open_create_time_record_modal(
+        &mut self,
+        date: chrono::NaiveDate,
+        start_min: i32,
+        end_min: i32,
+        running: bool,
+    ) {
+        let s = start_min.clamp(0, 1435);
+        let e = end_min.clamp((s + 5).min(1440), 1440);
+        let prefill_desc = self
+            .timeline_canvas
+            .active_tag_filter
+            .as_ref()
+            .filter(|tg| *tg != "未分类")
+            .map(|tg| format!("#{tg} "))
+            .unwrap_or_default();
+        let d_str = date.format("%Y-%m-%d").to_string();
+        self.time_record_modal = crate::state::TimeRecordModalState {
+            editing_id: None,
+            editing_was_completed: false,
+            mode: if running {
+                crate::state::TimeRecordMode::StartedEarlier
+            } else {
+                crate::state::TimeRecordMode::AlreadyDone
+            },
+            description: prefill_desc,
+            project_id_str: String::new(),
+            date_str: d_str.clone(),
+            end_date_str: d_str,
+            start_hhmm: crate::timeline_canvas::format_hhmm(s),
+            end_hhmm: crate::timeline_canvas::format_hhmm(e),
+            duration_str: crate::timeline_canvas::format_duration_hm((e - s).max(1)),
+            helper_tab: None,
+            focus_desc_req: true,
+        };
+        self.show_time_record_modal = true;
+    }
+
+    pub fn open_edit_time_record_modal(&mut self, block_id: sjgl_core::Id) {
+        let Some(blk) = self
+            .snap
+            .timeline_blocks
+            .iter()
+            .find(|b| b.id == block_id && b.kind == crate::state::BlockKind::Actual)
+            .cloned()
+        else {
+            return;
+        };
+        let d_str = blk.date.format("%Y-%m-%d").to_string();
+        self.timeline_canvas.selected_block_id = Some(block_id);
+        self.time_record_modal = crate::state::TimeRecordModalState {
+            editing_id: Some(block_id),
+            editing_was_completed: !blk.running,
+            mode: if blk.running {
+                crate::state::TimeRecordMode::StartedEarlier
+            } else {
+                crate::state::TimeRecordMode::AlreadyDone
+            },
+            description: blk.title,
+            project_id_str: blk.project_id.map(|id| id.to_string()).unwrap_or_default(),
+            date_str: d_str.clone(),
+            end_date_str: d_str,
+            start_hhmm: crate::timeline_canvas::format_hhmm(blk.start_min),
+            end_hhmm: crate::timeline_canvas::format_hhmm(blk.end_min),
+            duration_str: crate::timeline_canvas::format_duration_hm(
+                (blk.end_min - blk.start_min).max(1),
+            ),
+            helper_tab: None,
+            focus_desc_req: true,
+        };
+        self.show_time_record_modal = true;
+    }
+
+    pub fn submit_time_record_modal(&mut self) -> bool {
+        use crate::state::TimeRecordMode;
+        use chrono::Timelike;
+        let m = self.time_record_modal.clone();
+        let is_running = m.is_running();
+
+        let (date, start_min, end_date, end_min, start_utc, end_utc_opt) = match m.mode {
+            TimeRecordMode::StartNow => {
+                let now_loc = chrono::Local::now();
+                let d = now_loc.date_naive();
+                let sm = (now_loc.hour() * 60 + now_loc.minute()) as i32;
+                let em = (sm + 15).min(1440);
+                (d, sm, d, em, now_loc.with_timezone(&chrono::Utc), None)
+            }
+            TimeRecordMode::StartedEarlier => {
+                let Ok(d) = chrono::NaiveDate::parse_from_str(m.date_str.trim(), "%Y-%m-%d") else {
+                    self.push_toast(ToastTone::Danger, "日期格式应为 YYYY-MM-DD");
+                    return false;
+                };
+                let Some(sm) = crate::timeline_canvas::parse_hhmm(&m.start_hhmm) else {
+                    self.push_toast(ToastTone::Danger, "开始时间格式应为 HH:MM");
+                    return false;
+                };
+                let em = (sm + 15).min(1440);
+                (d, sm, d, em, local_min_to_utc(d, sm), None)
+            }
+            TimeRecordMode::AlreadyDone => {
+                let Ok(d) = chrono::NaiveDate::parse_from_str(m.date_str.trim(), "%Y-%m-%d") else {
+                    self.push_toast(ToastTone::Danger, "开始日期格式应为 YYYY-MM-DD");
+                    return false;
+                };
+                let ed_raw = if m.end_date_str.trim().is_empty() {
+                    m.date_str.trim()
+                } else {
+                    m.end_date_str.trim()
+                };
+                let Ok(ed) = chrono::NaiveDate::parse_from_str(ed_raw, "%Y-%m-%d") else {
+                    self.push_toast(ToastTone::Danger, "结束日期格式应为 YYYY-MM-DD");
+                    return false;
+                };
+                let Some(sm) = crate::timeline_canvas::parse_hhmm(&m.start_hhmm) else {
+                    self.push_toast(ToastTone::Danger, "开始时间格式应为 HH:MM");
+                    return false;
+                };
+                let Some(em) = crate::timeline_canvas::parse_hhmm(&m.end_hhmm) else {
+                    self.push_toast(ToastTone::Danger, "结束时间格式应为 HH:MM");
+                    return false;
+                };
+                let s_utc = local_min_to_utc(d, sm);
+                let e_utc = local_min_to_utc(ed, em);
+                if e_utc <= s_utc {
+                    self.push_toast(ToastTone::Danger, "结束时间必须晚于开始时间");
+                    return false;
+                }
+                (d, sm, ed, em, s_utc, Some(e_utc))
+            }
+        };
+        let display_end_min = if end_date > date {
+            1440
+        } else {
+            end_min.max((start_min + 5).min(1440))
+        };
+
+        let mut title = m.description.trim().to_string();
+        if title.is_empty() {
+            title = "时间记录".into();
+        }
+        let explicit_proj = (!m.project_id_str.trim().is_empty())
+            .then(|| uuid::Uuid::parse_str(m.project_id_str.trim()).ok())
+            .flatten();
+        let matched_proj_id = explicit_proj.or_else(|| {
+            let local_now = chrono::Local::now();
+            let ctx = sjgl_core::short_syntax::ParseContext::new(
+                local_now.date_naive(),
+                chrono::Utc::now(),
+                *local_now.offset(),
+            );
+            let parsed = sjgl_core::short_syntax::parse(&title, &ctx);
+            parsed.project.as_deref().and_then(|pn| {
+                self.snap
+                    .projects
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(pn))
+                    .map(|p| p.id)
+            })
+        });
+        let (pname, pcolor) = matched_proj_id
+            .and_then(|pid| {
+                self.snap
+                    .projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| (p.name.clone(), p.color))
+            })
+            .unwrap_or_else(|| ("未归属".into(), self.settings.accent_seed));
+
+        if let Some(editing_id) = m.editing_id {
+            let was_running = self
+                .snap
+                .timeline_blocks
+                .iter()
+                .find(|b| b.id == editing_id)
+                .is_some_and(|b| b.running);
+            if let Some(b) = self
+                .snap
+                .timeline_blocks
+                .iter_mut()
+                .find(|b| b.id == editing_id)
+            {
+                use chrono::Datelike;
+                b.title = title.clone();
+                b.project_id = matched_proj_id;
+                b.project = pname.clone();
+                b.color = pcolor;
+                b.tags = crate::timeline_canvas::extract_inline_tags(&title);
+                b.date = date;
+                b.day_idx = date.weekday().num_days_from_monday() as usize;
+                b.start_min = start_min;
+                b.end_min = display_end_min;
+                b.running = is_running;
+            }
+            if was_running && !is_running {
+                self.snap.running_timers.retain(|t| t.id != editing_id);
+            }
+            crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
+            self.recalc_demo_today_totals();
+            if self.worker_tx.is_some() {
+                let end_patch = if is_running {
+                    None
+                } else {
+                    Some(end_utc_opt)
+                };
+                self.send_cmd(WorkerCmd::UpdateTimeEntry {
+                    entry_id: editing_id,
+                    title: Some(title),
+                    project_id: Some(matched_proj_id),
+                    start: Some(start_utc),
+                    end: end_patch,
+                });
+            } else {
+                self.push_toast(ToastTone::Success, "已更新时间记录");
+            }
+        } else if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateTimeEntry {
+                title,
+                project_id: matched_proj_id,
+                task_id: None,
+                start: start_utc,
+                end: end_utc_opt,
+            });
+        } else {
+            use chrono::Datelike;
+            let nid = uuid::Uuid::new_v4();
+            self.snap.timeline_blocks.push(crate::state::TimelineBlock {
+                id: nid,
+                title: title.clone(),
+                project: pname.clone(),
+                project_id: matched_proj_id,
+                task_id: None,
+                tags: crate::timeline_canvas::extract_inline_tags(&title),
+                kind: crate::state::BlockKind::Actual,
+                date,
+                day_idx: date.weekday().num_days_from_monday() as usize,
+                start_min,
+                end_min: display_end_min,
+                lane: 0,
+                lane_count: 1,
+                color: pcolor,
+                running: is_running,
+                pinned: false,
+            });
+            if is_running {
+                self.snap.running_timers.push(crate::state::RunningTimerVm {
+                    id: nid,
+                    title: title.clone(),
+                    project: pname,
+                    elapsed_secs: (chrono::Utc::now() - start_utc).num_seconds().max(0),
+                    started_hhmm: crate::timeline_canvas::format_hhmm(start_min),
+                    color: pcolor,
+                });
+            }
+            crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
+            self.recalc_demo_today_totals();
+            self.timeline_canvas.selected_block_id = Some(nid);
+            self.push_toast(ToastTone::Success, format!("已记录工时：{title}"));
+        }
+        true
+    }
+
+    pub fn commit_timeline_block_time(
+        &mut self,
+        block_id: sjgl_core::Id,
+        date: chrono::NaiveDate,
+        start_min: i32,
+        end_min: i32,
+    ) {
+        let s = start_min.clamp(0, 1439);
+        let e = end_min.clamp((s + 1).min(1440), 1440);
+        let running = self
+            .snap
+            .timeline_blocks
+            .iter()
+            .find(|b| b.id == block_id)
+            .is_some_and(|b| b.running);
+        if let Some(blk) = self
+            .snap
+            .timeline_blocks
+            .iter_mut()
+            .find(|b| b.id == block_id && b.kind == crate::state::BlockKind::Actual)
+        {
+            use chrono::Datelike;
+            blk.date = date;
+            blk.day_idx = date.weekday().num_days_from_monday() as usize;
+            blk.start_min = s;
+            if !running {
+                blk.end_min = e;
+            }
+        }
+        crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
+        self.recalc_demo_today_totals();
+        if self.worker_tx.is_some() {
+            let start_utc = local_min_to_utc(date, s);
+            let end_patch = (!running).then(|| Some(local_min_to_utc(date, e)));
+            self.send_cmd(WorkerCmd::UpdateTimeEntry {
+                entry_id: block_id,
+                title: None,
+                project_id: None,
+                start: Some(start_utc),
+                end: end_patch,
+            });
+        } else {
+            self.push_toast(
+                ToastTone::Info,
+                format!(
+                    "已调整时段为 {}–{}",
+                    crate::timeline_canvas::format_hhmm(s),
+                    crate::timeline_canvas::format_hhmm(e)
+                ),
+            );
+        }
+    }
+
+    pub fn start_timer_from_time(
+        &mut self,
+        date: chrono::NaiveDate,
+        start_min: i32,
+        title: &str,
+        project_id: Option<sjgl_core::Id>,
+    ) {
+        let s = start_min.clamp(0, 1439);
+        let start_utc = local_min_to_utc(date, s);
+        let clean = if title.trim().is_empty() {
+            "专注计时"
+        } else {
+            title.trim()
+        };
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateTimeEntry {
+                title: clean.to_string(),
+                project_id,
+                task_id: None,
+                start: start_utc,
+                end: None,
+            });
+        } else {
+            use chrono::Datelike;
+            let nid = uuid::Uuid::new_v4();
+            let (pname, pcolor) = project_id
+                .and_then(|pid| {
+                    self.snap
+                        .projects
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map(|p| (p.name.clone(), p.color))
+                })
+                .unwrap_or_else(|| ("当前工作区".into(), self.settings.accent_seed));
+            self.snap.running_timers.push(crate::state::RunningTimerVm {
+                id: nid,
+                title: clean.to_string(),
+                project: pname.clone(),
+                elapsed_secs: (chrono::Utc::now() - start_utc).num_seconds().max(0),
+                started_hhmm: crate::timeline_canvas::format_hhmm(s),
+                color: pcolor,
+            });
+            self.snap.timeline_blocks.push(crate::state::TimelineBlock {
+                id: nid,
+                title: clean.to_string(),
+                project: pname,
+                project_id,
+                task_id: None,
+                tags: crate::timeline_canvas::extract_inline_tags(clean),
+                kind: crate::state::BlockKind::Actual,
+                date,
+                day_idx: date.weekday().num_days_from_monday() as usize,
+                start_min: s,
+                end_min: (s + 15).min(1440),
+                lane: 0,
+                lane_count: 1,
+                color: pcolor,
+                running: true,
+                pinned: false,
+            });
+            crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
+            self.push_toast(
+                ToastTone::Success,
+                format!(
+                    "已从 {} 开始计时：{clean}",
+                    crate::timeline_canvas::format_hhmm(s)
+                ),
+            );
+        }
+    }
+
+    pub fn resume_timeline_block(&mut self, block_id: sjgl_core::Id) {
+        let Some(blk) = self
+            .snap
+            .timeline_blocks
+            .iter()
+            .find(|b| b.id == block_id)
+            .cloned()
+        else {
+            return;
+        };
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::StartTimer {
+                title: blk.title,
+                project_id: blk.project_id,
+                task_id: blk.task_id,
+            });
+        } else {
+            self.start_quick_timer(&blk.title);
+        }
+    }
+
+    pub fn split_timeline_block(&mut self, block_id: sjgl_core::Id) {
+        let Some(blk) = self
+            .snap
+            .timeline_blocks
+            .iter()
+            .find(|b| b.id == block_id && b.kind == crate::state::BlockKind::Actual && !b.running)
+            .cloned()
+        else {
+            self.push_toast(ToastTone::Warning, "仅已完成的实际工时块支持拆分");
+            return;
+        };
+        let dur = blk.end_min - blk.start_min;
+        if dur < 10 {
+            self.push_toast(ToastTone::Warning, "时长不足 10 分钟，无法拆分");
+            return;
+        }
+        let mid = blk.start_min + dur / 2;
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::SplitTimeEntry {
+                entry_id: block_id,
+                split_at: local_min_to_utc(blk.date, mid),
+            });
+        } else {
+            if let Some(orig) = self
+                .snap
+                .timeline_blocks
+                .iter_mut()
+                .find(|b| b.id == block_id)
+            {
+                orig.end_min = mid;
+            }
+            let mut second = blk;
+            second.id = uuid::Uuid::new_v4();
+            second.start_min = mid;
+            self.snap.timeline_blocks.push(second);
+            crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
+            self.push_toast(ToastTone::Success, "已拆分为两段连续时间记录");
+        }
+    }
+
+    pub fn snap_timeline_block_to_neighbor(&mut self, block_id: sjgl_core::Id, to_prev: bool) {
+        let Some(blk) = self
+            .snap
+            .timeline_blocks
+            .iter()
+            .find(|b| b.id == block_id && b.kind == crate::state::BlockKind::Actual)
+            .cloned()
+        else {
+            return;
+        };
+        if to_prev {
+            let prev_end = self
+                .snap
+                .timeline_blocks
+                .iter()
+                .filter(|b| {
+                    b.id != block_id
+                        && b.date == blk.date
+                        && b.kind == crate::state::BlockKind::Actual
+                        && b.end_min <= blk.start_min
+                })
+                .map(|b| b.end_min)
+                .max();
+            if let Some(pe) = prev_end {
+                self.commit_timeline_block_time(block_id, blk.date, pe, blk.end_min);
+            } else {
+                self.push_toast(ToastTone::Info, "左侧没有可贴齐的相邻记录");
+            }
+        } else {
+            if blk.running {
+                self.push_toast(ToastTone::Warning, "运行中计时无法贴齐后方记录");
+                return;
+            }
+            let next_start = self
+                .snap
+                .timeline_blocks
+                .iter()
+                .filter(|b| {
+                    b.id != block_id
+                        && b.date == blk.date
+                        && b.kind == crate::state::BlockKind::Actual
+                        && b.start_min >= blk.end_min
+                })
+                .map(|b| b.start_min)
+                .min();
+            if let Some(ns) = next_start {
+                self.commit_timeline_block_time(block_id, blk.date, blk.start_min, ns);
+            } else {
+                self.push_toast(ToastTone::Info, "右侧没有可贴齐的相邻记录");
+            }
+        }
+    }
+
+    pub fn duplicate_timeline_block(&mut self, block_id: sjgl_core::Id) {
+        let Some(blk) = self
+            .snap
+            .timeline_blocks
+            .iter()
+            .find(|b| b.id == block_id && b.kind == crate::state::BlockKind::Actual)
+            .cloned()
+        else {
+            return;
+        };
+        let dur = (blk.end_min - blk.start_min).max(15);
+        let ns = blk.end_min.min(1440 - dur);
+        let ne = (ns + dur).min(1440);
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateTimeEntry {
+                title: blk.title,
+                project_id: blk.project_id,
+                task_id: blk.task_id,
+                start: local_min_to_utc(blk.date, ns),
+                end: Some(local_min_to_utc(blk.date, ne)),
+            });
+        } else {
+            let mut copy = blk;
+            copy.id = uuid::Uuid::new_v4();
+            copy.running = false;
+            copy.start_min = ns;
+            copy.end_min = ne;
+            self.snap.timeline_blocks.push(copy);
+            crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
+            self.recalc_demo_today_totals();
+            self.push_toast(ToastTone::Success, "已复制紧邻时段记录");
+        }
+    }
+
+    pub fn delete_timeline_block(&mut self, block_id: sjgl_core::Id) {
+        self.snap.timeline_blocks.retain(|b| b.id != block_id);
+        self.snap.running_timers.retain(|t| t.id != block_id);
+        if self.timeline_canvas.selected_block_id == Some(block_id) {
+            self.timeline_canvas.selected_block_id = None;
+        }
+        crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
+        self.recalc_demo_today_totals();
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::DeleteTimeEntry(block_id));
+        } else {
+            self.push_toast(ToastTone::Info, "已删除时间记录");
+        }
+    }
+
+    fn recalc_demo_today_totals(&mut self) {
+        if self.worker_tx.is_some() {
+            return;
+        }
+        let today = chrono::Local::now().date_naive();
+        let mut cum = 0i64;
+        let mut ivs = Vec::new();
+        for b in &self.snap.timeline_blocks {
+            if b.kind != crate::state::BlockKind::Actual || b.date != today {
+                continue;
+            }
+            let s_min = b.start_min.clamp(0, 1439);
+            let e_min = b.end_min.clamp(s_min, 1440);
+            cum += i64::from(e_min - s_min) * 60;
+            if let Some(base) = today.and_hms_opt(0, 0, 0) {
+                ivs.push((
+                    base + chrono::Duration::minutes(i64::from(s_min)),
+                    base + chrono::Duration::minutes(i64::from(e_min)),
+                ));
+            }
+        }
+        self.snap.today_cumulative_secs = cum;
+        self.snap.today_wall_clock_secs = sjgl_core::aggregation::wall_clock_seconds(&ivs);
     }
 
     pub fn start_task_timer(&mut self, tk: &TaskVm) {
@@ -2119,6 +2747,7 @@ impl SjglApp {
                             .small()
                             .w_fill()
                             .response();
+                        self.header_text_focused = resp.focused();
                         if focus_quick {
                             ui.focus(&resp);
                         }
@@ -2805,6 +3434,43 @@ impl App for SjglApp {
                         break;
                     }
                 }
+                if self.active_tab == Tab::Timeline
+                    && !self.header_text_focused
+                    && !self.timeline_text_focused
+                {
+                    if ui.key_pressed(Key::Left) {
+                        self.timeline_shift_period(-1);
+                    } else if ui.key_pressed(Key::Right) {
+                        self.timeline_shift_period(1);
+                    } else if ui.shortcut_pressed(Shortcut::new('t')) {
+                        self.timeline_jump_today();
+                    } else if ui.shortcut_pressed(Shortcut::new('d')) {
+                        self.timeline_range = TimelineRange::Day;
+                    } else if ui.shortcut_pressed(Shortcut::new('w')) {
+                        self.timeline_range = TimelineRange::Week;
+                    } else if ui.shortcut_pressed(Shortcut::new('n')) {
+                        use chrono::Timelike;
+                        let now = chrono::Local::now();
+                        let now_m = (now.hour() * 60 + now.minute()) as i32;
+                        let date = self.timeline_anchor_date;
+                        let now_opt = (date == now.date_naive()).then_some(now_m);
+                        let (s, e) = crate::timeline_canvas::find_gap_around(
+                            &self.snap.timeline_blocks,
+                            date,
+                            now_m,
+                            now_opt,
+                        );
+                        self.open_create_time_record_modal(date, s, e, false);
+                    } else if ui.shortcut_pressed(Shortcut::new('r')) {
+                        self.toggle_primary_timer();
+                    } else if ui.shortcut_pressed(Shortcut::new('=')) {
+                        self.timeline_canvas.zoom_around(1.25, 0.5);
+                    } else if ui.shortcut_pressed(Shortcut::new('-')) {
+                        self.timeline_canvas.zoom_around(0.8, 0.5);
+                    } else if ui.shortcut_pressed(Shortcut::new('0')) {
+                        self.timeline_canvas.fit_workday();
+                    }
+                }
             }
         }
 
@@ -2856,6 +3522,13 @@ impl App for SjglApp {
             self.note_canvas.dismiss_popovers();
         } else if esc_pressed && !modal_was_open && !modal_is_open && self.note_focus_mode {
             self.toggle_note_focus_mode();
+        } else if esc_pressed
+            && !modal_was_open
+            && !modal_is_open
+            && self.active_tab == Tab::Timeline
+            && self.timeline_canvas.cancel_drag_or_selection()
+        {
+            // 已取消时间轴拖拽或选中态，不触发隐藏主窗
         } else if should_escape_hide_window(modal_was_open, modal_is_open, esc_pressed)
             && !self.context_menu_was_open
             && !self.context_menu_open_this_frame
@@ -2869,13 +3542,16 @@ impl App for SjglApp {
     }
 
     fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+        let theme = build_theme(
+            self.settings.dark_mode,
+            self.settings.accent_seed,
+            self.settings.compact,
+        );
         if tag == crate::rich_canvas::NOTE_CANVAS_TAG {
-            let theme = build_theme(
-                self.settings.dark_mode,
-                self.settings.accent_seed,
-                self.settings.compact,
-            );
             self.note_canvas
+                .paint(frame, rect, &theme, self.settings.dark_mode);
+        } else if tag == crate::timeline_canvas::TIMELINE_CANVAS_TAG {
+            self.timeline_canvas
                 .paint(frame, rect, &theme, self.settings.dark_mode);
         }
     }
@@ -3039,6 +3715,20 @@ impl App for SjglApp {
             self.shutdown_worker_gracefully();
             app.quit();
         }
+    }
+}
+
+fn local_min_to_utc(date: chrono::NaiveDate, min: i32) -> chrono::DateTime<chrono::Utc> {
+    use chrono::TimeZone;
+    let clamped = min.clamp(0, 1440);
+    let base = date
+        .and_hms_opt(0, 0, 0)
+        .unwrap_or_else(chrono::NaiveDateTime::default);
+    let local_naive = base + chrono::Duration::minutes(i64::from(clamped));
+    match chrono::Local.from_local_datetime(&local_naive) {
+        chrono::LocalResult::Single(dt) => dt.with_timezone(&chrono::Utc),
+        chrono::LocalResult::Ambiguous(a, _) => a.with_timezone(&chrono::Utc),
+        chrono::LocalResult::None => chrono::Utc::now(),
     }
 }
 
