@@ -244,6 +244,12 @@ where
 {
     let remote_ids: std::collections::HashSet<Id> = remote_open.iter().map(|c| c.id).collect();
     for cp in remote_open {
+        if cp.organization_id != org_id {
+            return Err(SjglError::Forbidden(format!(
+                "remote conflict {} organization_id mismatch: expected {org_id}, got {}",
+                cp.id, cp.organization_id
+            )));
+        }
         upsert_remote_conflict(db, cp).await?;
     }
     let local_open = sync_conflicts::Entity::find()

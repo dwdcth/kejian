@@ -265,7 +265,12 @@ impl<'a> HttpSyncClient<'a> {
                 .get("organization_id")
                 .and_then(Value::as_str)
                 .and_then(|s| Id::parse_str(s).ok())
-                .unwrap_or(org_id);
+                .ok_or_else(|| SjglError::Internal("conflict missing organization_id".into()))?;
+            if organization_id != org_id {
+                return Err(SjglError::Forbidden(format!(
+                    "remote conflict {id} organization_id mismatch: expected {org_id}, got {organization_id}"
+                )));
+            }
             let entity_id = item
                 .get("entity_id")
                 .and_then(Value::as_str)
@@ -651,4 +656,41 @@ pub async fn apply_pulled_with_applier(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn list_open_conflicts_rejects_mismatched_org() {
+        let req_org = Id::new_v4();
+        let other_org = Id::new_v4();
+        let conflict_id = Id::new_v4();
+        let entity_id = Id::new_v4();
+        let body = serde_json::json!({
+            "data": [{
+                "id": conflict_id,
+                "organization_id": other_org,
+                "entity_type": "note",
+                "entity_id": entity_id,
+                "conflict_fields": ["title"],
+                "status": "open",
+            }]
+        })
+        .to_string();
+        let transport: Arc<HttpTransport> = Arc::new(move |_req| {
+            let b = body.clone().into_bytes();
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: b,
+                })
+            })
+        });
+        let client = HttpSyncClient::new("http://example.invalid", "tok", transport.as_ref());
+        let err = client.list_open_conflicts(req_org).await.unwrap_err();
+        assert!(matches!(err, SjglError::Forbidden(_)), "expected Forbidden, got {err:?}");
+    }
 }

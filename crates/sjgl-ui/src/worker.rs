@@ -19,7 +19,7 @@ use sjgl_core::entities::{
 use sjgl_core::enums::NoteVisibility;
 use sjgl_core::short_syntax::{self, ParseContext};
 use sjgl_core::timer::assign_lanes;
-use sjgl_core::timeline_colors::{synced_setting_id, TIMELINE_COLOR_PREFS_KEY};
+use sjgl_core::timeline_colors::TIMELINE_COLOR_PREFS_KEY;
 use sjgl_core::{
     ConflictStatus, Id, NoteFormat, RiskLevel, SjglError, SjglResult, TaskStatus,
 };
@@ -553,17 +553,27 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
         WorkerCmd::SaveTimelineColorPrefs(prefs) => {
             let (backend, org_id, user_id, _) = require_ctx(st)?;
             let prefs = prefs.normalized();
-            save_timeline_color_prefs(backend, org_id, user_id, &prefs).await?;
+            if let Err(e) = save_timeline_color_prefs(backend, org_id, user_id, &prefs).await {
+                bus.send(AppMsg::Error(e.to_string()));
+                reload_and_send(st, bus).await?;
+                return Ok(());
+            }
             bus.toast(ToastTone::Success, "时间块配色已保存");
             reload_and_send(st, bus).await?;
         }
         WorkerCmd::ClearAllTimeEntryColors => {
             let (backend, org_id, _, _) = require_ctx(st)?;
-            let cleared = backend.clear_all_time_entry_colors(org_id, None).await?;
-            bus.toast(
-                ToastTone::Success,
-                format!("已清除 {cleared} 条时间块的独立配色"),
-            );
+            match backend.clear_all_time_entry_colors(org_id, None).await {
+                Ok(cleared) => {
+                    bus.toast(
+                        ToastTone::Success,
+                        format!("已清除 {cleared} 条时间块的独立配色"),
+                    );
+                }
+                Err(e) => {
+                    bus.send(AppMsg::Error(e.to_string()));
+                }
+            }
             reload_and_send(st, bus).await?;
         }
         WorkerCmd::UpdateProjectColor {
@@ -571,27 +581,35 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             color_hex,
         } => {
             let (backend, org_id, user_id, _) = require_ctx(st)?;
-            let rgb = crate::theme::parse_hex_rgb(&color_hex)
-                .ok_or_else(|| SjglError::BadRequest("无效的项目色值，应为 #RRGGBB".into()))?;
-            let normalized_hex = crate::theme::format_hex_rgb(rgb);
-            let existing = projects::Entity::find_by_id(project_id)
-                .filter(projects::Column::OrganizationId.eq(org_id))
-                .filter(projects::Column::DeletedAt.is_null())
-                .one(backend.db())
-                .await?
-                .ok_or_else(|| SjglError::NotFound("project".into()))?;
-            let next_ver = existing.sync_version + 1;
-            let now = Utc::now().naive_utc();
-            let mut am: projects::ActiveModel = existing.into();
-            am = am.reset_all();
-            am.color = Set(normalized_hex);
-            am.updated_at = Set(Some(now));
-            am.sync_seq = Set(0);
-            am.sync_version = Set(next_ver);
-            am.last_modified_by = Set(Some(user_id));
-            am.last_device_id = Set(Some(backend.device_id().to_string()));
-            am.update(backend.db()).await?;
-            bus.toast(ToastTone::Success, "项目配色已更新");
+            let update_res: SjglResult<()> = async {
+                let rgb = crate::theme::parse_hex_rgb(&color_hex)
+                    .ok_or_else(|| SjglError::BadRequest("无效的项目色值，应为 #RRGGBB".into()))?;
+                let normalized_hex = crate::theme::format_hex_rgb(rgb);
+                let existing = projects::Entity::find_by_id(project_id)
+                    .filter(projects::Column::OrganizationId.eq(org_id))
+                    .filter(projects::Column::DeletedAt.is_null())
+                    .one(backend.db())
+                    .await?
+                    .ok_or_else(|| SjglError::NotFound("project".into()))?;
+                let next_ver = existing.sync_version + 1;
+                let now = Utc::now().naive_utc();
+                let mut am: projects::ActiveModel = existing.into();
+                am = am.reset_all();
+                am.color = Set(normalized_hex);
+                am.updated_at = Set(Some(now));
+                am.sync_seq = Set(0);
+                am.sync_version = Set(next_ver);
+                am.last_modified_by = Set(Some(user_id));
+                am.last_device_id = Set(Some(backend.device_id().to_string()));
+                am.update(backend.db()).await?;
+                Ok(())
+            }
+            .await;
+            if let Err(e) = update_res {
+                bus.send(AppMsg::Error(e.to_string()));
+            } else {
+                bus.toast(ToastTone::Success, "项目配色已更新");
+            }
             reload_and_send(st, bus).await?;
         }
         WorkerCmd::CreateTask {
@@ -1315,41 +1333,17 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                 })
                 .collect();
             let value = serde_json::json!(filtered);
-            let now = Utc::now().naive_utc();
-            if let Some(existing) = settings::Entity::find()
-                .filter(settings::Column::Key.eq(ALLOWLIST_SETTING_KEY))
-                .filter(settings::Column::Scope.eq("synced"))
-                .filter(settings::Column::OrganizationId.eq(org_id))
-                .one(backend.db())
-                .await?
-            {
-                let mut am: settings::ActiveModel = existing.into();
-                am = am.reset_all();
-                am.value_json = Set(value);
-                am.updated_at = Set(Some(now));
-                am.deleted_at = Set(None);
-                am.sync_seq = Set(0);
-                am.last_modified_by = Set(Some(user_id));
-                am.last_device_id = Set(Some(backend.device_id().to_string()));
-                am.update(backend.db()).await?;
-            } else {
-                settings::ActiveModel {
-                    id: Set(synced_setting_id(org_id, ALLOWLIST_SETTING_KEY)),
-                    key: Set(ALLOWLIST_SETTING_KEY.to_string()),
-                    scope: Set("synced".to_string()),
-                    organization_id: Set(Some(org_id)),
-                    value_json: Set(value),
-                    created_at: Set(Some(now)),
-                    updated_at: Set(Some(now)),
-                    sync_seq: Set(0),
-                    sync_version: Set(1),
-                    deleted_at: Set(None),
-                    last_modified_by: Set(Some(user_id)),
-                    last_device_id: Set(Some(backend.device_id().to_string())),
-                }
-                .insert(backend.db())
+            backend
+                .repos()
+                .upsert_setting(
+                    org_id,
+                    "synced",
+                    ALLOWLIST_SETTING_KEY,
+                    value,
+                    Some(user_id),
+                    Some(backend.device_id()),
+                )
                 .await?;
-            }
             bus.toast(ToastTone::Success, "AI 工具免确认白名单已持久化");
             reload_and_send(st, bus).await?;
         }
@@ -1786,43 +1780,17 @@ async fn save_timeline_color_prefs(
 ) -> SjglResult<()> {
     let value = serde_json::to_value(prefs)
         .map_err(|e| SjglError::BadRequest(format!("序列化时间块配色失败: {e}")))?;
-    let now = Utc::now().naive_utc();
-    if let Some(existing) = settings::Entity::find()
-        .filter(settings::Column::Key.eq(TIMELINE_COLOR_PREFS_KEY))
-        .filter(settings::Column::Scope.eq("synced"))
-        .filter(settings::Column::OrganizationId.eq(org_id))
-        .one(backend.db())
-        .await?
-    {
-        let next_ver = existing.sync_version + 1;
-        let mut am: settings::ActiveModel = existing.into();
-        am = am.reset_all();
-        am.value_json = Set(value);
-        am.updated_at = Set(Some(now));
-        am.deleted_at = Set(None);
-        am.sync_seq = Set(0);
-        am.sync_version = Set(next_ver);
-        am.last_modified_by = Set(Some(user_id));
-        am.last_device_id = Set(Some(backend.device_id().to_string()));
-        am.update(backend.db()).await?;
-    } else {
-        settings::ActiveModel {
-            id: Set(synced_setting_id(org_id, TIMELINE_COLOR_PREFS_KEY)),
-            key: Set(TIMELINE_COLOR_PREFS_KEY.to_string()),
-            scope: Set("synced".to_string()),
-            organization_id: Set(Some(org_id)),
-            value_json: Set(value),
-            created_at: Set(Some(now)),
-            updated_at: Set(Some(now)),
-            sync_seq: Set(0),
-            sync_version: Set(1),
-            deleted_at: Set(None),
-            last_modified_by: Set(Some(user_id)),
-            last_device_id: Set(Some(backend.device_id().to_string())),
-        }
-        .insert(backend.db())
+    backend
+        .repos()
+        .upsert_setting(
+            org_id,
+            "synced",
+            TIMELINE_COLOR_PREFS_KEY,
+            value,
+            Some(user_id),
+            Some(backend.device_id()),
+        )
         .await?;
-    }
     Ok(())
 }
 

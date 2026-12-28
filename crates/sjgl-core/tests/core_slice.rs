@@ -471,3 +471,49 @@ async fn backend_time_entry_writes_are_atomic_with_no_zero_version_change_log() 
         "backend must not emit version=0/null change_log placeholders: {bad_logs:?}"
     );
 }
+
+#[tokio::test]
+async fn upsert_setting_is_idempotent_and_revives_soft_deleted_row() {
+    use sea_orm::Set;
+    use sjgl_core::entities::settings;
+
+    let db = test_db().await;
+    let s = seed(&db, "upsert-setting@example.com").await;
+    let r = repos(&db);
+
+    let v1 = r
+        .upsert_setting(
+            s.org_id,
+            "synced",
+            "timeline.color_prefs",
+            serde_json::json!({ "priority": "TagFirst" }),
+            Some(s.user_id),
+            Some("dev-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v1.sync_version, 1);
+    assert_eq!(v1.id, sjgl_core::timeline_colors::synced_setting_id(s.org_id, "timeline.color_prefs"));
+
+    // 软删后再次 upsert 应原地复活而不是撞唯一索引
+    let mut del_am: settings::ActiveModel = v1.clone().into();
+    del_am.deleted_at = Set(Some(chrono::Utc::now().naive_utc()));
+    del_am.update(&db).await.unwrap();
+
+    let v2 = r
+        .upsert_setting(
+            s.org_id,
+            "synced",
+            "timeline.color_prefs",
+            serde_json::json!({ "priority": "ProjectFirst" }),
+            Some(s.user_id),
+            Some("dev-2"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v2.id, v1.id);
+    assert!(v2.deleted_at.is_none());
+    assert_eq!(v2.sync_version, 2);
+    assert_eq!(v2.sync_seq, 0);
+    assert_eq!(v2.value_json["priority"], "ProjectFirst");
+}

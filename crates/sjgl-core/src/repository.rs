@@ -2911,4 +2911,87 @@ impl Repositories<'_> {
             .all(self.db)
             .await?)
     }
+
+    /// 并发安全地写入或更新组织设置（兼容软删行复活；插入撞唯一约束时回退重查并更新）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_setting(
+        &self,
+        organization_id: Uuid,
+        scope: &str,
+        key: &str,
+        value_json: serde_json::Value,
+        actor_user_id: Option<Uuid>,
+        device_id: Option<&str>,
+    ) -> SjglResult<settings::Model> {
+        let now = Utc::now().naive_utc();
+        let existing = settings::Entity::find()
+            .filter(settings::Column::OrganizationId.eq(organization_id))
+            .filter(settings::Column::Scope.eq(scope))
+            .filter(settings::Column::Key.eq(key))
+            .one(self.db)
+            .await?;
+        if let Some(m) = existing {
+            let next_ver = m.sync_version + 1;
+            let mut am: settings::ActiveModel = m.into();
+            am = am.reset_all();
+            am.value_json = sea_orm::Set(value_json);
+            am.updated_at = sea_orm::Set(Some(now));
+            am.deleted_at = sea_orm::Set(None);
+            am.sync_seq = sea_orm::Set(0);
+            am.sync_version = sea_orm::Set(next_ver);
+            am.last_modified_by = sea_orm::Set(actor_user_id);
+            am.last_device_id = sea_orm::Set(device_id.map(str::to_string));
+            return Ok(am.update(self.db).await?);
+        }
+
+        let sid = if scope == "synced" {
+            crate::timeline_colors::synced_setting_id(organization_id, key)
+        } else {
+            Uuid::new_v4()
+        };
+        let insert_res = settings::ActiveModel {
+            id: sea_orm::Set(sid),
+            key: sea_orm::Set(key.to_string()),
+            scope: sea_orm::Set(scope.to_string()),
+            organization_id: sea_orm::Set(Some(organization_id)),
+            value_json: sea_orm::Set(value_json.clone()),
+            created_at: sea_orm::Set(Some(now)),
+            updated_at: sea_orm::Set(Some(now)),
+            sync_seq: sea_orm::Set(0),
+            sync_version: sea_orm::Set(1),
+            deleted_at: sea_orm::Set(None),
+            last_modified_by: sea_orm::Set(actor_user_id),
+            last_device_id: sea_orm::Set(device_id.map(str::to_string)),
+        }
+        .insert(self.db)
+        .await;
+
+        match insert_res {
+            Ok(saved) => Ok(saved),
+            Err(insert_err) => {
+                // 并发插入命中唯一索引时重查一次并转为更新，避免竞态报 500。
+                let retry = settings::Entity::find()
+                    .filter(settings::Column::OrganizationId.eq(organization_id))
+                    .filter(settings::Column::Scope.eq(scope))
+                    .filter(settings::Column::Key.eq(key))
+                    .one(self.db)
+                    .await?;
+                if let Some(m) = retry {
+                    let next_ver = m.sync_version + 1;
+                    let mut am: settings::ActiveModel = m.into();
+                    am = am.reset_all();
+                    am.value_json = sea_orm::Set(value_json);
+                    am.updated_at = sea_orm::Set(Some(now));
+                    am.deleted_at = sea_orm::Set(None);
+                    am.sync_seq = sea_orm::Set(0);
+                    am.sync_version = sea_orm::Set(next_ver);
+                    am.last_modified_by = sea_orm::Set(actor_user_id);
+                    am.last_device_id = sea_orm::Set(device_id.map(str::to_string));
+                    Ok(am.update(self.db).await?)
+                } else {
+                    Err(insert_err.into())
+                }
+            }
+        }
+    }
 }

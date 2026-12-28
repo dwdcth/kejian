@@ -187,28 +187,36 @@ impl NotesService {
         syntax: &Syntax<'_>,
         sink: &mut dyn EntitySink,
     ) -> SjglResult<(notes::Model, SyncOutcome)> {
+        if db.get_database_backend() == sea_orm::DatabaseBackend::Postgres {
+            db.execute(Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT 1 FROM notes WHERE id = $1 AND organization_id = $2 FOR UPDATE",
+                vec![note_id.into(), org.into()],
+            ))
+            .await?;
+        }
         let note = Self::find_active_note(db, org, note_id).await?;
         if note.body != new_body {
-            let should_insert = if summary == "自动保存" {
-                let latest = note_revisions::Entity::find()
-                    .filter(note_revisions::Column::NoteId.eq(note.id))
-                    .filter(note_revisions::Column::DeletedAt.is_null())
-                    .order_by_desc(note_revisions::Column::CreatedAt)
-                    .one(db)
-                    .await?;
-                match latest {
-                    Some(rev)
-                        if rev.summary.as_deref() == Some("自动保存")
-                            && rev.created_at.is_some_and(|c| {
-                                now_naive().signed_duration_since(c).num_seconds() < 60
-                            }) =>
-                    {
-                        false
-                    }
-                    _ => true,
+            let latest = note_revisions::Entity::find()
+                .filter(note_revisions::Column::OrganizationId.eq(org))
+                .filter(note_revisions::Column::NoteId.eq(note.id))
+                .filter(note_revisions::Column::DeletedAt.is_null())
+                .order_by_desc(note_revisions::Column::CreatedAt)
+                .order_by_desc(note_revisions::Column::Id)
+                .one(db)
+                .await?;
+            let should_insert = match latest {
+                Some(ref rev)
+                    if summary == "自动保存"
+                        && rev.summary.as_deref() == Some("自动保存")
+                        && rev.created_at.is_some_and(|c| {
+                            let elapsed = now_naive().signed_duration_since(c).num_seconds();
+                            (0..60).contains(&elapsed)
+                        }) =>
+                {
+                    false
                 }
-            } else {
-                true
+                _ => true,
             };
             if should_insert {
                 Self::insert_revision(db, &note, author, note.body.clone(), summary).await?;

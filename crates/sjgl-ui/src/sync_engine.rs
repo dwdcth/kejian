@@ -57,6 +57,7 @@ pub struct SyncOutcomeSummary {
     pub pushed: usize,
     pub merged: usize,
     pub conflicts: usize,
+    pub rejected: usize,
     pub pulled: usize,
     pub images_uploaded: usize,
     pub images_downloaded: usize,
@@ -453,7 +454,7 @@ pub async fn sync_once_with_storage(
         Ok(summary) => Ok(summary),
         Err(e) => {
             let msg = e.to_string();
-            let _ = upsert_sync_state_full(
+            if let Err(err) = upsert_sync_state_full(
                 db,
                 org_id,
                 device_id,
@@ -462,7 +463,10 @@ pub async fn sync_once_with_storage(
                 None,
                 Some(&msg),
             )
-            .await;
+            .await
+            {
+                tracing::warn!(error = %err, "failed to persist sync error state");
+            }
             Err(e)
         }
     }
@@ -496,6 +500,8 @@ async fn sync_once_inner(
     let mut pushed = 0usize;
     let mut merged = 0usize;
     let mut conflicts = 0usize;
+    let mut rejected = 0usize;
+    let mut first_reject_reason: Option<String> = None;
     let mut max_pushed_seq = 0i64;
     let mut conflicted_entities: HashSet<Id> = HashSet::new();
 
@@ -513,33 +519,48 @@ async fn sync_once_inner(
             changes: dirty_changes.clone(),
         };
         let outcomes = sync.push(push_req).await?;
+        if outcomes.len() != dirty_changes.len() {
+            return Err(SjglError::Internal(format!(
+                "remote push returned {} outcomes for {} changes",
+                outcomes.len(),
+                dirty_changes.len()
+            )));
+        }
         for (ch, out) in dirty_changes.iter().zip(outcomes.iter()) {
             match &out.result {
                 PushResult::Applied => {
-                    if let Some(seq) = out.applied_seq {
-                        let ver = out.new_version.unwrap_or(ch.version + 1);
-                        mark_entity_synced(db, &ch.entity_type, ch.entity_id, seq, ver).await?;
-                        upsert_snapshot(
-                            db,
-                            org_id,
-                            &ch.entity_type,
-                            ch.entity_id,
-                            &ch.payload_json,
-                            ver,
-                        )
-                        .await?;
-                        max_pushed_seq = max_pushed_seq.max(seq);
-                        pushed += 1;
-                    }
+                    let seq = out.applied_seq.ok_or_else(|| {
+                        SjglError::Internal(format!(
+                            "remote push returned Applied without applied_seq for {}:{}",
+                            ch.entity_type, ch.entity_id
+                        ))
+                    })?;
+                    let ver = out.new_version.unwrap_or(ch.version + 1);
+                    mark_entity_synced(db, &ch.entity_type, ch.entity_id, seq, ver).await?;
+                    upsert_snapshot(
+                        db,
+                        org_id,
+                        &ch.entity_type,
+                        ch.entity_id,
+                        &ch.payload_json,
+                        ver,
+                    )
+                    .await?;
+                    max_pushed_seq = max_pushed_seq.max(seq);
+                    pushed += 1;
                 }
                 PushResult::Merged => {
-                    if let Some(seq) = out.applied_seq {
-                        let ver = out.new_version.unwrap_or(ch.version + 1);
-                        // 注意：此处不以推送前的本地载荷覆盖快照，交由随后的 pull 写入服务端合并结果。
-                        mark_entity_synced(db, &ch.entity_type, ch.entity_id, seq, ver).await?;
-                        max_pushed_seq = max_pushed_seq.max(seq);
-                        merged += 1;
-                    }
+                    let seq = out.applied_seq.ok_or_else(|| {
+                        SjglError::Internal(format!(
+                            "remote push returned Merged without applied_seq for {}:{}",
+                            ch.entity_type, ch.entity_id
+                        ))
+                    })?;
+                    let ver = out.new_version.unwrap_or(ch.version + 1);
+                    // 注意：此处不以推送前的本地载荷覆盖快照，交由随后的 pull 写入服务端合并结果。
+                    mark_entity_synced(db, &ch.entity_type, ch.entity_id, seq, ver).await?;
+                    max_pushed_seq = max_pushed_seq.max(seq);
+                    merged += 1;
                 }
                 PushResult::Conflict(cp) => {
                     upsert_remote_conflict(db, cp).await?;
@@ -547,6 +568,12 @@ async fn sync_once_inner(
                     conflicts += 1;
                 }
                 PushResult::Rejected(reason) => {
+                    // 保护未成功推送的本地实体，避免同轮 pull 以 LWW 静默覆盖用户编辑。
+                    conflicted_entities.insert(ch.entity_id);
+                    rejected += 1;
+                    if first_reject_reason.is_none() {
+                        first_reject_reason = Some(reason.clone());
+                    }
                     tracing::warn!(
                         entity_type = %ch.entity_type,
                         entity_id = %ch.entity_id,
@@ -600,6 +627,12 @@ async fn sync_once_inner(
             .await?;
 
     let pushed_opt = (max_pushed_seq > 0).then_some(max_pushed_seq);
+    let reject_err = (rejected > 0).then(|| {
+        format!(
+            "有 {rejected} 条本地变更被远端拒绝：{}",
+            first_reject_reason.as_deref().unwrap_or("未知原因")
+        )
+    });
     upsert_sync_state_full(
         db,
         org_id,
@@ -607,7 +640,7 @@ async fn sync_once_inner(
         Some(remote_url),
         Some(cursor),
         pushed_opt,
-        None,
+        reject_err.as_deref(),
     )
     .await?;
 
@@ -615,6 +648,7 @@ async fn sync_once_inner(
         pushed,
         merged,
         conflicts,
+        rejected,
         pulled: total_pulled,
         images_uploaded,
         images_downloaded,

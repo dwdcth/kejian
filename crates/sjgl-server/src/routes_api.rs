@@ -161,7 +161,9 @@ pub fn router() -> Router<ServerState> {
         // Time entries & Aggregate & Charts
         .route(
             "/api/v1/organizations/{org_id}/time-entries",
-            get(time_entries_list).post(time_entries_create),
+            get(time_entries_list)
+                .post(time_entries_create)
+                .put(time_entries_update_multiple),
         )
         .route(
             "/api/v1/organizations/{org_id}/time-entries/running",
@@ -678,10 +680,21 @@ async fn tokens_create(
     if body.name.trim().is_empty() {
         return Err(ApiError::bad_request("token name is required"));
     }
+    const ALLOWED_SCOPES: &[&str] = &["read", "create", "update", "delete"];
     let scopes: Vec<String> = if body.scopes.is_empty() {
-        vec!["read".into(), "create".into(), "update".into(), "delete".into()]
+        vec!["read".into()]
     } else {
-        body.scopes
+        let mut deduped = Vec::with_capacity(body.scopes.len());
+        for raw in body.scopes {
+            let s = raw.trim().to_ascii_lowercase();
+            if !ALLOWED_SCOPES.contains(&s.as_str()) {
+                return Err(ApiError::bad_request(format!("invalid token scope: {raw}")));
+            }
+            if !deduped.contains(&s) {
+                deduped.push(s);
+            }
+        }
+        deduped
     };
     let issued = Passport { db: &state.db }
         .create_personal_access_token(auth.user.id, body.name.trim(), &scopes)
@@ -1970,6 +1983,77 @@ async fn time_entries_update(
         .await?;
     publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({ "data": resources::time_entry_json(&updated) })))
+}
+
+async fn time_entries_update_multiple(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path(org_id): Path<Uuid>,
+    Json(body): Json<sjgl_core::requests::TimeEntryUpdateMultipleBody>,
+) -> ApiResult<Json<Value>> {
+    let perms = require_org_member(&state.db, auth.user.id, org_id).await?;
+    if body.ids.is_empty() || body.ids.len() > 500 {
+        return Err(ApiError::bad_request(
+            "ids must contain between 1 and 500 time entry ids",
+        ));
+    }
+    let ch = body.changes;
+    let color_patch: Option<Option<&str>> = match ch.color.as_ref() {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(c)) => {
+            let trimmed = c.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                if sjgl_core::timeline_colors::normalize_hex_color(trimmed).is_none() {
+                    return Err(ApiError::bad_request(
+                        "invalid color format, expected #RRGGBB",
+                    ));
+                }
+                Some(Some(trimmed))
+            }
+        }
+    };
+    let repos = Repositories { db: &state.db };
+    let can_update_all = has_permission(&perms, "time-entries:update:all");
+    for &id in &body.ids {
+        let entry = repos
+            .time_entry_find_in_org(id, org_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("time entry"))?;
+        if entry.user_id != auth.user.id && !can_update_all {
+            return Err(ApiError::forbidden("cannot update another user's entry"));
+        }
+    }
+    let backend = SjglBackend::new(state.db.clone(), &state.device_id);
+    let description = ch.description.flatten();
+    let tags = ch.tags.flatten();
+    let mut updated_rows = Vec::with_capacity(body.ids.len());
+    for id in body.ids {
+        let updated = backend
+            .update_time_entry_with_color(
+                org_id,
+                id,
+                ch.member_id,
+                ch.project_id,
+                ch.task_id,
+                None,
+                None,
+                ch.billable,
+                ch.type_.clone(),
+                description.clone(),
+                tags.clone(),
+                color_patch,
+            )
+            .await?;
+        updated_rows.push(resources::time_entry_json(&updated));
+    }
+    publish_org_dirty(&state, org_id).await;
+    Ok(Json(json!({
+        "updated": updated_rows.len(),
+        "data": updated_rows,
+    })))
 }
 
 async fn time_entries_delete(
@@ -3530,54 +3614,57 @@ async fn settings_update(
             }
         }
     }
+    if key == sjgl_core::timeline_colors::TIMELINE_COLOR_PREFS_KEY {
+        if !body.value.is_object() {
+            return Err(ApiError::bad_request(
+                "timeline.color_prefs must be a JSON object",
+            ));
+        }
+        let parsed: sjgl_core::timeline_colors::TimelineColorPrefs =
+            serde_json::from_value(body.value.clone()).map_err(|e| {
+                ApiError::bad_request(format!("invalid timeline.color_prefs payload: {e}"))
+            })?;
+        if parsed.tag_colors.len() > 256 {
+            return Err(ApiError::bad_request(
+                "timeline.color_prefs tag_colors exceeds limit (256)",
+            ));
+        }
+        for (tag, &rgb) in &parsed.tag_colors {
+            if tag.trim().is_empty() || tag.chars().count() > 64 {
+                return Err(ApiError::bad_request(
+                    "timeline.color_prefs contains invalid tag key",
+                ));
+            }
+            if rgb > 0x00FF_FFFF {
+                return Err(ApiError::bad_request(
+                    "timeline.color_prefs RGB color out of range",
+                ));
+            }
+        }
+        if parsed.unassigned_color > 0x00FF_FFFF
+            || parsed.planned_color > 0x00FF_FFFF
+            || parsed.fixed_color > 0x00FF_FFFF
+        {
+            return Err(ApiError::bad_request(
+                "timeline.color_prefs RGB color out of range",
+            ));
+        }
+    }
     let org_id = match body.organization_id {
         Some(oid) => oid,
         None => active_org_for_user(&state.db, &auth.user).await?.1.id,
     };
     require_org_perm(&state.db, auth.user.id, org_id, "organizations:update").await?;
-    let now = Utc::now().naive_utc();
-    let existing = settings::Entity::find()
-        .filter(settings::Column::Key.eq(key))
-        .filter(settings::Column::Scope.eq(&body.scope))
-        .filter(settings::Column::OrganizationId.eq(org_id))
-        .filter(settings::Column::DeletedAt.is_null())
-        .one(&state.db)
+    let saved = Repositories { db: &state.db }
+        .upsert_setting(
+            org_id,
+            &body.scope,
+            key,
+            body.value,
+            Some(auth.user.id),
+            Some(&state.device_id),
+        )
         .await?;
-    let saved = match existing {
-        Some(m) => {
-            let mut am: settings::ActiveModel = m.into();
-            am = am.reset_all();
-            am.value_json = Set(body.value);
-            am.updated_at = Set(Some(now));
-            am.sync_seq = Set(0);
-            am.last_modified_by = Set(Some(auth.user.id));
-            am.last_device_id = Set(Some(state.device_id.clone()));
-            am.update(&state.db).await?
-        }
-        None => {
-            let sid = if body.scope == "synced" {
-                sjgl_core::timeline_colors::synced_setting_id(org_id, key)
-            } else {
-                Uuid::new_v4()
-            };
-            settings::ActiveModel {
-                id: Set(sid),
-                key: Set(key.to_string()),
-                scope: Set(body.scope),
-                organization_id: Set(Some(org_id)),
-                value_json: Set(body.value),
-                created_at: Set(Some(now)),
-                updated_at: Set(Some(now)),
-                sync_seq: Set(0),
-                sync_version: Set(1),
-                deleted_at: Set(None),
-                last_modified_by: Set(Some(auth.user.id)),
-                last_device_id: Set(Some(state.device_id.clone())),
-            }
-            .insert(&state.db)
-            .await?
-        }
-    };
     let saved_scope = saved.scope.clone();
     if saved_scope == "synced" {
         publish_org_dirty(&state, org_id).await;

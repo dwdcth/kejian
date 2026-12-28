@@ -108,6 +108,66 @@ fn local_to_utc(tz: Tz, n: NaiveDateTime) -> Option<NaiveDateTime> {
         .map(|dt| dt.naive_utc())
 }
 
+/// 区域敏感的 CSV 小数解析：支持千分位（`1,250`、`1,234.56`、欧式 `1.234,56`）与逗号小数（`0,50`、`1,5`）。
+pub fn parse_csv_decimal(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (sign, digits) = if let Some(rest) = s.strip_prefix('-') {
+        ("-", rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        ("", rest)
+    } else {
+        ("", s)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit() || b == b',' || b == b'.') {
+        return None;
+    }
+    let has_comma = digits.contains(',');
+    let has_dot = digits.contains('.');
+    let normalized = match (has_comma, has_dot) {
+        (true, true) => {
+            let last_comma = digits.rfind(',').unwrap_or(0);
+            let last_dot = digits.rfind('.').unwrap_or(0);
+            if last_comma > last_dot {
+                // 欧式："1.234,56" -> "1234.56"
+                digits.replace('.', "").replace(',', ".")
+            } else {
+                // 美式："1,234.56" -> "1234.56"
+                digits.replace(',', "")
+            }
+        }
+        (true, false) => {
+            let parts: Vec<&str> = digits.split(',').collect();
+            if parts.len() > 2 {
+                // 多个逗号："1,234,567" -> "1234567"
+                parts.concat()
+            } else {
+                let (int_part, frac_part) = (parts[0], parts[1]);
+                let looks_like_thousands = frac_part.len() == 3
+                    && (1..=3).contains(&int_part.len())
+                    && !int_part.starts_with('0');
+                if looks_like_thousands {
+                    format!("{int_part}{frac_part}")
+                } else {
+                    format!("{int_part}.{frac_part}")
+                }
+            }
+        }
+        (false, true) => {
+            if digits.matches('.').count() > 1 {
+                digits.replace('.', "")
+            } else {
+                digits.to_string()
+            }
+        }
+        (false, false) => digits.to_string(),
+    };
+    let val = format!("{sign}{normalized}").parse::<f64>().ok()?;
+    val.is_finite().then_some(val)
+}
+
 fn parse_rate_cents(raw: &str) -> Option<i32> {
     let start = raw.find(|c: char| c.is_ascii_digit())?;
     let tail = &raw[start..];
@@ -115,16 +175,8 @@ fn parse_rate_cents(raw: &str) -> Option<i32> {
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
         .collect();
-    if token.is_empty() {
-        return None;
-    }
-    let normalized = if token.contains('.') {
-        token.replace(',', "")
-    } else {
-        token.replace(',', ".")
-    };
-    let val = normalized.parse::<f64>().ok()?;
-    if !val.is_finite() || val < 0.0 {
+    let val = parse_csv_decimal(&token)?;
+    if val < 0.0 {
         return None;
     }
     Some((val * 100.0).round() as i32)
@@ -927,7 +979,7 @@ async fn import_clockify_projects<C: sea_orm::ConnectionTrait>(
                 .and_then(parse_rate_cents);
             let estimated = table
                 .get(row, "Estimated (h)")
-                .and_then(|v| v.parse::<f64>().ok())
+                .and_then(parse_csv_decimal)
                 .map(|v| (v * 3600.0).round() as i64);
             let (project_id, status) = import_project(
                 db,
@@ -1193,20 +1245,15 @@ async fn import_harvest_projects<C: sea_orm::ConnectionTrait>(
             client_id = Some(id);
         }
         if let Some(name) = table.get(row, "Project").filter(|p| !p.is_empty()) {
-            let budget = table
+            let estimated = table
                 .get(row, "Budget")
-                .map(|v| v.replace(',', "."))
-                .unwrap_or_default();
-            let estimated = budget
-                .parse::<f64>()
-                .ok()
+                .and_then(parse_csv_decimal)
                 .map(|v| (v * 3600.0).round() as i64)
                 .filter(|&v| v != 0);
-            let billable_hours = table
+            let is_billable = table
                 .get(row, "Billable Hours")
-                .map(|v| v.replace(',', "."))
-                .unwrap_or_default();
-            let is_billable = billable_hours.parse::<f64>().is_ok_and(|v| v >= 1.0);
+                .and_then(parse_csv_decimal)
+                .is_some_and(|v| v >= 1.0);
             let (_, status) = import_project(
                 db,
                 ids,
@@ -1331,13 +1378,9 @@ async fn import_harvest_time_entries<C: sea_orm::ConnectionTrait>(
         let date_str = table.get(row, "Date").unwrap_or("");
         let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
             .map_err(|_| SjglError::BadRequest(format!("Date (\"{date_str}\") is invalid")))?;
-        let hours_field = table
-            .get(row, "Hours")
-            .map(|v| v.replace(',', "."))
-            .unwrap_or_default();
-        let hours: f64 = hours_field
-            .parse()
-            .map_err(|_| SjglError::BadRequest(format!("Hours (\"{hours_field}\") is invalid")))?;
+        let hours_field = table.get(row, "Hours").unwrap_or("");
+        let hours: f64 = parse_csv_decimal(hours_field)
+            .ok_or_else(|| SjglError::BadRequest(format!("Hours (\"{hours_field}\") is invalid")))?;
         if !hours.is_finite() || hours < 0.0 || hours > 24.0 * 366.0 {
             return Err(SjglError::BadRequest(format!(
                 "Hours (\"{hours_field}\") is out of range"

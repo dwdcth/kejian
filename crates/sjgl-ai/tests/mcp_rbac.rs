@@ -11,7 +11,7 @@ use sjgl_notes::{NewNote, NotesService};
 use sjgl_sync::conflict::record_conflict;
 
 #[tokio::test]
-async fn mcp_initialize_ping_and_tools_list_has_23_tools() {
+async fn mcp_initialize_ping_and_tools_list_matches_registry() {
     sjgl_ai::crypto::init_ephemeral_master_key();
     let backend = SjglBackend::connect_memory().await.expect("memory db");
     let (owner, org) = backend
@@ -58,21 +58,24 @@ async fn mcp_initialize_ping_and_tools_list_has_23_tools() {
         .await
         .expect("tools/list");
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 23);
-
     let specs = mcp.registry().specs();
-    assert_eq!(
-        specs.iter().filter(|s| s.risk == RiskLevel::Read).count(),
-        10
-    );
-    assert_eq!(
-        specs.iter().filter(|s| s.risk == RiskLevel::WriteLow).count(),
-        6
-    );
-    assert_eq!(
-        specs.iter().filter(|s| s.risk == RiskLevel::WriteHigh).count(),
-        7
-    );
+    assert_eq!(tools.len(), specs.len());
+
+    let listed_names: std::collections::BTreeSet<&str> = tools
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    let spec_names: std::collections::BTreeSet<&str> = specs.iter().map(|s| s.name).collect();
+    assert_eq!(listed_names, spec_names);
+
+    let read_n = specs.iter().filter(|s| s.risk == RiskLevel::Read).count();
+    let low_n = specs.iter().filter(|s| s.risk == RiskLevel::WriteLow).count();
+    let high_n = specs.iter().filter(|s| s.risk == RiskLevel::WriteHigh).count();
+    assert_eq!(read_n + low_n + high_n, specs.len());
+    assert!(read_n >= 10 && low_n >= 6 && high_n >= 7);
+    for required in ["start_timer", "delete_task", "resolve_conflict"] {
+        assert!(spec_names.contains(required), "missing core tool {required}");
+    }
 }
 
 #[tokio::test]

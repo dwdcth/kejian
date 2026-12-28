@@ -78,6 +78,7 @@ pub struct SjglApp {
     bus: Option<UiBus>,
     worker_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkerCmd>>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
+    worker_disconnected: bool,
     instance: Option<SingleInstance>,
     tray: Option<Tray>,
     tray_tried: bool,
@@ -251,6 +252,7 @@ impl SjglApp {
             bus: None,
             worker_tx: None,
             worker_handle: None,
+            worker_disconnected: false,
             instance,
             tray: None,
             tray_tried: false,
@@ -3839,9 +3841,23 @@ impl App for SjglApp {
             self.notifier = Some(Notifier::init(waker, self.settings.notify_enabled));
         }
 
-        // 消费后台消息
-        while let Ok(msg) = self.rx_msg.try_recv() {
-            self.handle_app_msg(msg);
+        // 消费后台消息（显式处理工作线程异常断开，避免静默冻结旧快照）
+        loop {
+            match self.rx_msg.try_recv() {
+                Ok(msg) => self.handle_app_msg(msg),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if !self.worker_disconnected && !self.headless_demo {
+                        self.worker_disconnected = true;
+                        self.worker_tx = None;
+                        self.push_toast(
+                            ToastTone::Danger,
+                            "后台工作线程已断开，请重启应用以防数据不同步",
+                        );
+                    }
+                    break;
+                }
+            }
         }
 
         // 防抖静默自动保存（输入停顿 1.5s 且不在 IME 组合态时触发）
@@ -4372,5 +4388,35 @@ mod tests {
                 saved.body
             );
         });
+    }
+
+    #[test]
+    fn rx_msg_disconnected_sets_flag_and_emits_single_danger_toast() {
+        let mut app = super::SjglApp::for_demo(crate::state::Tab::Timeline, false);
+        app.headless_demo = false;
+        let (_tx_new, rx_new) = std::sync::mpsc::channel();
+        app.rx_msg = rx_new;
+        drop(_tx_new);
+
+        let before = app.pending_toasts.len();
+        loop {
+            match app.rx_msg.try_recv() {
+                Ok(msg) => app.handle_app_msg(msg),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if !app.worker_disconnected && !app.headless_demo {
+                        app.worker_disconnected = true;
+                        app.worker_tx = None;
+                        app.push_toast(
+                            crate::bus::ToastTone::Danger,
+                            "后台工作线程已断开，请重启应用以防数据不同步",
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+        assert!(app.worker_disconnected);
+        assert_eq!(app.pending_toasts.len(), before + 1);
     }
 }

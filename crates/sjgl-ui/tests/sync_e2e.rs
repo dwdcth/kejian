@@ -1480,3 +1480,95 @@ async fn d13_note_entity_refs_sync_prevents_duplicate_tasks_across_devices() {
         "private note_entity_ref must not leak to other org members"
     );
 }
+
+#[tokio::test]
+async fn rbac_rejected_push_protects_local_edit_and_records_last_error() {
+    let srv = spawn_test_server().await;
+    let repos = srv.backend.repos();
+    let (owner, org) = srv
+        .backend
+        .bootstrap_local_user("Owner", "owner-rej@example.com", "secret-pass")
+        .await
+        .unwrap();
+    let owner_tok = repos.issue_token(&owner, "owner-dev").await.unwrap();
+    let emp = repos
+        .register_user("Emp", "emp-rej@example.com", "secret-pass", "UTC", "monday", true)
+        .await
+        .unwrap();
+    let _ = repos.add_member(&emp, org.id, Role::Employee).await.unwrap();
+    let emp_tok = repos.issue_token(&emp, "emp-dev").await.unwrap();
+
+    // Owner creates project and syncs to server
+    let ta = tempfile::tempdir().unwrap();
+    let tb = tempfile::tempdir().unwrap();
+    let dev_owner = connect_desktop(&ta, "owner-rej.sqlite", "dev-owner-rej").await;
+    let dev_emp = connect_desktop(&tb, "emp-rej.sqlite", "dev-emp-rej").await;
+    let pair_owner = pair_with_remote(dev_owner.db(), dev_owner.device_id(), &srv.url, &owner_tok, None)
+        .await
+        .unwrap();
+    let pair_emp = pair_with_remote(dev_emp.db(), dev_emp.device_id(), &srv.url, &emp_tok, None)
+        .await
+        .unwrap();
+
+    let proj_id = Uuid::new_v4();
+    let now = Utc::now().naive_utc();
+    projects::ActiveModel {
+        id: Set(proj_id),
+        name: Set("服务端原名".into()),
+        color: Set("#2563EB".into()),
+        is_public: Set(true),
+        is_billable: Set(false),
+        spent_time: Set(0),
+        organization_id: Set(org.id),
+        created_at: Set(Some(now)),
+        updated_at: Set(Some(now)),
+        sync_seq: Set(0),
+        sync_version: Set(1),
+        ..Default::default()
+    }
+    .insert(dev_owner.db())
+    .await
+    .unwrap();
+    sync_once(dev_owner.db(), dev_owner.device_id(), org.id, pair_owner.user_id, &srv.url, &owner_tok, 200)
+        .await
+        .unwrap();
+    sync_once(dev_emp.db(), dev_emp.device_id(), org.id, pair_emp.user_id, &srv.url, &emp_tok, 200)
+        .await
+        .unwrap();
+
+    // Owner updates project on server (v2)
+    let p_owner = projects::Entity::find_by_id(proj_id).one(dev_owner.db()).await.unwrap().unwrap();
+    let mut am_o: projects::ActiveModel = p_owner.into();
+    am_o = am_o.reset_all();
+    am_o.name = Set("Owner 最新名".into());
+    am_o.sync_seq = Set(0);
+    am_o.update(dev_owner.db()).await.unwrap();
+    sync_once(dev_owner.db(), dev_owner.device_id(), org.id, pair_owner.user_id, &srv.url, &owner_tok, 200)
+        .await
+        .unwrap();
+
+    // Employee edits project locally (no projects:update permission) -> push Rejected
+    let p_emp = projects::Entity::find_by_id(proj_id).one(dev_emp.db()).await.unwrap().unwrap();
+    let mut am_e: projects::ActiveModel = p_emp.into();
+    am_e = am_e.reset_all();
+    am_e.name = Set("Emp 本地未推修改".into());
+    am_e.sync_seq = Set(0);
+    am_e.update(dev_emp.db()).await.unwrap();
+
+    let sum_emp = sync_once(dev_emp.db(), dev_emp.device_id(), org.id, pair_emp.user_id, &srv.url, &emp_tok, 200)
+        .await
+        .expect("sync returns summary with rejected count");
+    assert_eq!(sum_emp.rejected, 1, "employee project edit must be rejected");
+
+    let p_emp_after = projects::Entity::find_by_id(proj_id).one(dev_emp.db()).await.unwrap().unwrap();
+    assert_eq!(
+        p_emp_after.name, "Emp 本地未推修改",
+        "rejected local edit must not be silently overwritten by same-round pull"
+    );
+    let st = sync_state::Entity::find_by_id(org.id).one(dev_emp.db()).await.unwrap().unwrap();
+    assert!(
+        st.last_error.as_deref().is_some_and(|e| e.contains("拒绝")),
+        "sync_state.last_error should record rejection: {:?}",
+        st.last_error
+    );
+}

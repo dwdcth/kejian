@@ -142,9 +142,9 @@ pub fn synced_setting_id(org_id: Id, key: &str) -> Id {
     Uuid::new_v5(&org_id, name.as_bytes())
 }
 
-/// 解析 `#RRGGBB` / `RRGGBB` / `#RGB` / `RGB` 为 24-bit RGB。
+/// 解析 `#RRGGBB` / `RRGGBB` / `#RGB` / `RGB`（兼容全角 `＃`）为 24-bit RGB。
 pub fn parse_hex_rgb(input: &str) -> Option<u32> {
-    let s = input.trim().trim_start_matches('#');
+    let s = input.trim().trim_start_matches(['#', '＃']);
     match s.len() {
         6 if s.bytes().all(|b| b.is_ascii_hexdigit()) => {
             u32::from_str_radix(s, 16).ok().map(|v| v & 0x00FF_FFFF)
@@ -446,5 +446,12 @@ mod tests {
             resolve_block_color(&prefs, None, TimelineBlockKind::Fixed, &[], None),
             0x4F46E5
         );
+    }
+
+    #[test]
+    fn fullwidth_hash_hex_is_accepted() {
+        assert_eq!(parse_hex_rgb("＃FF0000"), Some(0xFF0000));
+        assert_eq!(parse_hex_rgb("＃0f8"), Some(0x00FF88));
+        assert_eq!(normalize_hex_color(" ＃ab12cd "), Some("#AB12CD".into()));
     }
 }

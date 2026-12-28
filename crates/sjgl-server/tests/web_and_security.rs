@@ -1519,3 +1519,207 @@ async fn note_image_upload_validates_magic_bytes_and_org_isolation() {
         .unwrap();
     assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn p2_token_default_scopes_settings_validation_and_bulk_time_entry_color() {
+    let app_ctx = setup_app().await;
+    let (alice, org_a, tok_a) =
+        create_user_with_token(&app_ctx.state.db, "P2Alice", "p2-alice@example.com").await;
+    let (bob, _, _) =
+        create_user_with_token(&app_ctx.state.db, "P2Bob", "p2-bob@example.com").await;
+    let repos = Repositories {
+        db: &app_ctx.state.db,
+    };
+    let alice_member = repos.membership_of_user(alice.id, org_a.id).await.unwrap().unwrap();
+    let bob_member = repos.add_member(&bob, org_a.id, Role::Employee).await.unwrap();
+    let app = build_router(app_ctx.state.clone());
+
+    // 1. tokens_create 省略 scopes 默认仅授予 read；非法 scope 拒绝 400
+    let tok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/tokens")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "ro-bot" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let created_tok: Value = serde_json::from_str(&body_text(tok_resp).await).unwrap();
+    let tok_id = created_tok["id"].as_str().unwrap();
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/tokens")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_json: Value = serde_json::from_str(&body_text(list_resp).await).unwrap();
+    let entry = list_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"].as_str() == Some(tok_id))
+        .expect("token listed");
+    let scopes_val: Value = match &entry["scopes"] {
+        Value::String(s) => serde_json::from_str(s).expect("scopes JSON string"),
+        other => other.clone(),
+    };
+    assert_eq!(scopes_val, json!(["read"]));
+
+    let bad_scope = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/tokens")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "evil", "scopes": ["admin"] }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_scope.status(), StatusCode::BAD_REQUEST);
+
+    // 2. settings_update 校验 timeline.color_prefs schema
+    for bad_val in [
+        json!("not-an-object"),
+        json!({ "priority": "InvalidPriority" }),
+        json!({ "unassigned_color": 0x1_000_000 }),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/settings")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "organization_id": org_a.id,
+                            "key": "timeline.color_prefs",
+                            "scope": "synced",
+                            "value": bad_val,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bad_val={bad_val}");
+    }
+
+    let ok_prefs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "organization_id": org_a.id,
+                        "key": "timeline.color_prefs",
+                        "scope": "synced",
+                        "value": { "priority": "ProjectFirst", "tag_colors": { "dev": 0x2563EB } },
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_prefs.status(), StatusCode::OK);
+
+    // 3. PUT /api/v1/organizations/{org_id}/time-entries 批量改色与跨用户 RBAC
+    let backend = sjgl_core::backend::SjglBackend::new(app_ctx.state.db.clone(), "p2-test");
+    let now = chrono::Utc::now();
+    let e1 = backend
+        .create_time_entry(
+            org_a.id,
+            alice.id,
+            alice_member.id,
+            None,
+            None,
+            "E1",
+            false,
+            vec![],
+            now - chrono::Duration::hours(2),
+            Some(now - chrono::Duration::hours(1)),
+        )
+        .await
+        .unwrap();
+    let e2 = backend
+        .create_time_entry(
+            org_a.id,
+            alice.id,
+            alice_member.id,
+            None,
+            None,
+            "E2",
+            false,
+            vec![],
+            now - chrono::Duration::hours(1),
+            Some(now),
+        )
+        .await
+        .unwrap();
+    let bob_tok = repos.issue_token(&bob, "bob-dev").await.unwrap();
+    let bulk_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/organizations/{}/time-entries", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "ids": [e1.id, e2.id],
+                        "changes": { "color": "#16a34a" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bulk_ok.status(), StatusCode::OK);
+    let bulk_json: Value = serde_json::from_str(&body_text(bulk_ok).await).unwrap();
+    assert_eq!(bulk_json["updated"], 2);
+    assert_eq!(bulk_json["data"][0]["color"], "#16A34A");
+    assert_eq!(bulk_json["data"][1]["color"], "#16A34A");
+
+    let bulk_forbidden = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/organizations/{}/time-entries", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "ids": [e1.id],
+                        "changes": { "color": "#ff0000" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bulk_forbidden.status(), StatusCode::FORBIDDEN);
+    let _ = bob_member;
+}

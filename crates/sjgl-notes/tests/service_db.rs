@@ -702,3 +702,38 @@ async fn docxml_markdown_interop_and_revision_restore_format() {
     assert_eq!(restored.format_enum(), NoteFormat::Markdown);
     assert!(!looks_like_docxml(&restored.body));
 }
+
+#[tokio::test]
+async fn autosave_revisions_dedup_within_60s_and_skip_identical_body() {
+    let (_db, svc, org, alice, _bob) = setup().await;
+    let syntax = test_syntax();
+    let note = svc.create_note(new_note(org, alice, "去重测试", "v0")).await.unwrap();
+    let mut sink = MemSink::new();
+
+    // 创建即有 1 条初始修订（body = v0）；首次自动保存记录修订（总数 = 2）
+    svc.save_body(org, note.id, "v1", "自动保存", alice, None, &syntax, &mut sink)
+        .await
+        .unwrap();
+    let revs1 = svc.list_revisions(org, note.id).await.unwrap();
+    assert_eq!(revs1.len(), 2);
+
+    // 60 秒窗口内连续自动保存应合并去重（总数仍为 2）
+    svc.save_body(org, note.id, "v2", "自动保存", alice, None, &syntax, &mut sink)
+        .await
+        .unwrap();
+    let revs2 = svc.list_revisions(org, note.id).await.unwrap();
+    assert_eq!(revs2.len(), 2);
+
+    // 显式保存产生新修订（总数 = 3）；随后正文未变再次显式保存不重复存档
+    svc.save_body(org, note.id, "v3", "手动保存", alice, None, &syntax, &mut sink)
+        .await
+        .unwrap();
+    let revs3 = svc.list_revisions(org, note.id).await.unwrap();
+    assert_eq!(revs3.len(), 3);
+
+    svc.save_body(org, note.id, "v3", "再次保存", alice, None, &syntax, &mut sink)
+        .await
+        .unwrap();
+    let revs4 = svc.list_revisions(org, note.id).await.unwrap();
+    assert_eq!(revs4.len(), 3);
+}

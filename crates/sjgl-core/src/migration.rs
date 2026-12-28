@@ -172,6 +172,36 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row2.try_get::<Option<String>>("", "color").unwrap().as_deref(), Some("#E11D48"));
+
+        // 验证 M0005 down -> up 可逆降级与再升级
+        Migrator::down(&db, Some(1)).await.unwrap();
+        let cols_down = db
+            .query_all(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "PRAGMA table_info(time_entries)",
+            ))
+            .await
+            .unwrap();
+        assert!(
+            cols_down
+                .iter()
+                .all(|r| r.try_get::<String>("", "name").unwrap() != "color"),
+            "M0005 down must drop color column"
+        );
+        Migrator::up(&db, None).await.unwrap();
+        let cols_up = db
+            .query_all(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "PRAGMA table_info(time_entries)",
+            ))
+            .await
+            .unwrap();
+        assert!(
+            cols_up
+                .iter()
+                .any(|r| r.try_get::<String>("", "name").unwrap() == "color"),
+            "M0005 re-up must restore color column"
+        );
     }
 }
 
@@ -2416,8 +2446,11 @@ impl MigrationTrait for M0005TimeEntryColor {
         Ok(())
     }
 
-    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
-        // 加列不可逆（SQLite 旧版无 DROP COLUMN），与 M0003 保持一致。
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared("ALTER TABLE time_entries DROP COLUMN color")
+            .await?;
         Ok(())
     }
 }

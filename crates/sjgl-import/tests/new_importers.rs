@@ -747,3 +747,17 @@ async fn quiet_md_soft_deleted_note_is_not_revived_on_reimport() {
         "soft-deleted quiet_md note must stay deleted on reimport"
     );
 }
+
+#[test]
+fn solidtime_parse_csv_decimal_supports_thousands_and_eu_comma() {
+    use sjgl_import::solidtime::parse_csv_decimal;
+
+    assert_eq!(parse_csv_decimal("1,250"), Some(1250.0));
+    assert_eq!(parse_csv_decimal("1,234.56"), Some(1234.56));
+    assert_eq!(parse_csv_decimal("1.234,56"), Some(1234.56));
+    assert_eq!(parse_csv_decimal("1,234,567"), Some(1234567.0));
+    assert_eq!(parse_csv_decimal("0,50"), Some(0.5));
+    assert_eq!(parse_csv_decimal("0,500"), Some(0.5));
+    assert_eq!(parse_csv_decimal("1,5"), Some(1.5));
+    assert_eq!(parse_csv_decimal("invalid"), None);
+}

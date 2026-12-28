@@ -1909,46 +1909,25 @@ async fn web_settings_allowlist(
         .map(|(_, v)| v)
         .collect();
     let val = serde_json::json!(tools);
-    let now = Utc::now().naive_utc();
-    let existing = settings::Entity::find()
-        .filter(settings::Column::Key.eq(ALLOWLIST_SETTING_KEY))
-        .filter(settings::Column::Scope.eq("synced"))
-        .filter(settings::Column::OrganizationId.eq(org.id))
-        .one(&state.db)
+    Repositories { db: &state.db }
+        .upsert_setting(
+            org.id,
+            "synced",
+            ALLOWLIST_SETTING_KEY,
+            val,
+            Some(auth.user.id),
+            Some(&state.device_id),
+        )
         .await?;
-    match existing {
-        Some(m) => {
-            let mut am: settings::ActiveModel = m.into();
-            am = am.reset_all();
-            am.value_json = Set(val);
-            am.updated_at = Set(Some(now));
-            am.deleted_at = Set(None);
-            am.sync_seq = Set(0);
-            am.last_modified_by = Set(Some(auth.user.id));
-            am.last_device_id = Set(Some(state.device_id.clone()));
-            am.update(&state.db).await?;
-        }
-        None => {
-            settings::ActiveModel {
-                id: Set(sjgl_core::timeline_colors::synced_setting_id(
-                    org.id,
-                    ALLOWLIST_SETTING_KEY,
-                )),
-                key: Set(ALLOWLIST_SETTING_KEY.into()),
-                scope: Set("synced".into()),
-                organization_id: Set(Some(org.id)),
-                value_json: Set(val),
-                created_at: Set(Some(now)),
-                updated_at: Set(Some(now)),
-                sync_seq: Set(0),
-                sync_version: Set(1),
-                deleted_at: Set(None),
-                last_modified_by: Set(Some(auth.user.id)),
-                last_device_id: Set(Some(state.device_id.clone())),
-            }
-            .insert(&state.db)
-            .await?;
-        }
+    if let Err(err) = sjgl_sync::applier::publish_dirty_server_entities(
+        &state.db,
+        Some(&state.bus),
+        org.id,
+        &state.device_id,
+    )
+    .await
+    {
+        tracing::warn!(org_id = %org.id, error = %err, "publish_dirty_server_entities failed");
     }
     Ok(Redirect::to("/web/settings"))
 }
