@@ -3,6 +3,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
+pub use sjgl_core::timeline_colors::{
+    resolve_block_color, resolve_block_color_source, resolve_block_stripes, ColorSource,
+    TimelineBlockKind as BlockKind, TimelineColorPrefs, TimelineColorPriority,
+};
 use sjgl_core::{AnchorId, Id, NoteFormat, RiskLevel, TaskStatus};
 use sjgl_sched::DiagnosticSeverity;
 use uuid::Uuid;
@@ -203,16 +207,6 @@ pub fn format_report_markdown(group_by: &str, currency: &str, rows: &[ReportRowV
     out
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockKind {
-    /// 实际工时块（实心）。
-    Actual,
-    /// 排班计划块（半透明 + 虚线描边感）。
-    Planned,
-    /// 固定日程/会议块（灰底阻塞槽位）。
-    Fixed,
-}
-
 #[derive(Debug, Clone)]
 pub struct TimelineBlock {
     pub id: Id,
@@ -232,6 +226,8 @@ pub struct TimelineBlock {
     pub lane: usize,
     pub lane_count: usize,
     pub color: u32,
+    /// 单条工时记录独立覆盖色（直连 `time_entries.color`）。
+    pub color_override: Option<u32>,
     pub running: bool,
     pub pinned: bool,
 }
@@ -253,6 +249,41 @@ pub enum TimeRecordHelperTab {
     Presets,
 }
 
+/// 配色管理弹窗页签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimelineColorTab {
+    #[default]
+    Tags,
+    Projects,
+    Defaults,
+}
+
+/// 配色管理弹窗状态。
+#[derive(Debug, Clone)]
+pub struct TimelineColorModalState {
+    pub tab: TimelineColorTab,
+    pub new_tag_draft: String,
+    pub new_tag_color: u32,
+    pub focused_tag: Option<String>,
+    pub focused_project_id: Option<Id>,
+    pub tag_hex_draft: String,
+    pub project_hex_draft: String,
+}
+
+impl Default for TimelineColorModalState {
+    fn default() -> Self {
+        Self {
+            tab: TimelineColorTab::Tags,
+            new_tag_draft: String::new(),
+            new_tag_color: 0x3B63D6,
+            focused_tag: None,
+            focused_project_id: None,
+            tag_hex_draft: String::new(),
+            project_hex_draft: String::new(),
+        }
+    }
+}
+
 /// 时间记录新建/编辑弹窗表单状态（TimeTagger 风格快速补录与微调）。
 #[derive(Debug, Clone, Default)]
 pub struct TimeRecordModalState {
@@ -268,6 +299,8 @@ pub struct TimeRecordModalState {
     pub duration_str: String,
     pub helper_tab: Option<TimeRecordHelperTab>,
     pub focus_desc_req: bool,
+    pub color_override: Option<u32>,
+    pub color_hex_draft: String,
 }
 
 impl TimeRecordModalState {
@@ -1026,6 +1059,7 @@ pub struct WorkspaceSnapshot {
     pub user_name: String,
     pub projects: Vec<ProjectVm>,
     pub timeline_blocks: Vec<TimelineBlock>,
+    pub timeline_color_prefs: TimelineColorPrefs,
     pub running_timers: Vec<RunningTimerVm>,
     pub tasks: Vec<TaskVm>,
     pub notes: Vec<NoteVm>,
@@ -1077,6 +1111,276 @@ impl WorkspaceSnapshot {
         note_ref_counts.insert(n1, 3);
         note_ref_counts.insert(n2, 1);
 
+        let mut demo_color_prefs = TimelineColorPrefs::default();
+        demo_color_prefs.set_tag_color("开发", 0x3B63D6);
+        demo_color_prefs.set_tag_color("评审", 0x7C3AED);
+        demo_color_prefs.set_tag_color("同步", 0x0D9488);
+        demo_color_prefs.set_tag_color("会议", 0xE11D48);
+
+        let demo_projects = vec![
+            ProjectVm {
+                id: p_core,
+                name: "sjgl 桌面工作台".into(),
+                color: 0x3B63D6,
+                is_billable: true,
+                task_count: 3,
+            },
+            ProjectVm {
+                id: p_sync,
+                name: "双向同步引擎 v1".into(),
+                color: 0x0D9488,
+                is_billable: true,
+                task_count: 2,
+            },
+            ProjectVm {
+                id: p_docs,
+                name: "Quiet.md 迁移文档".into(),
+                color: 0x7C3AED,
+                is_billable: false,
+                task_count: 1,
+            },
+        ];
+
+        let mut demo_blocks = {
+            use chrono::Datelike;
+            let today = chrono::Local::now().date_naive();
+            let monday = today
+                - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+            let day_d = |offset: i64| today + chrono::Duration::days(offset);
+            let mon_offset = |idx: i64| monday + chrono::Duration::days(idx);
+            let mut blocks = vec![
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6001),
+                    title: "晨会 · Sprint 14 同步 #会议".into(),
+                    project: "固定日程".into(),
+                    project_id: None,
+                    task_id: None,
+                    tags: vec!["会议".into()],
+                    kind: BlockKind::Fixed,
+                    date: today,
+                    day_idx: today.weekday().num_days_from_monday() as usize,
+                    start_min: 9 * 60,
+                    end_min: 9 * 60 + 30,
+                    lane: 0,
+                    lane_count: 1,
+                    color: 0x64748B,
+                    color_override: None,
+                    running: false,
+                    pinned: true,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6002),
+                    title: "实现 SlotPacker 15min 装箱 #开发".into(),
+                    project: "sjgl 桌面工作台".into(),
+                    project_id: Some(p_core),
+                    task_id: Some(t3),
+                    tags: vec!["开发".into()],
+                    kind: BlockKind::Actual,
+                    date: today,
+                    day_idx: today.weekday().num_days_from_monday() as usize,
+                    start_min: 9 * 60 + 45,
+                    end_min: 11 * 60 + 30,
+                    lane: 0,
+                    lane_count: 2,
+                    color: 0x3B63D6,
+                    color_override: None,
+                    running: false,
+                    pinned: false,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6003),
+                    title: "Code Review · PR #42 3-way merge #评审 #同步".into(),
+                    project: "双向同步引擎 v1".into(),
+                    project_id: Some(p_sync),
+                    task_id: Some(t4),
+                    tags: vec!["评审".into(), "同步".into()],
+                    kind: BlockKind::Actual,
+                    date: today,
+                    day_idx: today.weekday().num_days_from_monday() as usize,
+                    start_min: 10 * 60 + 30,
+                    end_min: 11 * 60 + 45,
+                    lane: 1,
+                    lane_count: 2,
+                    color: 0x0D9488,
+                    color_override: None,
+                    running: false,
+                    pinned: false,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6004),
+                    title: "联调 CPUI 0.4.3 离屏截图 #开发".into(),
+                    project: "sjgl 桌面工作台".into(),
+                    project_id: Some(p_core),
+                    task_id: Some(t5),
+                    tags: vec!["开发".into()],
+                    kind: BlockKind::Actual,
+                    date: today,
+                    day_idx: today.weekday().num_days_from_monday() as usize,
+                    start_min: 13 * 60 + 30,
+                    end_min: 15 * 60 + 10,
+                    lane: 0,
+                    lane_count: 2,
+                    color: 0x3B63D6,
+                    color_override: None,
+                    running: true,
+                    pinned: false,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6005),
+                    title: "撰写 D13 锚点设计笔记 #文档".into(),
+                    project: "Quiet.md 迁移文档".into(),
+                    project_id: Some(p_docs),
+                    task_id: Some(t6),
+                    tags: vec!["文档".into()],
+                    kind: BlockKind::Actual,
+                    date: today,
+                    day_idx: today.weekday().num_days_from_monday() as usize,
+                    start_min: 14 * 60,
+                    end_min: 15 * 60 + 10,
+                    lane: 1,
+                    lane_count: 2,
+                    color: 0x7C3AED,
+                    color_override: None,
+                    running: true,
+                    pinned: false,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6006),
+                    title: "自动排班冲突回归测试 #开发".into(),
+                    project: "sjgl 桌面工作台".into(),
+                    project_id: Some(p_core),
+                    task_id: Some(t3),
+                    tags: vec!["开发".into()],
+                    kind: BlockKind::Planned,
+                    date: today,
+                    day_idx: today.weekday().num_days_from_monday() as usize,
+                    start_min: 15 * 60 + 30,
+                    end_min: 17 * 60,
+                    lane: 0,
+                    lane_count: 1,
+                    color: 0xD97706,
+                    color_override: None,
+                    running: false,
+                    pinned: true,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6007),
+                    title: "客户验收周会 (UTC+8) #会议".into(),
+                    project: "固定日程".into(),
+                    project_id: None,
+                    task_id: None,
+                    tags: vec!["会议".into()],
+                    kind: BlockKind::Fixed,
+                    date: mon_offset(1),
+                    day_idx: 1,
+                    start_min: 10 * 60,
+                    end_min: 11 * 60,
+                    lane: 0,
+                    lane_count: 1,
+                    color: 0x64748B,
+                    color_override: None,
+                    running: false,
+                    pinned: true,
+                },
+                TimelineBlock {
+                    id: Uuid::from_u128(0x6008),
+                    title: "SiYuan .sy 资源包验证 #文档".into(),
+                    project: "Quiet.md 迁移文档".into(),
+                    project_id: Some(p_docs),
+                    task_id: Some(t6),
+                    tags: vec!["文档".into()],
+                    kind: BlockKind::Planned,
+                    date: mon_offset(2),
+                    day_idx: 2,
+                    start_min: 13 * 60 + 30,
+                    end_min: 16 * 60,
+                    lane: 0,
+                    lane_count: 1,
+                    color: 0x7C3AED,
+                    color_override: None,
+                    running: false,
+                    pinned: false,
+                },
+            ];
+            let d_prev = day_d(-1);
+            if d_prev >= monday {
+                blocks.push(TimelineBlock {
+                    id: Uuid::from_u128(0x6009),
+                    title: "WAL 与每日热备验证 #同步".into(),
+                    project: "双向同步引擎 v1".into(),
+                    project_id: Some(p_sync),
+                    task_id: Some(t4),
+                    tags: vec!["同步".into()],
+                    kind: BlockKind::Actual,
+                    date: d_prev,
+                    day_idx: d_prev.weekday().num_days_from_monday() as usize,
+                    start_min: 10 * 60,
+                    end_min: 12 * 60,
+                    lane: 0,
+                    lane_count: 1,
+                    color: 0x0D9488,
+                    color_override: None,
+                    running: false,
+                    pinned: false,
+                });
+            }
+            let d_next = mon_offset(3);
+            if d_next != today {
+                blocks.push(TimelineBlock {
+                    id: Uuid::from_u128(0x600a),
+                    title: "设计评审与性能压测 #评审".into(),
+                    project: "sjgl 桌面工作台".into(),
+                    project_id: Some(p_core),
+                    task_id: Some(t5),
+                    tags: vec!["评审".into()],
+                    kind: BlockKind::Actual,
+                    date: d_next,
+                    day_idx: d_next.weekday().num_days_from_monday() as usize,
+                    start_min: 14 * 60,
+                    end_min: 16 * 60,
+                    lane: 0,
+                    lane_count: 1,
+                    color: 0x3B63D6,
+                    color_override: None,
+                    running: false,
+                    pinned: false,
+                });
+            }
+            blocks
+        };
+        for b in &mut demo_blocks {
+            let pcol = b
+                .project_id
+                .and_then(|pid| demo_projects.iter().find(|p| p.id == pid).map(|p| p.color));
+            b.color =
+                resolve_block_color(&demo_color_prefs, b.color_override, b.kind, &b.tags, pcol);
+        }
+        let timer_color = |id: Id, fallback: u32| -> u32 {
+            demo_blocks
+                .iter()
+                .find(|b| b.id == id)
+                .map(|b| b.color)
+                .unwrap_or(fallback)
+        };
+        let demo_running = vec![
+            RunningTimerVm {
+                id: Uuid::from_u128(0x6004),
+                title: "联调 CPUI 0.4.3 离屏截图".into(),
+                project: "sjgl 桌面工作台".into(),
+                elapsed_secs: 6012,
+                started_hhmm: "13:30".into(),
+                color: timer_color(Uuid::from_u128(0x6004), 0x3B63D6),
+            },
+            RunningTimerVm {
+                id: Uuid::from_u128(0x6005),
+                title: "撰写 D13 锚点设计笔记".into(),
+                project: "Quiet.md 迁移文档".into(),
+                elapsed_secs: 4215,
+                started_hhmm: "14:00".into(),
+                color: timer_color(Uuid::from_u128(0x6005), 0x7C3AED),
+            },
+        ];
+
         Self {
             orgs: vec![
                 OrgVm {
@@ -1102,244 +1406,10 @@ impl WorkspaceSnapshot {
             ],
             active_org_id: org1,
             user_name: "林知远".into(),
-            projects: vec![
-                ProjectVm {
-                    id: p_core,
-                    name: "sjgl 桌面工作台".into(),
-                    color: 0x3B63D6,
-                    is_billable: true,
-                    task_count: 3,
-                },
-                ProjectVm {
-                    id: p_sync,
-                    name: "双向同步引擎 v1".into(),
-                    color: 0x0D9488,
-                    is_billable: true,
-                    task_count: 2,
-                },
-                ProjectVm {
-                    id: p_docs,
-                    name: "Quiet.md 迁移文档".into(),
-                    color: 0x7C3AED,
-                    is_billable: false,
-                    task_count: 1,
-                },
-            ],
-            timeline_blocks: {
-                use chrono::Datelike;
-                let today = chrono::Local::now().date_naive();
-                let monday = today
-                    - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
-                let day_d = |offset: i64| today + chrono::Duration::days(offset);
-                let mon_offset = |idx: i64| monday + chrono::Duration::days(idx);
-                let mut blocks = vec![
-                    TimelineBlock {
-                        id: Uuid::from_u128(0x6001),
-                        title: "晨会 · Sprint 14 同步 #会议".into(),
-                        project: "固定日程".into(),
-                        project_id: None,
-                        task_id: None,
-                        tags: vec!["会议".into()],
-                        kind: BlockKind::Fixed,
-                        date: today,
-                        day_idx: today.weekday().num_days_from_monday() as usize,
-                        start_min: 9 * 60,
-                        end_min: 9 * 60 + 30,
-                        lane: 0,
-                        lane_count: 1,
-                        color: 0x64748B,
-                        running: false,
-                        pinned: true,
-                    },
-                    TimelineBlock {
-                        id: Uuid::from_u128(0x6002),
-                        title: "实现 SlotPacker 15min 装箱 #开发".into(),
-                        project: "sjgl 桌面工作台".into(),
-                        project_id: Some(p_core),
-                        task_id: Some(t3),
-                        tags: vec!["开发".into()],
-                        kind: BlockKind::Actual,
-                        date: today,
-                        day_idx: today.weekday().num_days_from_monday() as usize,
-                        start_min: 9 * 60 + 45,
-                        end_min: 11 * 60 + 30,
-                        lane: 0,
-                        lane_count: 2,
-                        color: 0x3B63D6,
-                        running: false,
-                        pinned: false,
-                    },
-                    TimelineBlock {
-                        id: Uuid::from_u128(0x6003),
-                        title: "Code Review · PR #42 3-way merge #评审 #同步".into(),
-                        project: "双向同步引擎 v1".into(),
-                        project_id: Some(p_sync),
-                        task_id: Some(t4),
-                        tags: vec!["评审".into(), "同步".into()],
-                        kind: BlockKind::Actual,
-                        date: today,
-                        day_idx: today.weekday().num_days_from_monday() as usize,
-                        start_min: 10 * 60 + 30,
-                        end_min: 11 * 60 + 45,
-                        lane: 1,
-                        lane_count: 2,
-                        color: 0x0D9488,
-                        running: false,
-                        pinned: false,
-                    },
-                    TimelineBlock {
-                        id: Uuid::from_u128(0x6004),
-                        title: "联调 CPUI 0.4.3 离屏截图 #开发".into(),
-                        project: "sjgl 桌面工作台".into(),
-                        project_id: Some(p_core),
-                        task_id: Some(t5),
-                        tags: vec!["开发".into()],
-                        kind: BlockKind::Actual,
-                        date: today,
-                        day_idx: today.weekday().num_days_from_monday() as usize,
-                        start_min: 13 * 60 + 30,
-                        end_min: 15 * 60 + 10,
-                        lane: 0,
-                        lane_count: 2,
-                        color: 0x3B63D6,
-                        running: true,
-                        pinned: false,
-                    },
-                    TimelineBlock {
-                        id: Uuid::from_u128(0x6005),
-                        title: "撰写 D13 锚点设计笔记 #文档".into(),
-                        project: "Quiet.md 迁移文档".into(),
-                        project_id: Some(p_docs),
-                        task_id: Some(t6),
-                        tags: vec!["文档".into()],
-                        kind: BlockKind::Actual,
-                        date: today,
-                        day_idx: today.weekday().num_days_from_monday() as usize,
-                        start_min: 14 * 60,
-                        end_min: 15 * 60 + 10,
-                        lane: 1,
-                        lane_count: 2,
-                        color: 0x7C3AED,
-                        running: true,
-                        pinned: false,
-                    },
-                    TimelineBlock {
-                        id: Uuid::from_u128(0x6006),
-                        title: "自动排班冲突回归测试 #开发".into(),
-                        project: "sjgl 桌面工作台".into(),
-                        project_id: Some(p_core),
-                        task_id: Some(t3),
-                        tags: vec!["开发".into()],
-                        kind: BlockKind::Planned,
-                        date: today,
-                        day_idx: today.weekday().num_days_from_monday() as usize,
-                        start_min: 15 * 60 + 30,
-                        end_min: 17 * 60,
-                        lane: 0,
-                        lane_count: 1,
-                        color: 0xD97706,
-                        running: false,
-                        pinned: true,
-                    },
-                    TimelineBlock {
-                        id: Uuid::from_u128(0x6007),
-                        title: "客户验收周会 (UTC+8) #会议".into(),
-                        project: "固定日程".into(),
-                        project_id: None,
-                        task_id: None,
-                        tags: vec!["会议".into()],
-                        kind: BlockKind::Fixed,
-                        date: mon_offset(1),
-                        day_idx: 1,
-                        start_min: 10 * 60,
-                        end_min: 11 * 60,
-                        lane: 0,
-                        lane_count: 1,
-                        color: 0x64748B,
-                        running: false,
-                        pinned: true,
-                    },
-                    TimelineBlock {
-                        id: Uuid::from_u128(0x6008),
-                        title: "SiYuan .sy 资源包验证 #文档".into(),
-                        project: "Quiet.md 迁移文档".into(),
-                        project_id: Some(p_docs),
-                        task_id: Some(t6),
-                        tags: vec!["文档".into()],
-                        kind: BlockKind::Planned,
-                        date: mon_offset(2),
-                        day_idx: 2,
-                        start_min: 13 * 60 + 30,
-                        end_min: 16 * 60,
-                        lane: 0,
-                        lane_count: 1,
-                        color: 0x7C3AED,
-                        running: false,
-                        pinned: false,
-                    },
-                ];
-                let d_prev = day_d(-1);
-                if d_prev >= monday {
-                    blocks.push(TimelineBlock {
-                        id: Uuid::from_u128(0x6009),
-                        title: "WAL 与每日热备验证 #同步".into(),
-                        project: "双向同步引擎 v1".into(),
-                        project_id: Some(p_sync),
-                        task_id: Some(t4),
-                        tags: vec!["同步".into()],
-                        kind: BlockKind::Actual,
-                        date: d_prev,
-                        day_idx: d_prev.weekday().num_days_from_monday() as usize,
-                        start_min: 10 * 60,
-                        end_min: 12 * 60,
-                        lane: 0,
-                        lane_count: 1,
-                        color: 0x0D9488,
-                        running: false,
-                        pinned: false,
-                    });
-                }
-                let d_next = mon_offset(3);
-                if d_next != today {
-                    blocks.push(TimelineBlock {
-                        id: Uuid::from_u128(0x600a),
-                        title: "设计评审与性能压测 #评审".into(),
-                        project: "sjgl 桌面工作台".into(),
-                        project_id: Some(p_core),
-                        task_id: Some(t5),
-                        tags: vec!["评审".into()],
-                        kind: BlockKind::Actual,
-                        date: d_next,
-                        day_idx: d_next.weekday().num_days_from_monday() as usize,
-                        start_min: 14 * 60,
-                        end_min: 16 * 60,
-                        lane: 0,
-                        lane_count: 1,
-                        color: 0x3B63D6,
-                        running: false,
-                        pinned: false,
-                    });
-                }
-                blocks
-            },
-            running_timers: vec![
-                RunningTimerVm {
-                    id: Uuid::from_u128(0x6004),
-                    title: "联调 CPUI 0.4.3 离屏截图".into(),
-                    project: "sjgl 桌面工作台".into(),
-                    elapsed_secs: 6012,
-                    started_hhmm: "13:30".into(),
-                    color: 0x3B63D6,
-                },
-                RunningTimerVm {
-                    id: Uuid::from_u128(0x6005),
-                    title: "撰写 D13 锚点设计笔记".into(),
-                    project: "Quiet.md 迁移文档".into(),
-                    elapsed_secs: 4215,
-                    started_hhmm: "14:00".into(),
-                    color: 0x7C3AED,
-                },
-            ],
+            projects: demo_projects,
+            timeline_blocks: demo_blocks,
+            timeline_color_prefs: demo_color_prefs,
+            running_timers: demo_running,
             tasks: vec![
                 TaskVm {
                     id: t1,

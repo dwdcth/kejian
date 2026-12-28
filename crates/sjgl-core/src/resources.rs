@@ -23,6 +23,7 @@ pub fn time_entry_json(entry: &time_entries::Model) -> serde_json::Value {
         "description": entry.description,
         "task_id": entry.task_id,
         "project_id": entry.project_id,
+        "color": entry.color,
         "organization_id": entry.organization_id,
         "user_id": entry.user_id,
         "tags": entry.tags_uuids(),

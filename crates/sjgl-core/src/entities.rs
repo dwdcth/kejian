@@ -546,6 +546,7 @@ pub mod time_entries {
         pub project_id: Option<Uuid>,
         pub client_id: Option<Uuid>,
         pub task_id: Option<Uuid>,
+        pub color: Option<String>,
         // —— 同步列 ——
         pub sync_seq: i64,
         pub sync_version: i64,

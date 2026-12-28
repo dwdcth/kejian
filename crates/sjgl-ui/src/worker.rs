@@ -19,6 +19,7 @@ use sjgl_core::entities::{
 use sjgl_core::enums::NoteVisibility;
 use sjgl_core::short_syntax::{self, ParseContext};
 use sjgl_core::timer::assign_lanes;
+use sjgl_core::timeline_colors::{synced_setting_id, TIMELINE_COLOR_PREFS_KEY};
 use sjgl_core::{
     ConflictStatus, Id, NoteFormat, RiskLevel, SjglError, SjglResult, TaskStatus,
 };
@@ -36,10 +37,10 @@ use uuid::Uuid;
 
 use crate::bus::{AppMsg, ExportKind, ToastTone, UiBus, WorkerCmd};
 use crate::state::{
-    AiMessageVm, BlockKind, ConflictFieldVm, ConflictHunkVm, ConflictVm, GanttBarVm, MemberVm,
-    NoteRevisionVm, NoteVm, OrgVm, ProjectVm, ProviderVm, ReportRowVm, RunningTimerVm,
-    SchedChangeVm, SchedDiagVm, ScheduleVm, SyncStatusVm, TaskVm, TimelineBlock, ToolAllowVm,
-    WorkspaceSnapshot,
+    resolve_block_color, AiMessageVm, BlockKind, ConflictFieldVm, ConflictHunkVm, ConflictVm,
+    GanttBarVm, MemberVm, NoteRevisionVm, NoteVm, OrgVm, ProjectVm, ProviderVm, ReportRowVm,
+    RunningTimerVm, SchedChangeVm, SchedDiagVm, ScheduleVm, SyncStatusVm, TaskVm, TimelineBlock,
+    TimelineColorPrefs, ToolAllowVm, WorkspaceSnapshot,
 };
 
 const ALLOWLIST_SETTING_KEY: &str = "ai.auto_allow_tools";
@@ -409,6 +410,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             task_id,
             start,
             end,
+            color_override,
         } => {
             let (backend, org_id, user_id, member_id) = require_ctx(st)?;
             let ctx = local_parse_context();
@@ -432,8 +434,9 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             } else {
                 title.trim()
             };
+            let color_hex_owned = color_override.map(crate::theme::format_hex_rgb);
             backend
-                .create_time_entry(
+                .create_time_entry_with_color(
                     org_id,
                     user_id,
                     member_id,
@@ -444,6 +447,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                     vec![],
                     start,
                     end,
+                    color_hex_owned.as_deref(),
                 )
                 .await?;
             bus.toast(
@@ -462,10 +466,13 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             project_id,
             start,
             end,
+            color_override,
         } => {
             let (backend, org_id, _, _) = require_ctx(st)?;
+            let hex_owned = color_override.map(|ov| ov.map(crate::theme::format_hex_rgb));
+            let color_patch = hex_owned.as_ref().map(|ov| ov.as_deref());
             if let Err(e) = backend
-                .update_time_entry(
+                .update_time_entry_with_color(
                     org_id,
                     entry_id,
                     None,
@@ -477,6 +484,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                     None,
                     title,
                     None,
+                    color_patch,
                 )
                 .await
             {
@@ -525,7 +533,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                 )
                 .await?;
             backend
-                .create_time_entry(
+                .create_time_entry_with_color(
                     org_id,
                     user_id,
                     member_id,
@@ -536,9 +544,54 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                     tags,
                     split_at,
                     Some(orig_end_utc),
+                    existing.color.as_deref(),
                 )
                 .await?;
             bus.toast(ToastTone::Success, "已拆分为两段连续时间记录");
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::SaveTimelineColorPrefs(prefs) => {
+            let (backend, org_id, user_id, _) = require_ctx(st)?;
+            let prefs = prefs.normalized();
+            save_timeline_color_prefs(backend, org_id, user_id, &prefs).await?;
+            bus.toast(ToastTone::Success, "时间块配色已保存");
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::ClearAllTimeEntryColors => {
+            let (backend, org_id, _, _) = require_ctx(st)?;
+            let cleared = backend.clear_all_time_entry_colors(org_id, None).await?;
+            bus.toast(
+                ToastTone::Success,
+                format!("已清除 {cleared} 条时间块的独立配色"),
+            );
+            reload_and_send(st, bus).await?;
+        }
+        WorkerCmd::UpdateProjectColor {
+            project_id,
+            color_hex,
+        } => {
+            let (backend, org_id, user_id, _) = require_ctx(st)?;
+            let rgb = crate::theme::parse_hex_rgb(&color_hex)
+                .ok_or_else(|| SjglError::BadRequest("无效的项目色值，应为 #RRGGBB".into()))?;
+            let normalized_hex = crate::theme::format_hex_rgb(rgb);
+            let existing = projects::Entity::find_by_id(project_id)
+                .filter(projects::Column::OrganizationId.eq(org_id))
+                .filter(projects::Column::DeletedAt.is_null())
+                .one(backend.db())
+                .await?
+                .ok_or_else(|| SjglError::NotFound("project".into()))?;
+            let next_ver = existing.sync_version + 1;
+            let now = Utc::now().naive_utc();
+            let mut am: projects::ActiveModel = existing.into();
+            am = am.reset_all();
+            am.color = Set(normalized_hex);
+            am.updated_at = Set(Some(now));
+            am.sync_seq = Set(0);
+            am.sync_version = Set(next_ver);
+            am.last_modified_by = Set(Some(user_id));
+            am.last_device_id = Set(Some(backend.device_id().to_string()));
+            am.update(backend.db()).await?;
+            bus.toast(ToastTone::Success, "项目配色已更新");
             reload_and_send(st, bus).await?;
         }
         WorkerCmd::CreateTask {
@@ -1265,8 +1318,8 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             let now = Utc::now().naive_utc();
             if let Some(existing) = settings::Entity::find()
                 .filter(settings::Column::Key.eq(ALLOWLIST_SETTING_KEY))
+                .filter(settings::Column::Scope.eq("synced"))
                 .filter(settings::Column::OrganizationId.eq(org_id))
-                .filter(settings::Column::DeletedAt.is_null())
                 .one(backend.db())
                 .await?
             {
@@ -1274,13 +1327,14 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                 am = am.reset_all();
                 am.value_json = Set(value);
                 am.updated_at = Set(Some(now));
+                am.deleted_at = Set(None);
                 am.sync_seq = Set(0);
                 am.last_modified_by = Set(Some(user_id));
                 am.last_device_id = Set(Some(backend.device_id().to_string()));
                 am.update(backend.db()).await?;
             } else {
                 settings::ActiveModel {
-                    id: Set(Uuid::new_v4()),
+                    id: Set(synced_setting_id(org_id, ALLOWLIST_SETTING_KEY)),
                     key: Set(ALLOWLIST_SETTING_KEY.to_string()),
                     scope: Set("synced".to_string()),
                     organization_id: Set(Some(org_id)),
@@ -1705,13 +1759,77 @@ fn parse_hhmm_minutes(s: &str) -> Option<u16> {
 }
 
 fn parse_hex_color(s: &str) -> u32 {
-    let hex = s.trim().trim_start_matches('#');
-    u32::from_str_radix(hex, 16).unwrap_or(0x3B63D6)
+    crate::theme::parse_hex_rgb(s).unwrap_or(0x3B63D6)
+}
+
+async fn load_timeline_color_prefs(
+    db: &sea_orm::DatabaseConnection,
+    org_id: Id,
+) -> SjglResult<TimelineColorPrefs> {
+    let loaded = settings::Entity::find()
+        .filter(settings::Column::Key.eq(TIMELINE_COLOR_PREFS_KEY))
+        .filter(settings::Column::Scope.eq("synced"))
+        .filter(settings::Column::OrganizationId.eq(org_id))
+        .filter(settings::Column::DeletedAt.is_null())
+        .one(db)
+        .await?
+        .and_then(|r| serde_json::from_value::<TimelineColorPrefs>(r.value_json).ok())
+        .unwrap_or_default();
+    Ok(loaded)
+}
+
+async fn save_timeline_color_prefs(
+    backend: &SjglBackend,
+    org_id: Id,
+    user_id: Id,
+    prefs: &TimelineColorPrefs,
+) -> SjglResult<()> {
+    let value = serde_json::to_value(prefs)
+        .map_err(|e| SjglError::BadRequest(format!("序列化时间块配色失败: {e}")))?;
+    let now = Utc::now().naive_utc();
+    if let Some(existing) = settings::Entity::find()
+        .filter(settings::Column::Key.eq(TIMELINE_COLOR_PREFS_KEY))
+        .filter(settings::Column::Scope.eq("synced"))
+        .filter(settings::Column::OrganizationId.eq(org_id))
+        .one(backend.db())
+        .await?
+    {
+        let next_ver = existing.sync_version + 1;
+        let mut am: settings::ActiveModel = existing.into();
+        am = am.reset_all();
+        am.value_json = Set(value);
+        am.updated_at = Set(Some(now));
+        am.deleted_at = Set(None);
+        am.sync_seq = Set(0);
+        am.sync_version = Set(next_ver);
+        am.last_modified_by = Set(Some(user_id));
+        am.last_device_id = Set(Some(backend.device_id().to_string()));
+        am.update(backend.db()).await?;
+    } else {
+        settings::ActiveModel {
+            id: Set(synced_setting_id(org_id, TIMELINE_COLOR_PREFS_KEY)),
+            key: Set(TIMELINE_COLOR_PREFS_KEY.to_string()),
+            scope: Set("synced".to_string()),
+            organization_id: Set(Some(org_id)),
+            value_json: Set(value),
+            created_at: Set(Some(now)),
+            updated_at: Set(Some(now)),
+            sync_seq: Set(0),
+            sync_version: Set(1),
+            deleted_at: Set(None),
+            last_modified_by: Set(Some(user_id)),
+            last_device_id: Set(Some(backend.device_id().to_string())),
+        }
+        .insert(backend.db())
+        .await?;
+    }
+    Ok(())
 }
 
 async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
     let (backend, org_id, user_id, member_id) = require_ctx(st)?;
     let db = backend.db();
+    let timeline_color_prefs = load_timeline_color_prefs(db, org_id).await?;
 
     let all_users = users::Entity::find()
         .filter(users::Column::IsPlaceholder.eq(false))
@@ -1871,10 +1989,19 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
     };
 
     for e in &db_entries {
-        let (pname, pcolor) = e
+        let (pname, pcolor_opt) = e
             .project_id
-            .and_then(|pid| proj_names.get(&pid).cloned())
-            .unwrap_or_else(|| ("未归属".into(), 0x64748B));
+            .and_then(|pid| proj_names.get(&pid).map(|(n, c)| (n.clone(), Some(*c))))
+            .unwrap_or_else(|| ("未归属".into(), None));
+        let entry_tags = crate::timeline_canvas::extract_inline_tags(&e.description);
+        let entry_override = e.color.as_deref().and_then(crate::theme::parse_hex_rgb);
+        let resolved_color = resolve_block_color(
+            &timeline_color_prefs,
+            entry_override,
+            BlockKind::Actual,
+            &entry_tags,
+            pcolor_opt,
+        );
         let (s, en) = e.interval_at(now_naive);
         let secs = (en - s).num_seconds().max(0);
         let cost = (secs as f64 * e.billable_rate.unwrap_or(0) as f64 / 3600.0).round() as i64;
@@ -1920,7 +2047,7 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
                 project: pname.clone(),
                 elapsed_secs: secs,
                 started_hhmm: s_loc.format("%H:%M").to_string(),
-                color: pcolor,
+                color: resolved_color,
             });
         }
         let d_loc = s_loc.date_naive();
@@ -1938,10 +2065,19 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
         let max_lanes = lane_map.values().copied().max().map(|m| m + 1).unwrap_or(1);
         for (id, s, en) in intervals {
             if let Some(entry) = db_entries.iter().find(|e| e.id == id) {
-                let (pname, pcolor) = entry
+                let (pname, pcolor_opt) = entry
                     .project_id
-                    .and_then(|pid| proj_names.get(&pid).cloned())
-                    .unwrap_or_else(|| ("未归属".into(), 0x3B63D6));
+                    .and_then(|pid| proj_names.get(&pid).map(|(n, c)| (n.clone(), Some(*c))))
+                    .unwrap_or_else(|| ("未归属".into(), None));
+                let entry_tags = crate::timeline_canvas::extract_inline_tags(&entry.description);
+                let entry_override = entry.color.as_deref().and_then(crate::theme::parse_hex_rgb);
+                let resolved_color = resolve_block_color(
+                    &timeline_color_prefs,
+                    entry_override,
+                    BlockKind::Actual,
+                    &entry_tags,
+                    pcolor_opt,
+                );
                 let s_loc = to_local(s);
                 let en_loc = to_local(en);
                 let smin = (s_loc.hour() * 60 + s_loc.minute()) as i32;
@@ -1956,7 +2092,7 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
                     project: pname,
                     project_id: entry.project_id,
                     task_id: entry.task_id,
-                    tags: crate::timeline_canvas::extract_inline_tags(&entry.description),
+                    tags: entry_tags,
                     kind: BlockKind::Actual,
                     date,
                     day_idx: date.weekday().num_days_from_monday() as usize,
@@ -1964,7 +2100,8 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
                     end_min: emin.clamp(smin + 5, 1440),
                     lane: lane_map.get(&id).copied().unwrap_or(0),
                     lane_count: max_lanes,
-                    color: pcolor,
+                    color: resolved_color,
+                    color_override: entry_override,
                     running: entry.end_.is_none(),
                     pinned: false,
                 });
@@ -1986,17 +2123,25 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
                 } else {
                     (e_loc.hour() * 60 + e_loc.minute()) as i32
                 };
-                let (pname, pcolor) = t
+                let (pname, pcolor_opt) = t
                     .project_id
-                    .and_then(|pid| proj_names.get(&pid).cloned())
-                    .unwrap_or_else(|| ("收件箱".into(), 0xD97706));
+                    .and_then(|pid| proj_names.get(&pid).map(|(n, c)| (n.clone(), Some(*c))))
+                    .unwrap_or_else(|| ("收件箱".into(), None));
+                let planned_tags = crate::timeline_canvas::extract_inline_tags(&t.name);
+                let planned_color = resolve_block_color(
+                    &timeline_color_prefs,
+                    None,
+                    BlockKind::Planned,
+                    &planned_tags,
+                    pcolor_opt,
+                );
                 timeline_blocks.push(TimelineBlock {
                     id: t.id,
                     title: t.name.clone(),
                     project: pname,
                     project_id: t.project_id,
                     task_id: Some(t.id),
-                    tags: crate::timeline_canvas::extract_inline_tags(&t.name),
+                    tags: planned_tags,
                     kind: BlockKind::Planned,
                     date: d,
                     day_idx: d.weekday().num_days_from_monday() as usize,
@@ -2004,7 +2149,8 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
                     end_min: emin.clamp(smin + 15, 1440),
                     lane: 0,
                     lane_count: 1,
-                    color: pcolor,
+                    color: planned_color,
+                    color_override: None,
                     running: false,
                     pinned: t.schedule_pinned,
                 });
@@ -2027,13 +2173,21 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
             } else {
                 (e_loc.hour() * 60 + e_loc.minute()) as i32
             };
+            let fixed_tags = crate::timeline_canvas::extract_inline_tags(&fe.title);
+            let fixed_color = resolve_block_color(
+                &timeline_color_prefs,
+                None,
+                BlockKind::Fixed,
+                &fixed_tags,
+                None,
+            );
             timeline_blocks.push(TimelineBlock {
                 id: fe.id,
                 title: fe.title.clone(),
                 project: "固定日程".into(),
                 project_id: None,
                 task_id: None,
-                tags: crate::timeline_canvas::extract_inline_tags(&fe.title),
+                tags: fixed_tags,
                 kind: BlockKind::Fixed,
                 date: d,
                 day_idx: d.weekday().num_days_from_monday() as usize,
@@ -2041,7 +2195,8 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
                 end_min: emin.clamp(smin + 15, 1440),
                 lane: 0,
                 lane_count: 1,
-                color: 0x64748B,
+                color: fixed_color,
+                color_override: None,
                 running: false,
                 pinned: true,
             });
@@ -2322,6 +2477,7 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
 
     let saved_allows: Vec<String> = settings::Entity::find()
         .filter(settings::Column::Key.eq(ALLOWLIST_SETTING_KEY))
+        .filter(settings::Column::Scope.eq("synced"))
         .filter(settings::Column::OrganizationId.eq(org_id))
         .filter(settings::Column::DeletedAt.is_null())
         .one(db)
@@ -2408,6 +2564,7 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> SjglResult<()> {
         user_name,
         projects: project_vms,
         timeline_blocks,
+        timeline_color_prefs,
         running_timers,
         tasks: task_vms,
         notes: note_vms,

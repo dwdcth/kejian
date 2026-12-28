@@ -4,7 +4,7 @@
 //! - 全视图统一支持：拖拽空白创建区间、拖拽上下边缘调时、整块移动、磁吸邻近块/Now、双击填缝/编辑、⌘+滚轮/双指缩放、`Shift` 1 分钟微调。
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 use chrono::{Datelike, Duration, NaiveDate};
@@ -12,9 +12,13 @@ use cpui::{
     Color, CursorIcon, Font, Frame, Key, Rect, Response, Stroke, StrokeStyle, TextDirection, Theme,
     Ui,
 };
+use sjgl_core::timeline_colors::split_text_and_tags;
+pub use sjgl_core::timeline_colors::extract_inline_tags;
 use sjgl_core::Id;
 
-use crate::state::{weekday_zh, BlockKind, TimelineBlock};
+use crate::state::{
+    resolve_block_stripes, weekday_zh, BlockKind, TimelineBlock, TimelineColorPrefs,
+};
 
 /// `ui.custom_area` / `App::paint` 共享的时间轴画布标签。
 pub const TIMELINE_CANVAS_TAG: u32 = 105;
@@ -129,13 +133,16 @@ struct RenderedBlockHit {
     card_rect: Rect,
     title: String,
     color: u32,
+    stripe_colors: Vec<u32>,
     pinned: bool,
     dimmed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct TimelineRenderSnapshot {
+    #[cfg(any(test, debug_assertions))]
     w: f32,
+    #[cfg(any(test, debug_assertions))]
     h: f32,
     is_week: bool,
     visible_dates: Vec<NaiveDate>,
@@ -171,6 +178,8 @@ pub struct TimelineCanvasState {
     pub consumed_wheel: bool,
     ctx_target: Option<TimelineContextTarget>,
     last_rect_size: (f32, f32),
+    color_prefs: TimelineColorPrefs,
+    color_prefs_rev: u64,
     render_snap: TimelineRenderSnapshot,
 }
 
@@ -189,12 +198,28 @@ impl Default for TimelineCanvasState {
             consumed_wheel: false,
             ctx_target: None,
             last_rect_size: (720.0, 520.0),
+            color_prefs: TimelineColorPrefs::default(),
+            color_prefs_rev: 0,
             render_snap: TimelineRenderSnapshot::default(),
         }
     }
 }
 
 impl TimelineCanvasState {
+    /// 同步组织级时间块配色偏好，供多标签叠色条、内联 `#tag` 着色与重绘哈希使用。
+    pub fn sync_color_prefs(&mut self, prefs: &TimelineColorPrefs) {
+        if &self.color_prefs != prefs {
+            self.color_prefs = prefs.clone();
+            let mut h = DefaultHasher::new();
+            (prefs.priority as u8).hash(&mut h);
+            prefs.unassigned_color.hash(&mut h);
+            prefs.planned_color.hash(&mut h);
+            prefs.fixed_color.hash(&mut h);
+            prefs.tag_colors.hash(&mut h);
+            self.color_prefs_rev = h.finish();
+        }
+    }
+
     pub fn context_target(&self) -> Option<&TimelineContextTarget> {
         self.ctx_target.as_ref()
     }
@@ -314,6 +339,7 @@ impl TimelineCanvasState {
         now_min.hash(&mut h);
         dark.hash(&mut h);
         accent.hash(&mut h);
+        self.color_prefs_rev.hash(&mut h);
         visible_dates.hash(&mut h);
         for b in blocks {
             if !visible_dates.contains(&b.date) {
@@ -327,6 +353,7 @@ impl TimelineCanvasState {
             b.lane.hash(&mut h);
             b.lane_count.hash(&mut h);
             b.color.hash(&mut h);
+            b.color_override.hash(&mut h);
             b.running.hash(&mut h);
             b.pinned.hash(&mut h);
         }
@@ -548,6 +575,13 @@ impl TimelineCanvasState {
                 let rail_rect = Rect::new(rx, y0, rw, (y1 - y0).max(8.0));
                 let card_rect = Rect::new(card_x, cy, card_w, ch);
                 let dimmed = !Self::matches_tag_filter(b, filter_lower.as_deref());
+                let stripe_colors = resolve_block_stripes(
+                    &self.color_prefs,
+                    b.color_override,
+                    b.kind,
+                    &b.tags,
+                    b.color,
+                );
                 hits.push(RenderedBlockHit {
                     id: b.id,
                     kind: b.kind,
@@ -561,6 +595,7 @@ impl TimelineCanvasState {
                     card_rect,
                     title: b.title.clone(),
                     color: b.color,
+                    stripe_colors,
                     pinned: b.pinned,
                     dimmed,
                 });
@@ -587,6 +622,13 @@ impl TimelineCanvasState {
                 let y1 = self.min_to_y(b.end_min as f32, plot);
                 let rect = Rect::new(x, y0, bw, (y1 - y0).max(18.0));
                 let dimmed = !Self::matches_tag_filter(b, filter_lower.as_deref());
+                let stripe_colors = resolve_block_stripes(
+                    &self.color_prefs,
+                    b.color_override,
+                    b.kind,
+                    &b.tags,
+                    b.color,
+                );
                 hits.push(RenderedBlockHit {
                     id: b.id,
                     kind: b.kind,
@@ -600,6 +642,7 @@ impl TimelineCanvasState {
                     card_rect: rect,
                     title: b.title.clone(),
                     color: b.color,
+                    stripe_colors,
                     pinned: b.pinned,
                     dimmed,
                 });
@@ -683,7 +726,9 @@ impl TimelineCanvasState {
 
         self.last_rect_size = (w, h);
         self.render_snap = TimelineRenderSnapshot {
+            #[cfg(any(test, debug_assertions))]
             w,
+            #[cfg(any(test, debug_assertions))]
             h,
             is_week,
             visible_dates: visible_dates.to_vec(),
@@ -1236,13 +1281,33 @@ impl TimelineCanvasState {
                 let is_sel = self.selected_block_id == Some(hb.id);
                 let is_hov = self.hovered_block_id == Some(hb.id);
 
-                // (a) 轨道内色条
-                let rail_fill = match hb.kind {
-                    BlockKind::Actual => base.alpha((if is_hov { 0.98 } else { 0.9 }) * amul),
-                    BlockKind::Planned => base.alpha(0.32 * amul),
-                    BlockKind::Fixed => Color::hex(0x64748B).alpha(0.45 * amul),
+                // (a) 轨道内色条（多自定义 #tag 时分层叠色）
+                let rail_alpha = match hb.kind {
+                    BlockKind::Actual => (if is_hov { 0.98 } else { 0.9 }) * amul,
+                    BlockKind::Planned => 0.36 * amul,
+                    BlockKind::Fixed => 0.52 * amul,
                 };
-                frame.rounded(rr, 3.5, rail_fill);
+                if hb.kind == BlockKind::Actual && hb.stripe_colors.len() >= 2 {
+                    let n = hb.stripe_colors.len();
+                    let seg_h = rr.h / n as f32;
+                    frame.rounded(rr, 3.5, Color::hex(hb.stripe_colors[0]).alpha(rail_alpha));
+                    frame.within(rr, |frame| {
+                        for (idx, &sc) in hb.stripe_colors.iter().enumerate() {
+                            let sy = rr.y + idx as f32 * seg_h;
+                            let sh = if idx + 1 == n {
+                                (rr.y + rr.h - sy).max(1.0)
+                            } else {
+                                seg_h
+                            };
+                            frame.rect(
+                                Rect::new(rr.x, sy, rr.w, sh),
+                                Color::hex(sc).alpha(rail_alpha),
+                            );
+                        }
+                    });
+                } else {
+                    frame.rounded(rr, 3.5, base.alpha(rail_alpha));
+                }
 
                 // (b) 卡片背景与描边色调
                 let card_bg = match hb.kind {
@@ -1256,7 +1321,7 @@ impl TimelineCanvasState {
                         }
                     }
                     BlockKind::Planned => base.alpha((if dark { 0.14 } else { 0.08 }) * amul),
-                    BlockKind::Fixed => Color::hex(0x64748B).alpha((if dark { 0.2 } else { 0.12 }) * amul),
+                    BlockKind::Fixed => base.alpha((if dark { 0.18 } else { 0.11 }) * amul),
                 };
                 let card_border = if is_sel {
                     if hb.kind == BlockKind::Actual {
@@ -1302,16 +1367,38 @@ impl TimelineCanvasState {
                 // (d) 圆角记录卡片主体
                 frame.rounded(cr, 7.0, card_bg);
                 frame.stroke_rounded(cr, 7.0, StrokeStyle::new(stroke_w), card_border, plot_abs);
-                // 左侧彩色指示条
-                frame.rounded(
-                    Rect::new(cr.x + 2.0, cr.y + 3.0, 4.0, (cr.h - 6.0).max(12.0)),
-                    2.0,
-                    match hb.kind {
-                        BlockKind::Actual => base.alpha(amul),
-                        BlockKind::Planned => base.alpha(0.75 * amul),
-                        BlockKind::Fixed => Color::hex(0x64748B).alpha(0.8 * amul),
-                    },
-                );
+                // 左侧彩色指示条（多自定义 #tag 时分层叠色）
+                let bar_rect = Rect::new(cr.x + 2.0, cr.y + 3.0, 4.0, (cr.h - 6.0).max(12.0));
+                let bar_alpha = match hb.kind {
+                    BlockKind::Actual => amul,
+                    BlockKind::Planned => 0.78 * amul,
+                    BlockKind::Fixed => 0.85 * amul,
+                };
+                if hb.kind == BlockKind::Actual && hb.stripe_colors.len() >= 2 {
+                    let n = hb.stripe_colors.len();
+                    let seg_h = bar_rect.h / n as f32;
+                    frame.rounded(
+                        bar_rect,
+                        2.0,
+                        Color::hex(hb.stripe_colors[0]).alpha(bar_alpha),
+                    );
+                    frame.within(bar_rect, |frame| {
+                        for (idx, &sc) in hb.stripe_colors.iter().enumerate() {
+                            let sy = bar_rect.y + idx as f32 * seg_h;
+                            let sh = if idx + 1 == n {
+                                (bar_rect.y + bar_rect.h - sy).max(1.0)
+                            } else {
+                                seg_h
+                            };
+                            frame.rect(
+                                Rect::new(bar_rect.x, sy, bar_rect.w, sh),
+                                Color::hex(sc).alpha(bar_alpha),
+                            );
+                        }
+                    });
+                } else {
+                    frame.rounded(bar_rect, 2.0, base.alpha(bar_alpha));
+                }
 
                 // 悬停或选中时显示上下拖拽边缘提示
                 if hb.kind == BlockKind::Actual && (is_hov || is_sel) && cr.h >= 28.0 {
@@ -1412,7 +1499,7 @@ impl TimelineCanvasState {
                     let tf = Font::ui(12.0);
                     let tm = frame.metrics(tf);
                     let ty = cy_mid - (tm.ascent + tm.descent) * 0.5 + tm.ascent;
-                    let tag_color = if dark {
+                    let default_tag_color = if dark {
                         Color::hex(0xFBBF24)
                     } else {
                         Color::hex(0xB45309)
@@ -1424,7 +1511,10 @@ impl TimelineCanvasState {
                             break;
                         }
                         let col = if is_tag {
-                            tag_color
+                            self.color_prefs
+                                .tag_color(seg)
+                                .map(|rgb| crate::theme::legible_tag_color(rgb, dark).alpha(amul))
+                                .unwrap_or(default_tag_color)
                         } else {
                             theme.foreground.alpha(amul)
                         };
@@ -1662,6 +1752,7 @@ impl TimelineCanvasState {
 
                 match hb.kind {
                     BlockKind::Actual => {
+                        let fg = crate::theme::contrast_text_on(hb.color);
                         frame.rounded(
                             br,
                             6.0,
@@ -1671,7 +1762,7 @@ impl TimelineCanvasState {
                             frame.rounded(
                                 Rect::new(br.x + 2.0, br.y + 2.0, 4.0, (br.h - 4.0).max(10.0)),
                                 2.0,
-                                Color::hex(0xFFFFFF).alpha(0.9 * alpha_mul),
+                                fg.alpha(0.9 * alpha_mul),
                             );
                         }
                         if is_sel {
@@ -1691,7 +1782,7 @@ impl TimelineCanvasState {
                                 (br.x + 8.0, br.y + 4.0 + tm.ascent),
                                 &hb.title,
                                 TextDirection::Ltr,
-                                Color::hex(0xFFFFFF).alpha(alpha_mul),
+                                fg.alpha(alpha_mul),
                                 br,
                             );
                             if br.h >= 34.0 {
@@ -1708,7 +1799,7 @@ impl TimelineCanvasState {
                                     (br.x + 8.0, br.y + 19.0 + sm.ascent),
                                     &meta,
                                     TextDirection::Ltr,
-                                    Color::hex(0xFFFFFF).alpha(0.86 * alpha_mul),
+                                    fg.alpha(0.86 * alpha_mul),
                                     br,
                                 );
                             }
@@ -1742,7 +1833,12 @@ impl TimelineCanvasState {
                         frame.rounded(
                             br,
                             6.0,
-                            Color::hex(0x64748B).alpha((if dark { 0.28 } else { 0.2 }) * alpha_mul),
+                            base_color.alpha((if dark { 0.28 } else { 0.18 }) * alpha_mul),
+                        );
+                        frame.rounded(
+                            Rect::new(br.x, br.y, 3.5, br.h),
+                            1.75,
+                            base_color.alpha(0.85 * alpha_mul),
                         );
                         let t_font = Font::ui(10.5).bold();
                         let tm = frame.metrics(t_font);
@@ -1796,72 +1892,6 @@ impl TimelineCanvasState {
     }
 }
 
-/// 将描述文本切分为普通文本与 `#标签` 片段供日视图卡片内联高亮绘制。
-fn split_text_and_tags(text: &str) -> Vec<(&str, bool)> {
-    let mut out = Vec::new();
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut seg_start = 0usize;
-    let mut i = 0usize;
-    while i < chars.len() {
-        let (byte_idx, ch) = chars[i];
-        if ch == '#' || ch == '＃' {
-            let prev_ok = i == 0
-                || matches!(
-                    chars[i - 1].1,
-                    ' ' | '\t' | '\n' | '\r' | '(' | '[' | '{' | '（' | '【' | '，' | ',' | '、' | '·' | ';' | '；'
-                );
-            if prev_ok && i + 1 < chars.len() {
-                let first = chars[i + 1].1;
-                if first.is_alphabetic() || first == '_' {
-                    if byte_idx > seg_start {
-                        out.push((&text[seg_start..byte_idx], false));
-                    }
-                    let mut j = i + 2;
-                    while j < chars.len() {
-                        let c = chars[j].1;
-                        if c.is_alphanumeric() || matches!(c, '_' | '-' | '/') {
-                            j += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let end = if j < chars.len() {
-                        chars[j].0
-                    } else {
-                        text.len()
-                    };
-                    out.push((&text[byte_idx..end], true));
-                    seg_start = end;
-                    i = j;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    if seg_start < text.len() {
-        out.push((&text[seg_start..], false));
-    }
-    out
-}
-
-/// 从描述文本解析内联 `#标签`（忽略 `#42` 等纯数字引用，支持中英文、下划线、连字符与斜杠）。
-pub fn extract_inline_tags(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen_lower = HashSet::new();
-    for (seg, is_tag) in split_text_and_tags(text) {
-        if !is_tag {
-            continue;
-        }
-        let body = seg.trim_start_matches('#').trim_start_matches('＃');
-        let lower = body.to_lowercase();
-        if !body.is_empty() && seen_lower.insert(lower) {
-            out.push(body.to_string());
-        }
-    }
-    out
-}
-
 /// 聚合可见日期范围内的 `#tag` 实际工时统计：`(tag, total_secs, count)` 按时长降序。
 pub fn aggregate_tag_totals(
     blocks: &[TimelineBlock],
@@ -1890,13 +1920,20 @@ pub fn aggregate_tag_totals(
     out
 }
 
-/// TimeTagger 总览聚合：返回 `(总秒数, Vec<(标签名, 秒数, 色值, 记录数)>)`，无标签归入 `"未分类"`。
-pub fn aggregate_overview_items(
+/// TimeTagger 总览聚合（支持自定义 `#tag` 与默认色规则）：
+/// 返回 `(总秒数, Vec<(标签名, 秒数, 色值, 记录数)>)`，无标签归入 `"未分类"`。
+pub fn aggregate_overview_items_with_prefs(
     blocks: &[TimelineBlock],
     visible_dates: &[NaiveDate],
+    prefs: &TimelineColorPrefs,
 ) -> (i64, Vec<(String, i64, u32, usize)>) {
     let mut total_secs = 0i64;
     let mut map: BTreeMap<String, (String, i64, u32, usize)> = BTreeMap::new();
+    let unassigned_col = if prefs.unassigned_color == 0x3B63D6 {
+        0x94A3B8
+    } else {
+        prefs.unassigned_color
+    };
     for b in blocks {
         if b.kind != BlockKind::Actual || !visible_dates.contains(&b.date) {
             continue;
@@ -1911,15 +1948,19 @@ pub fn aggregate_overview_items(
         if tags.is_empty() {
             let entry = map
                 .entry("未分类".into())
-                .or_insert_with(|| ("未分类".into(), 0, 0x94A3B8, 0));
+                .or_insert_with(|| ("未分类".into(), 0, unassigned_col, 0));
             entry.1 += secs;
             entry.3 += 1;
         } else {
             for tg in tags {
-                let key = tg.to_lowercase();
+                let key = TimelineColorPrefs::normalize_tag_key(&tg);
+                let pref_col = prefs.tag_color(&tg);
                 let entry = map
                     .entry(key)
-                    .or_insert_with(|| (tg.clone(), 0, b.color, 0));
+                    .or_insert_with(|| (tg.clone(), 0, pref_col.unwrap_or(b.color), 0));
+                if let Some(pc) = pref_col {
+                    entry.2 = pc;
+                }
                 entry.1 += secs;
                 entry.3 += 1;
             }
@@ -1928,6 +1969,14 @@ pub fn aggregate_overview_items(
     let mut items: Vec<(String, i64, u32, usize)> = map.into_values().collect();
     items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
     (total_secs, items)
+}
+
+/// TimeTagger 总览聚合（默认配色兼容入口）。
+pub fn aggregate_overview_items(
+    blocks: &[TimelineBlock],
+    visible_dates: &[NaiveDate],
+) -> (i64, Vec<(String, i64, u32, usize)>) {
+    aggregate_overview_items_with_prefs(blocks, visible_dates, &TimelineColorPrefs::default())
 }
 
 /// 返回 `anchor` 所在周的周一至周日（7 天）。

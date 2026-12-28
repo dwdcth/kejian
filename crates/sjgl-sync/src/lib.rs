@@ -25,8 +25,9 @@ pub mod events;
 pub mod merge;
 
 pub use applier::{
-    is_valid_sync_entity, note_payload, project_payload, publish_dirty_server_entities,
-    sync_write_permission, task_payload, time_entry_payload, CoreEntityApplier,
+    ai_provider_payload, is_valid_sync_entity, note_entity_ref_payload, note_payload,
+    project_payload, publish_dirty_server_entities, setting_payload, sync_write_permission,
+    task_dependency_payload, task_payload, time_entry_payload, CoreEntityApplier,
 };
 pub use change_log::{upsert_sync_state_full, NewChange, MAX_PULL_LIMIT};
 pub use client::{

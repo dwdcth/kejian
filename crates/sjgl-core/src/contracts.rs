@@ -16,6 +16,16 @@ use uuid::Uuid;
 
 /// 业务主键（UUID v4）。
 pub type Id = Uuid;
+
+const NOTE_ENTITY_REF_NS: Uuid = Uuid::from_u128(0x7c8e_4a31_9d2f_4b5c_a103_e9b8_7d65_4321);
+
+/// 根据 `(organization_id, anchor_id)` 生成跨设备一致的 `note_entity_refs` 确定性主键（UUIDv5）。
+pub fn note_entity_ref_id(organization_id: Id, anchor_id: &str) -> Id {
+    Uuid::new_v5(
+        &NOTE_ENTITY_REF_NS,
+        format!("{organization_id}:{anchor_id}").as_bytes(),
+    )
+}
 /// UTC 时间戳。
 pub type Ts = DateTime<Utc>;
 /// 毫秒级 Unix 时间（与 fdl_core `Commit::time_ms` 同基）。

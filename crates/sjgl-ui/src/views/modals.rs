@@ -16,6 +16,7 @@ pub const DLG_AI_CONFIRM: &str = "sjgl-ai-confirm-modal";
 pub const DLG_HELP: &str = "sjgl-help-modal";
 pub const DLG_COMMAND_PALETTE: &str = "sjgl-command-palette";
 pub const DLG_TIME_RECORD_EDIT: &str = "sjgl-time-record-edit";
+pub const DLG_TIMELINE_COLORS: &str = "sjgl-timeline-colors-modal";
 
 pub fn any_open(ui: &Ui<'_>) -> bool {
     ui.is_dialog_open(DLG_CONFLICT)
@@ -23,6 +24,7 @@ pub fn any_open(ui: &Ui<'_>) -> bool {
         || ui.is_dialog_open(DLG_HELP)
         || ui.is_dialog_open(DLG_COMMAND_PALETTE)
         || ui.is_dialog_open(DLG_TIME_RECORD_EDIT)
+        || ui.is_dialog_open(DLG_TIMELINE_COLORS)
 }
 
 pub fn render_all(app: &mut SjglApp, ui: &mut Ui<'_>) {
@@ -31,6 +33,7 @@ pub fn render_all(app: &mut SjglApp, ui: &mut Ui<'_>) {
     render_help_modal(app, ui);
     render_command_palette(app, ui);
     render_time_record_modal(app, ui);
+    render_timeline_colors_modal(app, ui);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -994,6 +997,87 @@ fn render_time_record_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
                             .small()
                             .w(210);
                     });
+
+                    // 块颜色选择器（单条覆盖 + 自动继承来源回显 + 12 色色板 + Hex）
+                    let preview_proj_col = (!app.time_record_modal.project_id_str.trim().is_empty())
+                        .then(|| uuid::Uuid::parse_str(app.time_record_modal.project_id_str.trim()).ok())
+                        .flatten()
+                        .and_then(|pid| {
+                            app.snap
+                                .projects
+                                .iter()
+                                .find(|p| p.id == pid)
+                                .map(|p| p.color)
+                        });
+                    let preview_tags = extract_inline_tags(&app.time_record_modal.description);
+                    let (effective_rgb, color_src) = crate::state::resolve_block_color_source(
+                        &app.snap.timeline_color_prefs,
+                        app.time_record_modal.color_override,
+                        crate::state::BlockKind::Actual,
+                        &preview_tags,
+                        preview_proj_col,
+                    );
+                    let mut picked_color: Option<Option<u32>> = None;
+                    let mut hex_changed = false;
+                    ui.column().w_fill().gap(5).children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(6)
+                            .children(|ui| {
+                                ui.row().gap(6).items_center().children(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w(12)
+                                            .h(12)
+                                            .rounded(4)
+                                            .bg(Color::hex(effective_rgb))
+                                            .border(1, border),
+                                    )
+                                    .children(|_| {});
+                                    ui.text("块颜色").text_sm().font_semibold();
+                                    ui.badge(color_src.label()).tone(
+                                        if app.time_record_modal.color_override.is_some() {
+                                            Tone::Accent
+                                        } else {
+                                            Tone::Neutral
+                                        },
+                                    );
+                                });
+                                let hex_resp = ui
+                                    .text_input(&mut app.time_record_modal.color_hex_draft)
+                                    .placeholder(crate::theme::format_hex_rgb(effective_rgb))
+                                    .mono()
+                                    .small()
+                                    .w(92)
+                                    .response();
+                                if hex_resp.changed() || hex_resp.submitted() {
+                                    hex_changed = true;
+                                }
+                            });
+                        render_color_swatch_strip(
+                            ui,
+                            "tr-col",
+                            app.time_record_modal.color_override,
+                            true,
+                            20.0,
+                            &mut picked_color,
+                        );
+                    });
+                    if let Some(ov) = picked_color {
+                        app.time_record_modal.color_override = ov;
+                        app.time_record_modal.color_hex_draft = ov
+                            .map(crate::theme::format_hex_rgb)
+                            .unwrap_or_default();
+                    } else if hex_changed {
+                        let raw = app.time_record_modal.color_hex_draft.trim().to_string();
+                        if raw.is_empty() {
+                            app.time_record_modal.color_override = None;
+                        } else if let Some(rgb) = crate::theme::parse_hex_rgb(&raw) {
+                            app.time_record_modal.color_override = Some(rgb);
+                        }
+                    }
                 });
 
                 divider_h(ui, border);
@@ -1119,6 +1203,611 @@ fn render_time_record_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
                     format_duration_hm(blk.end_min - blk.start_min);
             }
         }
+    }
+}
+
+fn render_color_swatch_strip(
+    ui: &mut Ui<'_>,
+    key_prefix: &str,
+    selected: Option<u32>,
+    allow_auto: bool,
+    swatch_sz: f32,
+    on_pick: &mut Option<Option<u32>>,
+) {
+    let t = ui.theme();
+    let border_strong = t.border_strong;
+    let border = t.border;
+    ui.flow().w_fill().gap(5).items_center().children(|ui| {
+        if allow_auto {
+            ui.key(format!("{key_prefix}-auto"), |ui| {
+                let btn = if selected.is_none() {
+                    ui.button("自动").primary().small()
+                } else {
+                    ui.button("自动").outline().small()
+                };
+                if btn.clicked() {
+                    *on_pick = Some(None);
+                }
+            });
+        }
+        for sw in crate::theme::TIMELINE_COLOR_PALETTE {
+            let is_sel = selected == Some(sw.rgb);
+            let bg = Color::hex(sw.rgb);
+            let check_col = crate::theme::contrast_text_on(sw.rgb);
+            ui.key(format!("{key_prefix}-{:06X}", sw.rgb), |ui| {
+                let st = Style::row()
+                    .w(swatch_sz)
+                    .h(swatch_sz)
+                    .rounded(swatch_sz * 0.28)
+                    .items_center()
+                    .justify_center()
+                    .bg(bg)
+                    .border(
+                        if is_sel { 2 } else { 1 },
+                        if is_sel { border_strong } else { border.alpha(0.55) },
+                    );
+                let ((), resp) = ui.container(st).children_with_response(|ui| {
+                    if is_sel {
+                        ui.icon(IconName::Check)
+                            .size((swatch_sz * 0.56).round().max(10.0))
+                            .text_color(check_col);
+                    }
+                });
+                ui.tooltip(
+                    &resp,
+                    format!("{} {}", sw.name, crate::theme::format_hex_rgb(sw.rgb)),
+                );
+                if resp.clicked() {
+                    *on_pick = Some(Some(sw.rgb));
+                }
+            });
+        }
+    });
+}
+
+fn render_timeline_colors_modal(app: &mut SjglApp, ui: &mut Ui<'_>) {
+    if app.show_timeline_colors_modal {
+        app.show_timeline_colors_modal = false;
+        ui.open_dialog(DLG_TIMELINE_COLORS);
+    }
+    if !ui.is_dialog_open(DLG_TIMELINE_COLORS) {
+        return;
+    }
+
+    use crate::state::{TimelineColorPrefs, TimelineColorPriority, TimelineColorTab};
+    use crate::theme::{format_hex_rgb, parse_hex_rgb};
+
+    let t = ui.theme();
+    let border = t.border;
+    let accent = t.accent;
+
+    let prefs_snap = app.snap.timeline_color_prefs.clone();
+    let projects_snap = app.snap.projects.clone();
+    let override_count = app
+        .snap
+        .timeline_blocks
+        .iter()
+        .filter(|b| b.kind == crate::state::BlockKind::Actual && b.color_override.is_some())
+        .count();
+    let mut priority_val = prefs_snap.priority;
+
+    // 汇总全部可用标签（自定义规则 + 时间块 + 笔记），置顶 focused_tag，其次已自定义
+    let mut tag_map: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for k in prefs_snap.tag_colors.keys() {
+        let nk = TimelineColorPrefs::normalize_tag_key(k);
+        if !nk.is_empty() {
+            tag_map.entry(nk.clone()).or_insert(nk);
+        }
+    }
+    for b in &app.snap.timeline_blocks {
+        for tg in &b.tags {
+            let nk = TimelineColorPrefs::normalize_tag_key(tg);
+            if !nk.is_empty() {
+                tag_map.entry(nk).or_insert_with(|| tg.clone());
+            }
+        }
+    }
+    for n in &app.snap.notes {
+        for tg in &n.tags {
+            let nk = TimelineColorPrefs::normalize_tag_key(tg);
+            if !nk.is_empty() {
+                tag_map.entry(nk).or_insert_with(|| tg.clone());
+            }
+        }
+    }
+    let focused_tag_snap = app.timeline_color_modal.focused_tag.clone();
+    let focused_proj_snap = app.timeline_color_modal.focused_project_id;
+    let mut ordered_tags: Vec<(String, String, Option<u32>)> = tag_map
+        .into_iter()
+        .map(|(k, display)| {
+            let c = prefs_snap.tag_colors.get(&k).copied();
+            (k, display, c)
+        })
+        .collect();
+    ordered_tags.sort_by(|a, b| {
+        let a_focus = focused_tag_snap.as_deref() == Some(a.0.as_str());
+        let b_focus = focused_tag_snap.as_deref() == Some(b.0.as_str());
+        b_focus
+            .cmp(&a_focus)
+            .then_with(|| b.2.is_some().cmp(&a.2.is_some()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut set_tag_color: Option<(String, Option<u32>)> = None;
+    let mut set_proj_color: Option<(Id, u32)> = None;
+    let mut set_default_kind: Option<(&'static str, u32)> = None;
+    let mut add_tag_rule = false;
+    let mut apply_custom_tag_hex = false;
+    let mut apply_custom_proj_hex = false;
+    let mut clear_all_overrides = false;
+    let mut reset_all = false;
+    let mut close_now = false;
+    let mut next_focus_tag: Option<Option<String>> = None;
+    let mut next_focus_proj: Option<Option<Id>> = None;
+    let mut pick_new_tag_col: Option<Option<u32>> = None;
+    let prev_tab = app.timeline_color_modal.tab;
+
+    ui.dialog(DLG_TIMELINE_COLORS)
+        .title("时间块配色方案")
+        .children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                // 优先级切换
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.text("配色优先级").text_sm().font_semibold();
+                        ui.segmented(&mut priority_val).small().children(|g| {
+                            g.item(TimelineColorPriority::TagFirst, "标签优先 (#tag > 项目)");
+                            g.item(TimelineColorPriority::ProjectFirst, "项目优先 (项目 > #tag)");
+                        });
+                    });
+
+                // 子页签
+                ui.segmented(&mut app.timeline_color_modal.tab)
+                    .small()
+                    .children(|g| {
+                        g.item(
+                            TimelineColorTab::Tags,
+                            format!("标签配色 ({})", prefs_snap.tag_colors.len()),
+                        );
+                        g.item(
+                            TimelineColorTab::Projects,
+                            format!("项目配色 ({})", projects_snap.len()),
+                        );
+                        g.item(
+                            TimelineColorTab::Defaults,
+                            format!("默认与覆盖 ({override_count})"),
+                        );
+                    });
+
+                divider_h(ui, border);
+
+                match app.timeline_color_modal.tab {
+                    TimelineColorTab::Tags => {
+                        ui.container(inner_card_style(&t).p(8).gap(6)).children(|ui| {
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.container(
+                                    Style::row()
+                                        .w(14)
+                                        .h(14)
+                                        .rounded(4)
+                                        .bg(Color::hex(app.timeline_color_modal.new_tag_color))
+                                        .border(1, border),
+                                )
+                                .children(|_| {});
+                                let inp = ui
+                                    .text_input(&mut app.timeline_color_modal.new_tag_draft)
+                                    .placeholder("输入标签名（如 开发 / 会议 / 评审）")
+                                    .small()
+                                    .w_fill()
+                                    .response();
+                                if inp.submitted() {
+                                    add_tag_rule = true;
+                                }
+                                if ui
+                                    .button("添加规则")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .clicked()
+                                {
+                                    add_tag_rule = true;
+                                }
+                            });
+                            render_color_swatch_strip(
+                                ui,
+                                "new-tag-col",
+                                Some(app.timeline_color_modal.new_tag_color),
+                                false,
+                                18.0,
+                                &mut pick_new_tag_col,
+                            );
+                        });
+
+                        ui.scroll().w_fill().h(250).children(|ui| {
+                            ui.column().w_fill().gap(6).children(|ui| {
+                                if ordered_tags.is_empty() {
+                                    ui.text("暂无标签，请在上方输入标签名添加配色规则。")
+                                        .text_sm()
+                                        .muted();
+                                }
+                                for (tkey, display, cur_col) in &ordered_tags {
+                                    let is_focused =
+                                        focused_tag_snap.as_deref() == Some(tkey.as_str());
+                                    let dot_col = cur_col
+                                        .map(Color::hex)
+                                        .unwrap_or_else(|| Color::hex(0x94A3B8));
+                                    let mut row_pick: Option<Option<u32>> = None;
+                                    ui.key(format!("tcol-row-{tkey}"), |ui| {
+                                        let st = Style::column()
+                                            .w_fill()
+                                            .p(8)
+                                            .gap(5)
+                                            .rounded(t.radius_sm)
+                                            .bg(if is_focused {
+                                                accent.alpha(0.08)
+                                            } else {
+                                                t.muted.alpha(0.55)
+                                            })
+                                            .border(1, if is_focused { accent } else { border });
+                                        ui.container(st).children(|ui| {
+                                            ui.row()
+                                                .w_fill()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(6)
+                                                .children(|ui| {
+                                                    let ((), lbl_resp) = ui
+                                                        .container(
+                                                            Style::row().gap(6).items_center(),
+                                                        )
+                                                        .children_with_response(|ui| {
+                                                            ui.container(
+                                                                Style::row()
+                                                                    .w(10)
+                                                                    .h(10)
+                                                                    .rounded(5)
+                                                                    .bg(dot_col),
+                                                            )
+                                                            .children(|_| {});
+                                                            ui.text(format!("#{display}"))
+                                                                .text_sm()
+                                                                .font_semibold();
+                                                            if let Some(rgb) = cur_col {
+                                                                ui.badge(format_hex_rgb(*rgb))
+                                                                    .tone(Tone::Accent);
+                                                            } else {
+                                                                ui.badge("自动")
+                                                                    .tone(Tone::Neutral);
+                                                            }
+                                                        });
+                                                    if lbl_resp.clicked() {
+                                                        next_focus_tag = Some(Some(tkey.clone()));
+                                                    }
+                                                    if cur_col.is_some()
+                                                        && ui.button("重置").ghost().small().clicked()
+                                                    {
+                                                        row_pick = Some(None);
+                                                    }
+                                                });
+                                            render_color_swatch_strip(
+                                                ui,
+                                                &format!("tag-{tkey}"),
+                                                *cur_col,
+                                                false,
+                                                18.0,
+                                                &mut row_pick,
+                                            );
+                                        });
+                                    });
+                                    if let Some(p) = row_pick {
+                                        set_tag_color = Some((tkey.clone(), p));
+                                    }
+                                }
+                            });
+                        });
+
+                        if let Some(ref ftag) = focused_tag_snap {
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.text(format!("自定义 #{ftag} 色值"))
+                                    .text_sm()
+                                    .muted();
+                                let inp = ui
+                                    .text_input(&mut app.timeline_color_modal.tag_hex_draft)
+                                    .placeholder("#3B63D6")
+                                    .mono()
+                                    .small()
+                                    .w(100)
+                                    .response();
+                                if inp.submitted() {
+                                    apply_custom_tag_hex = true;
+                                }
+                                if ui.button("应用").outline().small().clicked() {
+                                    apply_custom_tag_hex = true;
+                                }
+                            });
+                        }
+                    }
+                    TimelineColorTab::Projects => {
+                        ui.scroll().w_fill().h(280).children(|ui| {
+                            ui.column().w_fill().gap(6).children(|ui| {
+                                if projects_snap.is_empty() {
+                                    ui.text("当前组织暂无项目").text_sm().muted();
+                                }
+                                for proj in &projects_snap {
+                                    let is_focused = focused_proj_snap == Some(proj.id);
+                                    let mut row_pick: Option<Option<u32>> = None;
+                                    ui.key(format!("pcol-row-{}", proj.id), |ui| {
+                                        let st = Style::column()
+                                            .w_fill()
+                                            .p(8)
+                                            .gap(5)
+                                            .rounded(t.radius_sm)
+                                            .bg(if is_focused {
+                                                accent.alpha(0.08)
+                                            } else {
+                                                t.muted.alpha(0.55)
+                                            })
+                                            .border(1, if is_focused { accent } else { border });
+                                        ui.container(st).children(|ui| {
+                                            let ((), lbl_resp) = ui
+                                                .container(Style::row().gap(6).items_center())
+                                                .children_with_response(|ui| {
+                                                    ui.container(
+                                                        Style::row()
+                                                            .w(10)
+                                                            .h(10)
+                                                            .rounded(5)
+                                                            .bg(Color::hex(proj.color)),
+                                                    )
+                                                    .children(|_| {});
+                                                    ui.text(&proj.name).text_sm().font_semibold();
+                                                    ui.badge(format_hex_rgb(proj.color))
+                                                        .tone(Tone::Neutral);
+                                                });
+                                            if lbl_resp.clicked() {
+                                                next_focus_proj = Some(Some(proj.id));
+                                            }
+                                            render_color_swatch_strip(
+                                                ui,
+                                                &format!("proj-{}", proj.id),
+                                                Some(proj.color),
+                                                false,
+                                                18.0,
+                                                &mut row_pick,
+                                            );
+                                        });
+                                    });
+                                    if let Some(Some(rgb)) = row_pick {
+                                        set_proj_color = Some((proj.id, rgb));
+                                    }
+                                }
+                            });
+                        });
+
+                        if let Some(fpid) = focused_proj_snap
+                            && let Some(p) = projects_snap.iter().find(|x| x.id == fpid)
+                        {
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.text(format!("自定义「{}」色值", p.name))
+                                    .text_sm()
+                                    .muted();
+                                let inp = ui
+                                    .text_input(&mut app.timeline_color_modal.project_hex_draft)
+                                    .placeholder("#3B63D6")
+                                    .mono()
+                                    .small()
+                                    .w(100)
+                                    .response();
+                                if inp.submitted() {
+                                    apply_custom_proj_hex = true;
+                                }
+                                if ui.button("应用").outline().small().clicked() {
+                                    apply_custom_proj_hex = true;
+                                }
+                            });
+                        }
+                    }
+                    TimelineColorTab::Defaults => {
+                        for (key, label, cur_rgb) in [
+                            ("unassigned", "未归属实际块", prefs_snap.unassigned_color),
+                            ("planned", "排班计划块", prefs_snap.planned_color),
+                            ("fixed", "固定日程块", prefs_snap.fixed_color),
+                        ] {
+                            let mut row_pick: Option<Option<u32>> = None;
+                            ui.key(format!("def-{key}"), |ui| {
+                                ui.container(inner_card_style(&t).p(9).gap(6)).children(|ui| {
+                                    ui.row().gap(6).items_center().children(|ui| {
+                                        ui.container(
+                                            Style::row()
+                                                .w(12)
+                                                .h(12)
+                                                .rounded(4)
+                                                .bg(Color::hex(cur_rgb)),
+                                        )
+                                        .children(|_| {});
+                                        ui.text(label).text_sm().font_semibold();
+                                        ui.badge(format_hex_rgb(cur_rgb)).tone(Tone::Neutral);
+                                    });
+                                    render_color_swatch_strip(
+                                        ui,
+                                        &format!("def-{key}"),
+                                        Some(cur_rgb),
+                                        false,
+                                        20.0,
+                                        &mut row_pick,
+                                    );
+                                });
+                            });
+                            if let Some(Some(rgb)) = row_pick {
+                                set_default_kind = Some((key, rgb));
+                            }
+                        }
+
+                        ui.container(inner_card_style(&t).p(9).gap(6)).children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .justify_between()
+                                .children(|ui| {
+                                    ui.text(format!(
+                                        "当前可见记录中有 {override_count} 条设置了独立颜色覆盖（存于 time_entries.color）"
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                    if override_count > 0
+                                        && ui.button("清除全部单条覆盖").danger().small().clicked()
+                                    {
+                                        clear_all_overrides = true;
+                                    }
+                                });
+                        });
+                    }
+                }
+
+                divider_h(ui, border);
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .children(|ui| {
+                        if ui
+                            .button("恢复全部默认")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Refresh)
+                            .clicked()
+                        {
+                            reset_all = true;
+                        }
+                        if ui.button("完成").primary().small().clicked() {
+                            close_now = true;
+                        }
+                    });
+            });
+        });
+
+    if app.timeline_color_modal.tab != prev_tab {
+        match app.timeline_color_modal.tab {
+            TimelineColorTab::Tags => {
+                app.timeline_color_modal.focused_project_id = None;
+                app.timeline_color_modal.project_hex_draft.clear();
+            }
+            TimelineColorTab::Projects => {
+                app.timeline_color_modal.focused_tag = None;
+                app.timeline_color_modal.tag_hex_draft.clear();
+            }
+            TimelineColorTab::Defaults => {
+                app.timeline_color_modal.focused_tag = None;
+                app.timeline_color_modal.focused_project_id = None;
+                app.timeline_color_modal.tag_hex_draft.clear();
+                app.timeline_color_modal.project_hex_draft.clear();
+            }
+        }
+    }
+    if priority_val != prefs_snap.priority {
+        app.set_timeline_color_priority(priority_val);
+    }
+    if let Some(Some(rgb)) = pick_new_tag_col {
+        app.timeline_color_modal.new_tag_color = rgb;
+    }
+    if let Some(ft) = next_focus_tag {
+        if let Some(ref k) = ft {
+            app.timeline_color_modal.tag_hex_draft = prefs_snap
+                .tag_colors
+                .get(k)
+                .map(|c| format_hex_rgb(*c))
+                .unwrap_or_default();
+        } else {
+            app.timeline_color_modal.tag_hex_draft.clear();
+        }
+        app.timeline_color_modal.focused_tag = ft;
+    }
+    if let Some(fp) = next_focus_proj {
+        if let Some(pid) = fp {
+            app.timeline_color_modal.project_hex_draft = projects_snap
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| format_hex_rgb(p.color))
+                .unwrap_or_default();
+        } else {
+            app.timeline_color_modal.project_hex_draft.clear();
+        }
+        app.timeline_color_modal.focused_project_id = fp;
+    }
+    if add_tag_rule {
+        let key = TimelineColorPrefs::normalize_tag_key(&app.timeline_color_modal.new_tag_draft);
+        if !key.is_empty() {
+            let col = app.timeline_color_modal.new_tag_color;
+            app.timeline_color_modal.new_tag_draft.clear();
+            app.timeline_color_modal.focused_tag = Some(key.clone());
+            app.timeline_color_modal.tag_hex_draft = format_hex_rgb(col);
+            app.set_tag_color_rule(&key, Some(col));
+        }
+    }
+    if let Some((tkey, col_opt)) = set_tag_color {
+        if let Some(rgb) = col_opt {
+            app.timeline_color_modal.focused_tag = Some(tkey.clone());
+            app.timeline_color_modal.tag_hex_draft = format_hex_rgb(rgb);
+        }
+        app.set_tag_color_rule(&tkey, col_opt);
+    }
+    if apply_custom_tag_hex
+        && let Some(ftag) = app.timeline_color_modal.focused_tag.clone()
+    {
+        if let Some(rgb) = parse_hex_rgb(&app.timeline_color_modal.tag_hex_draft) {
+            app.timeline_color_modal.tag_hex_draft = format_hex_rgb(rgb);
+            app.set_tag_color_rule(&ftag, Some(rgb));
+        } else {
+            app.push_toast(
+                crate::bus::ToastTone::Danger,
+                "色值格式无效，请输入 #RRGGBB",
+            );
+        }
+    }
+    if let Some((pid, rgb)) = set_proj_color {
+        app.timeline_color_modal.focused_project_id = Some(pid);
+        app.timeline_color_modal.project_hex_draft = format_hex_rgb(rgb);
+        app.set_project_color(pid, rgb);
+    }
+    if apply_custom_proj_hex
+        && let Some(pid) = app.timeline_color_modal.focused_project_id
+    {
+        if let Some(rgb) = parse_hex_rgb(&app.timeline_color_modal.project_hex_draft) {
+            app.timeline_color_modal.project_hex_draft = format_hex_rgb(rgb);
+            app.set_project_color(pid, rgb);
+        } else {
+            app.push_toast(
+                crate::bus::ToastTone::Danger,
+                "色值格式无效，请输入 #RRGGBB",
+            );
+        }
+    }
+    if let Some((kind, rgb)) = set_default_kind {
+        match kind {
+            "unassigned" => app.snap.timeline_color_prefs.unassigned_color = rgb,
+            "planned" => app.snap.timeline_color_prefs.planned_color = rgb,
+            "fixed" => app.snap.timeline_color_prefs.fixed_color = rgb,
+            _ => {}
+        }
+        app.save_timeline_color_prefs();
+    }
+    if clear_all_overrides {
+        app.clear_all_entry_color_overrides();
+    }
+    if reset_all {
+        app.reset_timeline_color_prefs();
+    }
+    if close_now {
+        app.timeline_color_modal.focused_tag = None;
+        app.timeline_color_modal.focused_project_id = None;
+        app.timeline_color_modal.tag_hex_draft.clear();
+        app.timeline_color_modal.project_hex_draft.clear();
+        ui.close_dialog(DLG_TIMELINE_COLORS);
     }
 }
 

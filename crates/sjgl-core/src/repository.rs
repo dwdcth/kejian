@@ -54,6 +54,47 @@ pub struct Repositories<'a> {
     pub db: &'a DatabaseConnection,
 }
 
+/// 事务安全地重算项目与任务的累计已完成工时（秒）。
+pub(crate) async fn recalc_spent_time_on<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    project_id: Option<Uuid>,
+    task_id: Option<Uuid>,
+) -> SjglResult<()> {
+    if let Some(pid) = project_id {
+        let total: i64 = time_entries::Entity::find()
+            .filter(time_entries::Column::ProjectId.eq(pid))
+            .filter(time_entries::Column::End.is_not_null())
+            .filter(time_entries::Column::DeletedAt.is_null())
+            .all(db)
+            .await?
+            .iter()
+            .map(|e| (e.end_.unwrap_or(e.start) - e.start).num_seconds().max(0))
+            .sum();
+        projects::Entity::update_many()
+            .col_expr(projects::Column::SpentTime, total.into())
+            .filter(projects::Column::Id.eq(pid))
+            .exec(db)
+            .await?;
+    }
+    if let Some(tid) = task_id {
+        let total: i64 = time_entries::Entity::find()
+            .filter(time_entries::Column::TaskId.eq(tid))
+            .filter(time_entries::Column::End.is_not_null())
+            .filter(time_entries::Column::DeletedAt.is_null())
+            .all(db)
+            .await?
+            .iter()
+            .map(|e| (e.end_.unwrap_or(e.start) - e.start).num_seconds().max(0))
+            .sum();
+        tasks::Entity::update_many()
+            .col_expr(tasks::Column::SpentTime, total.into())
+            .filter(tasks::Column::Id.eq(tid))
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
+
 impl Repositories<'_> {
     // ——— shared lookups ———
 
@@ -415,39 +456,7 @@ impl Repositories<'_> {
         project_id: Option<Uuid>,
         task_id: Option<Uuid>,
     ) -> SjglResult<()> {
-        if let Some(pid) = project_id {
-            let total: i64 = time_entries::Entity::find()
-                .filter(time_entries::Column::ProjectId.eq(pid))
-                .filter(time_entries::Column::End.is_not_null())
-                .filter(time_entries::Column::DeletedAt.is_null())
-                .all(self.db)
-                .await?
-                .iter()
-                .map(|e| (e.end_.unwrap_or(e.start) - e.start).num_seconds().max(0))
-                .sum();
-            projects::Entity::update_many()
-                .col_expr(projects::Column::SpentTime, total.into())
-                .filter(projects::Column::Id.eq(pid))
-                .exec(self.db)
-                .await?;
-        }
-        if let Some(tid) = task_id {
-            let total: i64 = time_entries::Entity::find()
-                .filter(time_entries::Column::TaskId.eq(tid))
-                .filter(time_entries::Column::End.is_not_null())
-                .filter(time_entries::Column::DeletedAt.is_null())
-                .all(self.db)
-                .await?
-                .iter()
-                .map(|e| (e.end_.unwrap_or(e.start) - e.start).num_seconds().max(0))
-                .sum();
-            tasks::Entity::update_many()
-                .col_expr(tasks::Column::SpentTime, total.into())
-                .filter(tasks::Column::Id.eq(tid))
-                .exec(self.db)
-                .await?;
-        }
-        Ok(())
+        recalc_spent_time_on(self.db, project_id, task_id).await
     }
 
     /// Client id is denormalized from the project (ComputedAttributes

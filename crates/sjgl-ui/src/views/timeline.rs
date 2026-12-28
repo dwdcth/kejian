@@ -6,23 +6,27 @@ use chrono::Timelike;
 use cpui::{Color, IconName, Sizing, Style, Tone, Ui};
 
 use crate::app::SjglApp;
-use crate::state::{format_zh_date_badge, BlockKind, Tab, TimelineRange};
+use crate::state::{format_zh_date_badge, BlockKind, Tab, TimelineColorTab, TimelineRange};
 use crate::theme::{
     card_style, divider_h, divider_v, empty_state, fmt_hms, fmt_minutes, inner_card_style,
     stat_card,
 };
 use crate::timeline_canvas::{
-    aggregate_overview_items, compute_week_dates, find_gap_around, format_duration_hm,
+    aggregate_overview_items_with_prefs, compute_week_dates, find_gap_around, format_duration_hm,
     format_duration_short, format_hhmm, TimelineCanvasAction, TimelineContextTarget,
     TIMELINE_CANVAS_TAG,
 };
 
 pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
-    let accent = t.accent;
     let border = t.border;
     let danger = t.danger;
-    let warning = t.warning;
+    let unassigned_legend = Color::hex(app.snap.timeline_color_prefs.unassigned_color);
+    let planned_legend = Color::hex(app.snap.timeline_color_prefs.planned_color).alpha(0.6);
+    let fixed_legend = Color::hex(app.snap.timeline_color_prefs.fixed_color).alpha(0.55);
+
+    app.timeline_canvas
+        .sync_color_prefs(&app.snap.timeline_color_prefs);
 
     let local_now = chrono::Local::now();
     let today = local_now.date_naive();
@@ -46,11 +50,14 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     };
 
     let blocks_snap = app.snap.timeline_blocks.clone();
+    let color_prefs_snap = app.snap.timeline_color_prefs.clone();
     let (overview_total_secs, overview_items) =
-        aggregate_overview_items(&blocks_snap, &visible_dates);
+        aggregate_overview_items_with_prefs(&blocks_snap, &visible_dates, &color_prefs_snap);
 
     let mut start_quick_timer = false;
     let mut open_gap_create = false;
+    let mut open_colors_modal: Option<(TimelineColorTab, Option<String>)> = None;
+    let mut clear_tag_color: Option<String> = None;
     let mut shift_delta = 0i64;
     let mut jump_today = false;
     let mut zoom_op: Option<&'static str> = None;
@@ -60,6 +67,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let mut ctx_menu_action: Option<TimelineCtxAction> = None;
     let mut ctx_menu_active = false;
     let mut timeline_input_focused = false;
+    let accent = t.accent;
 
     ui.column().w_fill().gap(10).children(|ui| {
         // 顶工具条：日期导航 + 日/周切换 + 缩放预设 + 命名快速开表/补录
@@ -143,6 +151,16 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                 zoom_op = Some("in");
                             }
                         });
+                        if ui
+                            .button("配色")
+                            .outline()
+                            .small()
+                            .icon(IconName::Sparkle)
+                            .tooltip("自定义时间块、#标签与项目配色")
+                            .clicked()
+                        {
+                            open_colors_modal = Some((TimelineColorTab::Tags, None));
+                        }
                         if ui
                             .button("补录")
                             .outline()
@@ -236,9 +254,9 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                             .muted();
                                     });
                                     ui.row().gap(10).items_center().children(|ui| {
-                                        legend_dot(ui, accent, "实际");
-                                        legend_dot(ui, warning.alpha(0.5), "计划");
-                                        legend_dot(ui, Color::hex(0x64748B).alpha(0.45), "固定");
+                                        legend_dot(ui, unassigned_legend, "实际");
+                                        legend_dot(ui, planned_legend, "计划");
+                                        legend_dot(ui, fixed_legend, "固定");
                                         legend_dot(ui, danger, &format!("Now {now_hhmm}"));
                                     });
                                 });
@@ -404,6 +422,25 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                         {
                                             start_tag_timer = Some(tg_clone.clone());
                                         }
+                                        if tg_clone != "未分类" {
+                                            if ui
+                                                .menu_item(format!("自定义 #{tg_clone} 颜色…"))
+                                                .clicked()
+                                            {
+                                                open_colors_modal = Some((
+                                                    TimelineColorTab::Tags,
+                                                    Some(tg_clone.clone()),
+                                                ));
+                                            }
+                                            if color_prefs_snap.tag_color(&tg_clone).is_some()
+                                                && ui
+                                                    .menu_item(format!("清除 #{tg_clone} 自定义颜色"))
+                                                    .clicked()
+                                            {
+                                                clear_tag_color = Some(tg_clone.clone());
+                                            }
+                                            ui.menu_separator();
+                                        }
                                         if ui
                                             .menu_item(if is_active {
                                                 "清除筛选"
@@ -455,25 +492,47 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                 if all_btn.clicked() {
                                     set_tag_filter = Some(None);
                                 }
-                                for (tg, secs, _col, _cnt) in &overview_items {
+                                for (tg, secs, col, _cnt) in &overview_items {
                                     let is_active = app
                                         .timeline_canvas
                                         .active_tag_filter
                                         .as_deref()
                                         .is_some_and(|cur| cur.eq_ignore_ascii_case(tg));
+                                    let dot_col = Color::hex(*col);
                                     let label = format!(
                                         "#{tg} {}",
                                         format_duration_short((*secs / 60) as i32)
                                     );
                                     let tg_clone = tg.clone();
+                                    let has_custom = color_prefs_snap.tag_color(tg).is_some();
                                     ui.key(format!("wk-tag-{tg}"), |ui| {
-                                        let btn = if is_active {
-                                            ui.button(&label).primary().small()
-                                        } else {
-                                            ui.button(&label).outline().small()
-                                        };
-                                        let resp = btn.response();
-                                        ui.tooltip(&resp, "点击筛选/高亮该标签；右键开表");
+                                        let st = Style::row()
+                                            .px(8)
+                                            .py(4)
+                                            .gap(5)
+                                            .items_center()
+                                            .rounded(t.radius_sm)
+                                            .border(1, if is_active { dot_col } else { border })
+                                            .bg(if is_active {
+                                                dot_col.alpha(0.14)
+                                            } else {
+                                                t.surface
+                                            });
+                                        let ((), resp) = ui.container(st).children_with_response(|ui| {
+                                            ui.container(
+                                                Style::row().w(8).h(8).rounded(4).bg(dot_col),
+                                            )
+                                            .children(|_| {});
+                                            ui.text(&label).text_sm().font_medium();
+                                        });
+                                        ui.tooltip(
+                                            &resp,
+                                            if has_custom {
+                                                "已自定义颜色 · 点击筛选，右键改色/开表"
+                                            } else {
+                                                "点击筛选/高亮该标签；右键改色/开表"
+                                            },
+                                        );
                                         if resp.clicked() {
                                             set_tag_filter = Some(if is_active {
                                                 None
@@ -491,6 +550,27 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                                     .clicked()
                                             {
                                                 start_tag_timer = Some(tg_clone.clone());
+                                            }
+                                            if tg_clone != "未分类" {
+                                                if ui
+                                                    .menu_item(format!("自定义 #{tg_clone} 颜色…"))
+                                                    .clicked()
+                                                {
+                                                    open_colors_modal = Some((
+                                                        TimelineColorTab::Tags,
+                                                        Some(tg_clone.clone()),
+                                                    ));
+                                                }
+                                                if has_custom
+                                                    && ui
+                                                        .menu_item(format!(
+                                                            "清除 #{tg_clone} 自定义颜色"
+                                                        ))
+                                                        .clicked()
+                                                {
+                                                    clear_tag_color = Some(tg_clone.clone());
+                                                }
+                                                ui.menu_separator();
                                             }
                                             if ui
                                                 .menu_item(if is_active {
@@ -511,9 +591,9 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                 }
                             });
                             ui.row().gap(10).items_center().children(|ui| {
-                                legend_dot(ui, accent, "实际");
-                                legend_dot(ui, warning.alpha(0.5), "计划");
-                                legend_dot(ui, Color::hex(0x64748B).alpha(0.45), "固定");
+                                legend_dot(ui, unassigned_legend, "实际");
+                                legend_dot(ui, planned_legend, "计划");
+                                legend_dot(ui, fixed_legend, "固定");
                                 legend_dot(ui, danger, &format!("Now {now_hhmm}"));
                             });
                         });
@@ -585,6 +665,12 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     if let Some(tg) = start_tag_timer {
         app.start_quick_timer(&format!("#{tg} "));
     }
+    if let Some((tab, focus_tag)) = open_colors_modal {
+        app.open_timeline_colors_modal(tab, focus_tag);
+    }
+    if let Some(tg) = clear_tag_color {
+        app.set_tag_color_rule(&tg, None);
+    }
     if open_gap_create {
         let date = app.timeline_anchor_date;
         let now_opt = (date == today).then_some(now_min_actual);
@@ -635,6 +721,10 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
             TimelineCtxAction::SnapPrev(id) => app.snap_timeline_block_to_neighbor(id, true),
             TimelineCtxAction::SnapNext(id) => app.snap_timeline_block_to_neighbor(id, false),
             TimelineCtxAction::Delete(id) => app.delete_timeline_block(id),
+            TimelineCtxAction::ClearEntryColor(id) => app.set_entry_color_override(id, None),
+            TimelineCtxAction::EditTagColor(tg) => {
+                app.open_timeline_colors_modal(TimelineColorTab::Tags, Some(tg));
+            }
             TimelineCtxAction::JumpTask(tid) => app.jump_to_task(tid),
             TimelineCtxAction::CreateGap { date, min } => {
                 let now_opt = (date == today).then_some(now_min_actual);
@@ -676,6 +766,23 @@ fn render_canvas_context_menu(
                             if ui.menu_item("编辑记录…").clicked() {
                                 *ctx_menu_action = Some(TimelineCtxAction::Edit(bid));
                             }
+                            if ui.menu_item("自定义块颜色…").clicked() {
+                                *ctx_menu_action = Some(TimelineCtxAction::Edit(bid));
+                            }
+                            if blk.color_override.is_some()
+                                && ui.menu_item("恢复自动配色").clicked()
+                            {
+                                *ctx_menu_action = Some(TimelineCtxAction::ClearEntryColor(bid));
+                            }
+                            if let Some(first_tag) = blk.tags.first()
+                                && ui
+                                    .menu_item(format!("自定义 #{first_tag} 颜色…"))
+                                    .clicked()
+                            {
+                                *ctx_menu_action =
+                                    Some(TimelineCtxAction::EditTagColor(first_tag.clone()));
+                            }
+                            ui.menu_separator();
                             if ui.menu_item("以此继续计时 ▶").clicked() {
                                 *ctx_menu_action = Some(TimelineCtxAction::Resume(bid));
                             }
@@ -759,6 +866,8 @@ enum TimelineCtxAction {
     SnapPrev(sjgl_core::Id),
     SnapNext(sjgl_core::Id),
     Delete(sjgl_core::Id),
+    ClearEntryColor(sjgl_core::Id),
+    EditTagColor(String),
     JumpTask(sjgl_core::Id),
     CreateGap { date: chrono::NaiveDate, min: i32 },
     StartBackdated { date: chrono::NaiveDate, min: i32 },

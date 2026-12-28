@@ -127,6 +127,8 @@ pub struct TimeEntryStoreBody {
     pub type_: Option<String>,
     pub description: Option<String>,
     pub tags: Option<Vec<Uuid>>,
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 // ——— 分页（Laravel paginate JSON 信封）———
@@ -499,6 +501,8 @@ pub struct TimeEntryUpdateBody {
     pub description: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     pub tags: Option<Option<Vec<Uuid>>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub color: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -515,6 +519,8 @@ pub struct TimeEntryChangesBody {
     pub description: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     pub tags: Option<Option<Vec<Uuid>>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub color: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

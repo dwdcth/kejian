@@ -187,6 +187,8 @@ pub struct SjglApp {
     pub show_command_palette: bool,
     pub show_time_record_modal: bool,
     pub time_record_modal: crate::state::TimeRecordModalState,
+    pub show_timeline_colors_modal: bool,
+    pub timeline_color_modal: crate::state::TimelineColorModalState,
     pub palette_query: String,
     pub palette_selected_idx: usize,
     pending_toasts: Vec<(ToastTone, String)>,
@@ -353,6 +355,8 @@ impl SjglApp {
             show_command_palette: false,
             show_time_record_modal: false,
             time_record_modal: crate::state::TimeRecordModalState::default(),
+            show_timeline_colors_modal: false,
+            timeline_color_modal: crate::state::TimelineColorModalState::default(),
             palette_query: String::new(),
             palette_selected_idx: 0,
             pending_toasts: Vec::new(),
@@ -489,6 +493,7 @@ impl SjglApp {
                     lane: 0,
                     lane_count: 1,
                     color: self.settings.accent_seed,
+                    color_override: None,
                     running: false,
                     pinned: false,
                 });
@@ -747,13 +752,21 @@ impl SjglApp {
             let started_hhmm = local_now.format("%H:%M").to_string();
             let smin = (local_now.hour() * 60 + local_now.minute()) as i32;
             let tid = uuid::Uuid::new_v4();
+            let tags = crate::timeline_canvas::extract_inline_tags(title);
+            let resolved_color = crate::state::resolve_block_color(
+                &self.snap.timeline_color_prefs,
+                None,
+                crate::state::BlockKind::Actual,
+                &tags,
+                None,
+            );
             self.snap.running_timers.push(crate::state::RunningTimerVm {
                 id: tid,
                 title: title.to_string(),
                 project: "当前工作区".into(),
                 elapsed_secs: 0,
                 started_hhmm,
-                color: self.settings.accent_seed,
+                color: resolved_color,
             });
             self.snap.timeline_blocks.push(crate::state::TimelineBlock {
                 id: tid,
@@ -761,7 +774,7 @@ impl SjglApp {
                 project: "当前工作区".into(),
                 project_id: None,
                 task_id: None,
-                tags: crate::timeline_canvas::extract_inline_tags(title),
+                tags,
                 kind: crate::state::BlockKind::Actual,
                 date: local_now.date_naive(),
                 day_idx: local_now.date_naive().weekday().num_days_from_monday() as usize,
@@ -769,7 +782,8 @@ impl SjglApp {
                 end_min: (smin + 15).clamp(15, 1440),
                 lane: 0,
                 lane_count: 1,
-                color: self.settings.accent_seed,
+                color: resolved_color,
+                color_override: None,
                 running: true,
                 pinned: false,
             });
@@ -825,6 +839,8 @@ impl SjglApp {
             duration_str: crate::timeline_canvas::format_duration_hm((e - s).max(1)),
             helper_tab: None,
             focus_desc_req: true,
+            color_override: None,
+            color_hex_draft: String::new(),
         };
         self.show_time_record_modal = true;
     }
@@ -840,6 +856,10 @@ impl SjglApp {
             return;
         };
         let d_str = blk.date.format("%Y-%m-%d").to_string();
+        let color_override = blk.color_override;
+        let color_hex_draft = color_override
+            .map(crate::theme::format_hex_rgb)
+            .unwrap_or_default();
         self.timeline_canvas.selected_block_id = Some(block_id);
         self.time_record_modal = crate::state::TimeRecordModalState {
             editing_id: Some(block_id),
@@ -860,6 +880,8 @@ impl SjglApp {
             ),
             helper_tab: None,
             focus_desc_req: true,
+            color_override,
+            color_hex_draft,
         };
         self.show_time_record_modal = true;
     }
@@ -950,17 +972,26 @@ impl SjglApp {
                     .map(|p| p.id)
             })
         });
-        let (pname, pcolor) = matched_proj_id
+        let (pname, pcolor_opt) = matched_proj_id
             .and_then(|pid| {
                 self.snap
                     .projects
                     .iter()
                     .find(|p| p.id == pid)
-                    .map(|p| (p.name.clone(), p.color))
+                    .map(|p| (p.name.clone(), Some(p.color)))
             })
-            .unwrap_or_else(|| ("未归属".into(), self.settings.accent_seed));
+            .unwrap_or_else(|| ("未归属".into(), None));
+        let parsed_tags = crate::timeline_canvas::extract_inline_tags(&title);
 
         if let Some(editing_id) = m.editing_id {
+            let masked_override = m.color_override.map(|c| c & 0x00FF_FFFF);
+            let resolved_color = crate::state::resolve_block_color(
+                &self.snap.timeline_color_prefs,
+                masked_override,
+                crate::state::BlockKind::Actual,
+                &parsed_tags,
+                pcolor_opt,
+            );
             let was_running = self
                 .snap
                 .timeline_blocks
@@ -977,8 +1008,9 @@ impl SjglApp {
                 b.title = title.clone();
                 b.project_id = matched_proj_id;
                 b.project = pname.clone();
-                b.color = pcolor;
-                b.tags = crate::timeline_canvas::extract_inline_tags(&title);
+                b.color = resolved_color;
+                b.color_override = masked_override;
+                b.tags = parsed_tags;
                 b.date = date;
                 b.day_idx = date.weekday().num_days_from_monday() as usize;
                 b.start_min = start_min;
@@ -987,6 +1019,15 @@ impl SjglApp {
             }
             if was_running && !is_running {
                 self.snap.running_timers.retain(|t| t.id != editing_id);
+            } else if let Some(rt) = self
+                .snap
+                .running_timers
+                .iter_mut()
+                .find(|t| t.id == editing_id)
+            {
+                rt.title = title.clone();
+                rt.project = pname.clone();
+                rt.color = resolved_color;
             }
             crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
             self.recalc_demo_today_totals();
@@ -1002,6 +1043,7 @@ impl SjglApp {
                     project_id: Some(matched_proj_id),
                     start: Some(start_utc),
                     end: end_patch,
+                    color_override: Some(masked_override),
                 });
             } else {
                 self.push_toast(ToastTone::Success, "已更新时间记录");
@@ -1013,17 +1055,26 @@ impl SjglApp {
                 task_id: None,
                 start: start_utc,
                 end: end_utc_opt,
+                color_override: m.color_override.map(|c| c & 0x00FF_FFFF),
             });
         } else {
             use chrono::Datelike;
             let nid = uuid::Uuid::new_v4();
+            let masked_override = m.color_override.map(|c| c & 0x00FF_FFFF);
+            let resolved_color = crate::state::resolve_block_color(
+                &self.snap.timeline_color_prefs,
+                masked_override,
+                crate::state::BlockKind::Actual,
+                &parsed_tags,
+                pcolor_opt,
+            );
             self.snap.timeline_blocks.push(crate::state::TimelineBlock {
                 id: nid,
                 title: title.clone(),
                 project: pname.clone(),
                 project_id: matched_proj_id,
                 task_id: None,
-                tags: crate::timeline_canvas::extract_inline_tags(&title),
+                tags: parsed_tags,
                 kind: crate::state::BlockKind::Actual,
                 date,
                 day_idx: date.weekday().num_days_from_monday() as usize,
@@ -1031,7 +1082,8 @@ impl SjglApp {
                 end_min: display_end_min,
                 lane: 0,
                 lane_count: 1,
-                color: pcolor,
+                color: resolved_color,
+                color_override: masked_override,
                 running: is_running,
                 pinned: false,
             });
@@ -1042,7 +1094,7 @@ impl SjglApp {
                     project: pname,
                     elapsed_secs: (chrono::Utc::now() - start_utc).num_seconds().max(0),
                     started_hhmm: crate::timeline_canvas::format_hhmm(start_min),
-                    color: pcolor,
+                    color: resolved_color,
                 });
             }
             crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
@@ -1093,6 +1145,7 @@ impl SjglApp {
                 project_id: None,
                 start: Some(start_utc),
                 end: end_patch,
+                color_override: None,
             });
         } else {
             self.push_toast(
@@ -1127,26 +1180,35 @@ impl SjglApp {
                 task_id: None,
                 start: start_utc,
                 end: None,
+                color_override: None,
             });
         } else {
             use chrono::Datelike;
             let nid = uuid::Uuid::new_v4();
-            let (pname, pcolor) = project_id
+            let (pname, pcolor_opt) = project_id
                 .and_then(|pid| {
                     self.snap
                         .projects
                         .iter()
                         .find(|p| p.id == pid)
-                        .map(|p| (p.name.clone(), p.color))
+                        .map(|p| (p.name.clone(), Some(p.color)))
                 })
-                .unwrap_or_else(|| ("当前工作区".into(), self.settings.accent_seed));
+                .unwrap_or_else(|| ("当前工作区".into(), None));
+            let tags = crate::timeline_canvas::extract_inline_tags(clean);
+            let resolved_color = crate::state::resolve_block_color(
+                &self.snap.timeline_color_prefs,
+                None,
+                crate::state::BlockKind::Actual,
+                &tags,
+                pcolor_opt,
+            );
             self.snap.running_timers.push(crate::state::RunningTimerVm {
                 id: nid,
                 title: clean.to_string(),
                 project: pname.clone(),
                 elapsed_secs: (chrono::Utc::now() - start_utc).num_seconds().max(0),
                 started_hhmm: crate::timeline_canvas::format_hhmm(s),
-                color: pcolor,
+                color: resolved_color,
             });
             self.snap.timeline_blocks.push(crate::state::TimelineBlock {
                 id: nid,
@@ -1154,7 +1216,7 @@ impl SjglApp {
                 project: pname,
                 project_id,
                 task_id: None,
-                tags: crate::timeline_canvas::extract_inline_tags(clean),
+                tags,
                 kind: crate::state::BlockKind::Actual,
                 date,
                 day_idx: date.weekday().num_days_from_monday() as usize,
@@ -1162,7 +1224,8 @@ impl SjglApp {
                 end_min: (s + 15).min(1440),
                 lane: 0,
                 lane_count: 1,
-                color: pcolor,
+                color: resolved_color,
+                color_override: None,
                 running: true,
                 pinned: false,
             });
@@ -1304,6 +1367,7 @@ impl SjglApp {
         let dur = (blk.end_min - blk.start_min).max(15);
         let ns = blk.end_min.min(1440 - dur);
         let ne = (ns + dur).min(1440);
+        let ov_color = blk.color_override;
         if self.worker_tx.is_some() {
             self.send_cmd(WorkerCmd::CreateTimeEntry {
                 title: blk.title,
@@ -1311,6 +1375,7 @@ impl SjglApp {
                 task_id: blk.task_id,
                 start: local_min_to_utc(blk.date, ns),
                 end: Some(local_min_to_utc(blk.date, ne)),
+                color_override: ov_color,
             });
         } else {
             let mut copy = blk;
@@ -1318,6 +1383,7 @@ impl SjglApp {
             copy.running = false;
             copy.start_min = ns;
             copy.end_min = ne;
+            copy.color_override = ov_color;
             self.snap.timeline_blocks.push(copy);
             crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
             self.recalc_demo_today_totals();
@@ -1338,6 +1404,150 @@ impl SjglApp {
         } else {
             self.push_toast(ToastTone::Info, "已删除时间记录");
         }
+    }
+
+    pub fn reapply_timeline_colors(&mut self) {
+        for b in &mut self.snap.timeline_blocks {
+            let pcol = b.project_id.and_then(|pid| {
+                self.snap
+                    .projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.color)
+            });
+            b.color = crate::state::resolve_block_color(
+                &self.snap.timeline_color_prefs,
+                b.color_override,
+                b.kind,
+                &b.tags,
+                pcol,
+            );
+        }
+        for rt in &mut self.snap.running_timers {
+            if let Some(blk) = self.snap.timeline_blocks.iter().find(|b| b.id == rt.id) {
+                rt.color = blk.color;
+            }
+        }
+        self.timeline_canvas
+            .sync_color_prefs(&self.snap.timeline_color_prefs);
+    }
+
+    pub fn open_timeline_colors_modal(
+        &mut self,
+        tab: crate::state::TimelineColorTab,
+        focus_tag: Option<String>,
+    ) {
+        self.timeline_color_modal.tab = tab;
+        self.timeline_color_modal.new_tag_draft.clear();
+        self.timeline_color_modal.focused_tag = None;
+        self.timeline_color_modal.focused_project_id = None;
+        self.timeline_color_modal.tag_hex_draft.clear();
+        self.timeline_color_modal.project_hex_draft.clear();
+        if let Some(ref tg) = focus_tag {
+            let key = crate::state::TimelineColorPrefs::normalize_tag_key(tg);
+            self.timeline_color_modal.tag_hex_draft = self
+                .snap
+                .timeline_color_prefs
+                .tag_colors
+                .get(&key)
+                .map(|c| crate::theme::format_hex_rgb(*c))
+                .unwrap_or_default();
+            self.timeline_color_modal.focused_tag = Some(key);
+        }
+        self.show_timeline_colors_modal = true;
+    }
+
+    pub fn save_timeline_color_prefs(&mut self) {
+        self.reapply_timeline_colors();
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::SaveTimelineColorPrefs(
+                self.snap.timeline_color_prefs.clone(),
+            ));
+        } else {
+            self.push_toast(ToastTone::Info, "时间块配色已更新（演示模式）");
+        }
+    }
+
+    pub fn set_entry_color_override(&mut self, entry_id: sjgl_core::Id, color: Option<u32>) {
+        let masked = color.map(|c| c & 0x00FF_FFFF);
+        if let Some(blk) = self
+            .snap
+            .timeline_blocks
+            .iter_mut()
+            .find(|b| b.id == entry_id && b.kind == crate::state::BlockKind::Actual)
+        {
+            blk.color_override = masked;
+        }
+        self.reapply_timeline_colors();
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::UpdateTimeEntry {
+                entry_id,
+                title: None,
+                project_id: None,
+                start: None,
+                end: None,
+                color_override: Some(masked),
+            });
+        } else {
+            self.push_toast(ToastTone::Info, "时间块独立配色已更新（演示模式）");
+        }
+    }
+
+    pub fn clear_all_entry_color_overrides(&mut self) {
+        for blk in &mut self.snap.timeline_blocks {
+            if blk.kind == crate::state::BlockKind::Actual {
+                blk.color_override = None;
+            }
+        }
+        self.reapply_timeline_colors();
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::ClearAllTimeEntryColors);
+        } else {
+            self.push_toast(ToastTone::Info, "已清除全部单条覆盖（演示模式）");
+        }
+    }
+
+    pub fn set_tag_color_rule(&mut self, tag: &str, color: Option<u32>) {
+        match color {
+            Some(rgb) => self.snap.timeline_color_prefs.set_tag_color(tag, rgb),
+            None => self.snap.timeline_color_prefs.clear_tag_color(tag),
+        }
+        self.save_timeline_color_prefs();
+    }
+
+    pub fn set_project_color(&mut self, project_id: sjgl_core::Id, rgb: u32) {
+        let masked = rgb & 0x00FF_FFFF;
+        if let Some(p) = self.snap.projects.iter_mut().find(|p| p.id == project_id) {
+            p.color = masked;
+        }
+        self.reapply_timeline_colors();
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::UpdateProjectColor {
+                project_id,
+                color_hex: crate::theme::format_hex_rgb(masked),
+            });
+        } else {
+            self.push_toast(ToastTone::Info, "项目配色已更新（演示模式）");
+        }
+    }
+
+    pub fn set_timeline_color_priority(
+        &mut self,
+        priority: crate::state::TimelineColorPriority,
+    ) {
+        if self.snap.timeline_color_prefs.priority != priority {
+            self.snap.timeline_color_prefs.priority = priority;
+            self.save_timeline_color_prefs();
+        }
+    }
+
+    pub fn reset_timeline_color_prefs(&mut self) {
+        self.snap.timeline_color_prefs = crate::state::TimelineColorPrefs::default();
+        self.timeline_color_modal.focused_tag = None;
+        self.timeline_color_modal.focused_project_id = None;
+        self.timeline_color_modal.tag_hex_draft.clear();
+        self.timeline_color_modal.project_hex_draft.clear();
+        self.save_timeline_color_prefs();
     }
 
     fn recalc_demo_today_totals(&mut self) {

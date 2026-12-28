@@ -302,35 +302,70 @@ struct Edit {
     repl: Vec<String>,
 }
 
+/// LCS 二维 DP 单元数上限（约 16 MB `u32`），超限时安全降级为单块替换防 OOM。
+const MAX_LCS_DP_CELLS: usize = 4_000_000;
+
 /// LCS 匹配对（`(base_index, other_index)`，双序递增）。
+///
+/// 先剥离公共前后缀（O(min(n, m))）；剩余中段若超过 [`MAX_LCS_DP_CELLS`]
+/// 预算则不分配 DP 表，直接返回前后缀匹配对（中段降级为整体冲突块，防 OOM）。
 fn lcs_pairs(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
     let n = a.len();
     let m = b.len();
     if n == 0 || m == 0 {
         return Vec::new();
     }
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
+    let min_len = n.min(m);
+    let mut prefix = 0usize;
+    while prefix < min_len && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let max_suffix = min_len - prefix;
+    let mut suffix = 0usize;
+    while suffix < max_suffix && a[n - 1 - suffix] == b[m - 1 - suffix] {
+        suffix += 1;
+    }
+
+    let mut pairs = Vec::with_capacity(prefix + suffix);
+    for i in 0..prefix {
+        pairs.push((i, i));
+    }
+
+    let mid_n = n - prefix - suffix;
+    let mid_m = m - prefix - suffix;
+    if mid_n > 0 && mid_m > 0 {
+        let within_budget = (mid_n + 1)
+            .checked_mul(mid_m + 1)
+            .is_some_and(|cells| cells <= MAX_LCS_DP_CELLS);
+        if within_budget {
+            let cols = mid_m + 1;
+            let mut dp = vec![0u32; (mid_n + 1) * cols];
+            for i in (0..mid_n).rev() {
+                for j in (0..mid_m).rev() {
+                    dp[i * cols + j] = if a[prefix + i] == b[prefix + j] {
+                        dp[(i + 1) * cols + (j + 1)] + 1
+                    } else {
+                        dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                    };
+                }
+            }
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < mid_n && j < mid_m {
+                if a[prefix + i] == b[prefix + j] {
+                    pairs.push((prefix + i, prefix + j));
+                    i += 1;
+                    j += 1;
+                } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
         }
     }
-    let mut pairs = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            pairs.push((i, j));
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            i += 1;
-        } else {
-            j += 1;
-        }
+
+    for s in 0..suffix {
+        pairs.push((n - suffix + s, m - suffix + s));
     }
     pairs
 }
@@ -725,6 +760,39 @@ mod tests {
         assert!(mark.is_some());
         assert!(out.contains("b1"));
         assert!(out.contains("b2"));
+    }
+
+    #[test]
+    fn text_merge_large_doc_disjoint_edits_fast_path() {
+        let base_lines: Vec<String> = (0..20_000).map(|i| format!("line-{i}")).collect();
+        let mut local_lines = base_lines.clone();
+        let mut remote_lines = base_lines.clone();
+        local_lines[50] = "LOCAL-HEAD".into();
+        remote_lines[19_950] = "REMOTE-TAIL".into();
+        let base = base_lines.join("\n");
+        let local = local_lines.join("\n");
+        let remote = remote_lines.join("\n");
+        let (merged, mark) = text_merge(&base, &local, &remote);
+        assert!(mark.is_none(), "disjoint edits on 20k lines should auto-merge");
+        assert!(merged.contains("LOCAL-HEAD"));
+        assert!(merged.contains("REMOTE-TAIL"));
+    }
+
+    #[test]
+    fn text_merge_huge_diff_middle_degrades_safely_without_oom() {
+        let base_lines: Vec<String> = (0..4_000).map(|i| format!("b-{i}")).collect();
+        let local_lines: Vec<String> = (0..4_000).map(|i| format!("l-{i}")).collect();
+        let remote_lines: Vec<String> = (0..4_000).map(|i| format!("r-{i}")).collect();
+        let base = base_lines.join("\n");
+        let local = local_lines.join("\n");
+        let remote = remote_lines.join("\n");
+        let (merged, mark) = text_merge(&base, &local, &remote);
+        assert!(mark.is_some(), "oversized diff middle should degrade to conflict");
+        assert!(merged.contains("<<<<<<< local"));
+        assert!(merged.contains(">>>>>>> remote"));
+        let hunks = line_change_hunks(&base_lines, &local_lines, &remote_lines);
+        assert!(!hunks.is_empty());
+        assert!(hunks.iter().any(|h| h.conflicted));
     }
 
     #[test]

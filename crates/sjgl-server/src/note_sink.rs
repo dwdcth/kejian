@@ -189,7 +189,7 @@ pub async fn save_note_with_d13(
                     ..Default::default()
                 };
                 am.set_status(status);
-                let _ = repos.task_insert(am).await;
+                repos.task_insert(am).await?;
             }
             PendingNoteOp::UpdateTask {
                 entity_id,
@@ -216,7 +216,7 @@ pub async fn save_note_with_d13(
                     }
                     am.updated_at = Set(Some(now_naive));
                     use sea_orm::ActiveModelTrait;
-                    let _ = am.update(db).await;
+                    am.update(db).await?;
                 }
             }
             PendingNoteOp::CreateTimeEntry { id, directive, .. } => {
@@ -255,7 +255,7 @@ pub async fn save_note_with_d13(
                     ..Default::default()
                 };
                 am.apply_saving_rules();
-                let _ = repos.insert_time_entry(am).await;
+                repos.insert_time_entry(am).await?;
             }
             PendingNoteOp::UpdateTimeEntry {
                 entity_id,
@@ -272,7 +272,7 @@ pub async fn save_note_with_d13(
                         am.end_ = Set(Some(range.end.naive_utc()));
                     }
                     am.updated_at = Set(Some(now_naive));
-                    let _ = repos.time_entry_update(am).await;
+                    repos.time_entry_update(am).await?;
                 }
             }
         }
@@ -332,19 +332,6 @@ pub async fn sync_entity_back_to_notes_with_sync(
         let next_body = sjgl_notes::update_note_line_from_entity(&note.body, &update);
         if next_body != note.body {
             let new_ver = note.sync_version + 1;
-            let payload = serde_json::json!({
-                "title": note.title,
-                "body": next_body,
-                "visibility": note.visibility,
-                "author_id": note.author_id,
-                "format": note.format,
-                "project_id": note.project_id,
-                "task_id": note.task_id,
-                "time_entry_id": note.time_entry_id,
-                "parent_note_id": note.parent_note_id,
-                "auto_extract_tasks": note.auto_extract_tasks,
-                "tags": note.tags_list(),
-            });
             let mut am: notes::ActiveModel = note.clone().into();
             am = am.reset_all();
             am.body = Set(next_body.clone());
@@ -354,6 +341,7 @@ pub async fn sync_entity_back_to_notes_with_sync(
             am.last_modified_by = Set(actor_user_id);
             am.last_device_id = Set(Some(device_id.to_string()));
             let saved = am.update(&txn).await?;
+            let payload = sjgl_sync::applier::note_payload(&saved);
             let rec = insert_change_row(
                 &txn,
                 NewChange {

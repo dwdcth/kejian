@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use sea_orm::entity::prelude::*;
-use sea_orm::{DatabaseBackend, DatabaseConnection, Set, Statement};
+use sea_orm::{DatabaseBackend, DatabaseConnection, Set, Statement, TransactionTrait};
 use sea_orm_migration::MigratorTrait;
 use uuid::Uuid;
 
@@ -18,7 +18,7 @@ use crate::db_enums::WeekdayEnum;
 use crate::db_enums::time_entry_aggregation_type::TimeEntryAggregationType as AggType;
 use crate::entities::{organizations, task_dependencies, tasks, time_entries, users};
 use crate::error::{SjglError, SjglResult};
-use crate::repository::Repositories;
+use crate::repository::{Repositories, recalc_spent_time_on};
 use crate::requests::TimeEntryFilter;
 use crate::timer::{TimerPolicy, assign_lanes};
 
@@ -169,24 +169,17 @@ impl SjglBackend {
         if end.naive_utc() < entry.start {
             return Err(SjglError::BadRequest("end must be after start".into()));
         }
+        let next_ver = entry.sync_version + 1;
         let mut active: time_entries::ActiveModel = entry.into();
         active = active.reset_all();
         active.end_ = Set(Some(end.naive_utc()));
         active.updated_at = Set(Some(Utc::now().naive_utc()));
         active.sync_seq = Set(0);
-        let updated = self.repos().time_entry_update(active).await?;
-        self.repos()
-            .recalc_spent_time(updated.project_id, updated.task_id)
-            .await?;
-        self.log_entity_change(
-            updated.organization_id,
-            "time_entry",
-            updated.id,
-            "upsert",
-            0,
-            None,
-        )
-        .await?;
+        active.sync_version = Set(next_ver);
+        let txn = self.db.begin().await?;
+        let updated = active.update(&txn).await?;
+        recalc_spent_time_on(&txn, updated.project_id, updated.task_id).await?;
+        txn.commit().await?;
         Ok(updated)
     }
 
@@ -229,7 +222,48 @@ impl SjglBackend {
         start: DateTime<Utc>,
         end: Option<DateTime<Utc>>,
     ) -> SjglResult<time_entries::Model> {
+        self.create_time_entry_with_color(
+            organization_id,
+            user_id,
+            member_id,
+            project_id,
+            task_id,
+            description,
+            billable,
+            tags,
+            start,
+            end,
+            None,
+        )
+        .await
+    }
+
+    /// 新建工时条目（支持原子写入可空 `color`，格式规范化为 `#RRGGBB`）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_time_entry_with_color(
+        &self,
+        organization_id: Uuid,
+        user_id: Uuid,
+        member_id: Uuid,
+        project_id: Option<Uuid>,
+        task_id: Option<Uuid>,
+        description: &str,
+        billable: bool,
+        tags: Vec<Uuid>,
+        start: DateTime<Utc>,
+        end: Option<DateTime<Utc>>,
+        color: Option<&str>,
+    ) -> SjglResult<time_entries::Model> {
         let repos = self.repos();
+
+        let normalized_color = match color.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(
+                crate::timeline_colors::normalize_hex_color(raw).ok_or_else(|| {
+                    SjglError::BadRequest("invalid color format, expected #RRGGBB".into())
+                })?,
+            ),
+            None => None,
+        };
 
         if let Some(end) = end
             && end < start
@@ -306,17 +340,18 @@ impl SjglBackend {
             project_id: Set(project_id),
             client_id: Set(client_id),
             task_id: Set(task_id),
+            color: Set(normalized_color),
             created_at: Set(Some(now)),
             updated_at: Set(Some(now)),
+            sync_seq: Set(0),
+            sync_version: Set(1),
             ..Default::default()
         };
         active.apply_saving_rules();
-        let entry = repos.insert_time_entry(active).await?;
-        repos
-            .recalc_spent_time(entry.project_id, entry.task_id)
-            .await?;
-        self.log_entity_change(organization_id, "time_entry", entry.id, "upsert", 0, None)
-            .await?;
+        let txn = self.db.begin().await?;
+        let entry = active.insert(&txn).await?;
+        recalc_spent_time_on(&txn, entry.project_id, entry.task_id).await?;
+        txn.commit().await?;
         Ok(entry)
     }
 
@@ -337,6 +372,58 @@ impl SjglBackend {
         description: Option<String>,
         tags: Option<Vec<Uuid>>,
     ) -> SjglResult<time_entries::Model> {
+        self.update_time_entry_with_color(
+            organization_id,
+            entry_id,
+            member_id,
+            project_id,
+            task_id,
+            start,
+            end,
+            billable,
+            type_,
+            description,
+            tags,
+            None,
+        )
+        .await
+    }
+
+    /// 更新工时条目（含单次原子更新可空 `color`：`None` 不修改，`Some(None)` 或空串清零为 `NULL`）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_time_entry_with_color(
+        &self,
+        organization_id: Uuid,
+        entry_id: Uuid,
+        member_id: Option<Uuid>,
+        project_id: Option<Option<Uuid>>,
+        task_id: Option<Option<Uuid>>,
+        start: Option<DateTime<Utc>>,
+        end: Option<Option<DateTime<Utc>>>,
+        billable: Option<bool>,
+        type_: Option<String>,
+        description: Option<String>,
+        tags: Option<Vec<Uuid>>,
+        color: Option<Option<&str>>,
+    ) -> SjglResult<time_entries::Model> {
+        let color_patch: Option<Option<String>> = match color {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(
+                        crate::timeline_colors::normalize_hex_color(trimmed).ok_or_else(|| {
+                            SjglError::BadRequest(
+                                "invalid color format, expected #RRGGBB".into(),
+                            )
+                        })?,
+                    ))
+                }
+            }
+        };
         let repos = self.repos();
         let entry = repos
             .time_entry_find_in_org(entry_id, organization_id)
@@ -497,19 +584,82 @@ impl SjglBackend {
         if let Some(ref tags) = tags {
             active.tags = Set(serde_json::to_value(tags.clone()).unwrap_or_default());
         }
+        if let Some(c_val) = color_patch {
+            active.color = Set(c_val);
+        }
         active.updated_at = Set(Some(Utc::now().naive_utc()));
         active.sync_seq = Set(0);
+        active.sync_version = Set(entry.sync_version + 1);
         active.apply_saving_rules();
-        let updated = repos.time_entry_update(active).await?;
-        repos
-            .recalc_spent_time(entry.project_id, entry.task_id)
-            .await?;
-        repos
-            .recalc_spent_time(updated.project_id, updated.task_id)
-            .await?;
-        self.log_entity_change(organization_id, "time_entry", entry_id, "upsert", 0, None)
-            .await?;
+        let txn = self.db.begin().await?;
+        let updated = active.update(&txn).await?;
+        recalc_spent_time_on(&txn, entry.project_id, entry.task_id).await?;
+        recalc_spent_time_on(&txn, updated.project_id, updated.task_id).await?;
+        txn.commit().await?;
         Ok(updated)
+    }
+
+    /// 更新或清除单条工时条目的独立显示颜色（`None` 或空串清空为 `NULL`）。
+    pub async fn set_time_entry_color(
+        &self,
+        organization_id: Uuid,
+        entry_id: Uuid,
+        color: Option<&str>,
+    ) -> SjglResult<time_entries::Model> {
+        let normalized_color = match color.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(
+                crate::timeline_colors::normalize_hex_color(raw).ok_or_else(|| {
+                    SjglError::BadRequest("invalid color format, expected #RRGGBB".into())
+                })?,
+            ),
+            None => None,
+        };
+        let repos = self.repos();
+        let entry = repos
+            .time_entry_find_in_org(entry_id, organization_id)
+            .await?
+            .ok_or_else(|| SjglError::NotFound("time entry".into()))?;
+        let next_ver = entry.sync_version + 1;
+        let mut active: time_entries::ActiveModel = entry.into();
+        active = active.reset_all();
+        active.color = Set(normalized_color);
+        active.updated_at = Set(Some(Utc::now().naive_utc()));
+        active.sync_seq = Set(0);
+        active.sync_version = Set(next_ver);
+        let updated = repos.time_entry_update(active).await?;
+        Ok(updated)
+    }
+
+    /// 清空组织内（可选限定成员）全部未删除工时条目的独立颜色覆盖。
+    pub async fn clear_all_time_entry_colors(
+        &self,
+        organization_id: Uuid,
+        member_id: Option<Uuid>,
+    ) -> SjglResult<u64> {
+        let mut q = time_entries::Entity::find()
+            .filter(time_entries::Column::OrganizationId.eq(organization_id))
+            .filter(time_entries::Column::DeletedAt.is_null())
+            .filter(time_entries::Column::Color.is_not_null());
+        if let Some(mid) = member_id {
+            q = q.filter(time_entries::Column::MemberId.eq(mid));
+        }
+        let rows = q.all(&self.db).await?;
+        let now = Utc::now().naive_utc();
+        let txn = self.db.begin().await?;
+        let mut cleared = 0u64;
+        for row in rows {
+            let next_ver = row.sync_version + 1;
+            let mut active: time_entries::ActiveModel = row.into();
+            active = active.reset_all();
+            active.color = Set(None);
+            active.updated_at = Set(Some(now));
+            active.sync_seq = Set(0);
+            active.sync_version = Set(next_ver);
+            active.update(&txn).await?;
+            cleared += 1;
+        }
+        txn.commit().await?;
+        Ok(cleared)
     }
 
     /// 墓碑软删条目 + spent_time 重算。
@@ -523,14 +673,20 @@ impl SjglBackend {
             .time_entry_find_in_org(entry_id, organization_id)
             .await?
             .ok_or_else(|| SjglError::NotFound("time entry".into()))?;
-        self.repos()
-            .time_entry_soft_delete(entry_id, organization_id)
-            .await?;
-        self.repos()
-            .recalc_spent_time(entry.project_id, entry.task_id)
-            .await?;
-        self.log_entity_change(organization_id, "time_entry", entry_id, "delete", 0, None)
-            .await?;
+        let old_project_id = entry.project_id;
+        let old_task_id = entry.task_id;
+        let next_ver = entry.sync_version + 1;
+        let now = Utc::now().naive_utc();
+        let mut active: time_entries::ActiveModel = entry.into();
+        active = active.reset_all();
+        active.deleted_at = Set(Some(now));
+        active.updated_at = Set(Some(now));
+        active.sync_seq = Set(0);
+        active.sync_version = Set(next_ver);
+        let txn = self.db.begin().await?;
+        active.update(&txn).await?;
+        recalc_spent_time_on(&txn, old_project_id, old_task_id).await?;
+        txn.commit().await?;
         Ok(())
     }
 
@@ -586,8 +742,6 @@ impl SjglBackend {
         };
         active.set_status(status);
         let task = repos.task_insert(active).await?;
-        self.log_entity_change(organization_id, "task", task.id, "upsert", 0, None)
-            .await?;
         Ok(task)
     }
 
@@ -603,15 +757,15 @@ impl SjglBackend {
             .task_find_in_org(task_id, organization_id)
             .await?
             .ok_or_else(|| SjglError::NotFound("task".into()))?;
+        let next_ver = task.sync_version + 1;
         let mut active: tasks::ActiveModel = task.into();
         active = active.reset_all();
         active.set_status(status);
         active.updated_at = Set(Some(Utc::now().naive_utc()));
         active.sync_seq = Set(0);
+        active.sync_version = Set(next_ver);
         use sea_orm::ActiveModelTrait;
         let updated = active.update(&self.db).await?;
-        self.log_entity_change(organization_id, "task", task_id, "upsert", 0, None)
-            .await?;
         Ok(updated)
     }
 
@@ -661,18 +815,11 @@ impl SjglBackend {
             lag_minutes: Set(lag_minutes),
             created_at: Set(Some(now)),
             updated_at: Set(Some(now)),
+            sync_seq: Set(0),
+            sync_version: Set(1),
             ..Default::default()
         };
         let model = active.insert(&self.db).await?;
-        self.log_entity_change(
-            organization_id,
-            "task_dependency",
-            model.id,
-            "upsert",
-            0,
-            None,
-        )
-        .await?;
         Ok(model)
     }
 
@@ -701,11 +848,13 @@ impl SjglBackend {
             .one(&self.db)
             .await?
             .ok_or_else(|| SjglError::NotFound("task dependency".into()))?;
+        let next_ver = model.sync_version + 1;
         let mut active: task_dependencies::ActiveModel = model.into();
         active = active.reset_all();
         active.deleted_at = Set(Some(Utc::now().naive_utc()));
         active.updated_at = Set(Some(Utc::now().naive_utc()));
         active.sync_seq = Set(0);
+        active.sync_version = Set(next_ver);
         use sea_orm::ActiveModelTrait;
         active.update(&self.db).await?;
         Ok(())
@@ -832,34 +981,6 @@ impl SjglBackend {
             .or(first)
             .ok_or_else(|| SjglError::Internal("bootstrap: no organization".into()))?;
         Ok((user, org))
-    }
-
-    // ——— change_log ———
-
-    /// 写一条变更日志（领域方法统一走这里；`version` 由 sjgl-sync 的
-    /// 乐观并发层接管后从 0 占位升级为实体版本）。
-    async fn log_entity_change(
-        &self,
-        organization_id: Uuid,
-        entity_type: &str,
-        entity_id: Uuid,
-        op: &str,
-        version: i64,
-        payload_json: Option<serde_json::Value>,
-    ) -> SjglResult<()> {
-        self.repos()
-            .append_change_log(
-                organization_id,
-                entity_type,
-                entity_id,
-                op,
-                version,
-                &self.device_id,
-                None,
-                payload_json,
-            )
-            .await?;
-        Ok(())
     }
 }
 

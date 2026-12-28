@@ -14,12 +14,16 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
     TransactionTrait,
 };
-use sjgl_core::entities::{members, notes, organizations, projects, sync_state, tasks, time_entries, users};
+use sjgl_core::entities::{
+    ai_providers, members, note_entity_refs, notes, organizations, projects, settings,
+    sync_state, task_dependencies, tasks, time_entries, users,
+};
 use sjgl_core::{
     ChangeRecord, Id, PushRequest, PushResult, Resolution, SjglError, SjglResult, SyncOp,
 };
 use sjgl_sync::applier::{
-    note_payload, project_payload, task_payload, time_entry_payload, CoreEntityApplier,
+    ai_provider_payload, note_entity_ref_payload, note_payload, project_payload, setting_payload,
+    task_dependency_payload, task_payload, time_entry_payload, CoreEntityApplier,
 };
 use sjgl_sync::change_log::{insert_change_row, upsert_sync_state_full, NewChange};
 use sjgl_sync::client::{
@@ -886,6 +890,181 @@ pub(crate) async fn collect_dirty_changes(
         });
     }
 
+    // 5. settings (scope = "synced")
+    let dirty_settings = settings::Entity::find()
+        .filter(settings::Column::OrganizationId.eq(org_id))
+        .filter(settings::Column::Scope.eq("synced"))
+        .filter(settings::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for s in dirty_settings {
+        let base_ver = load_snapshot(db, org_id, s.id)
+            .await?
+            .map(|snap| snap.sync_version)
+            .unwrap_or(0);
+        if s.deleted_at.is_some() && base_ver == 0 {
+            continue;
+        }
+        let (op, payload) = if let Some(del) = s.deleted_at {
+            (
+                SyncOp::Delete,
+                serde_json::json!({
+                    "deleted": true,
+                    "deleted_at": del.and_utc().to_rfc3339(),
+                    "key": s.key,
+                    "scope": s.scope,
+                }),
+            )
+        } else {
+            let v = setting_payload(&s);
+            stage_local_edit(db, org_id, "setting", s.id, &v).await?;
+            (SyncOp::Upsert, v)
+        };
+        changes.push(ChangeRecord {
+            seq: 0,
+            organization_id: org_id,
+            entity_type: "setting".into(),
+            entity_id: s.id,
+            op,
+            version: base_ver,
+            changed_at: now,
+            device_id: device_id.into(),
+            actor_user_id: Some(actor_user_id),
+            payload_json: payload,
+        });
+    }
+
+    // 6. note_entity_refs（D13 跨设备锚点同步，跳过他人 private 笔记）
+    let dirty_refs = note_entity_refs::Entity::find()
+        .filter(note_entity_refs::Column::OrganizationId.eq(org_id))
+        .filter(note_entity_refs::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for r in dirty_refs {
+        let parent = notes::Entity::find_by_id(r.note_id)
+            .filter(notes::Column::OrganizationId.eq(org_id))
+            .one(db)
+            .await?;
+        let (vis, author) = parent
+            .as_ref()
+            .map(|n| (n.visibility.as_str(), Some(n.author_id)))
+            .unwrap_or(("org", Some(actor_user_id)));
+        if vis == "private" && author != Some(actor_user_id) {
+            continue;
+        }
+        let base_ver = load_snapshot(db, org_id, r.id)
+            .await?
+            .map(|snap| snap.sync_version)
+            .unwrap_or(0);
+        if r.deleted_at.is_some() && base_ver == 0 {
+            continue;
+        }
+        let (op, payload) = if let Some(del) = r.deleted_at {
+            (
+                SyncOp::Delete,
+                serde_json::json!({
+                    "deleted": true,
+                    "deleted_at": del.and_utc().to_rfc3339(),
+                    "anchor_id": r.anchor_id,
+                    "visibility": vis,
+                    "author_id": author,
+                }),
+            )
+        } else {
+            let v = note_entity_ref_payload(&r, Some(vis), author);
+            stage_local_edit(db, org_id, "note_entity_ref", r.id, &v).await?;
+            (SyncOp::Upsert, v)
+        };
+        changes.push(ChangeRecord {
+            seq: 0,
+            organization_id: org_id,
+            entity_type: "note_entity_ref".into(),
+            entity_id: r.id,
+            op,
+            version: base_ver,
+            changed_at: now,
+            device_id: device_id.into(),
+            actor_user_id: Some(actor_user_id),
+            payload_json: payload,
+        });
+    }
+
+    // 7. task_dependencies
+    let dirty_deps = task_dependencies::Entity::find()
+        .filter(task_dependencies::Column::OrganizationId.eq(org_id))
+        .filter(task_dependencies::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for d in dirty_deps {
+        let base_ver = load_snapshot(db, org_id, d.id)
+            .await?
+            .map(|snap| snap.sync_version)
+            .unwrap_or(0);
+        if d.deleted_at.is_some() && base_ver == 0 {
+            continue;
+        }
+        let (op, payload) = if let Some(del) = d.deleted_at {
+            (
+                SyncOp::Delete,
+                serde_json::json!({ "deleted": true, "deleted_at": del.and_utc().to_rfc3339() }),
+            )
+        } else {
+            let v = task_dependency_payload(&d);
+            stage_local_edit(db, org_id, "task_dependency", d.id, &v).await?;
+            (SyncOp::Upsert, v)
+        };
+        changes.push(ChangeRecord {
+            seq: 0,
+            organization_id: org_id,
+            entity_type: "task_dependency".into(),
+            entity_id: d.id,
+            op,
+            version: base_ver,
+            changed_at: now,
+            device_id: device_id.into(),
+            actor_user_id: Some(actor_user_id),
+            payload_json: payload,
+        });
+    }
+
+    // 8. ai_providers（仅组织级，严禁包含密钥密文）
+    let dirty_providers = ai_providers::Entity::find()
+        .filter(ai_providers::Column::OrganizationId.eq(org_id))
+        .filter(ai_providers::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for p in dirty_providers {
+        let base_ver = load_snapshot(db, org_id, p.id)
+            .await?
+            .map(|snap| snap.sync_version)
+            .unwrap_or(0);
+        if p.deleted_at.is_some() && base_ver == 0 {
+            continue;
+        }
+        let (op, payload) = if let Some(del) = p.deleted_at {
+            (
+                SyncOp::Delete,
+                serde_json::json!({ "deleted": true, "deleted_at": del.and_utc().to_rfc3339() }),
+            )
+        } else {
+            let v = ai_provider_payload(&p);
+            stage_local_edit(db, org_id, "ai_provider", p.id, &v).await?;
+            (SyncOp::Upsert, v)
+        };
+        changes.push(ChangeRecord {
+            seq: 0,
+            organization_id: org_id,
+            entity_type: "ai_provider".into(),
+            entity_id: p.id,
+            op,
+            version: base_ver,
+            changed_at: now,
+            device_id: device_id.into(),
+            actor_user_id: Some(actor_user_id),
+            payload_json: payload,
+        });
+    }
+
     Ok(changes)
 }
 
@@ -927,6 +1106,41 @@ async fn mark_entity_synced(
         "note" => {
             if let Some(m) = notes::Entity::find_by_id(entity_id).one(db).await? {
                 let mut am: notes::ActiveModel = m.into();
+                am = am.reset_all();
+                am.sync_seq = Set(new_seq);
+                am.sync_version = Set(new_version);
+                am.update(db).await?;
+            }
+        }
+        "setting" => {
+            if let Some(m) = settings::Entity::find_by_id(entity_id).one(db).await? {
+                let mut am: settings::ActiveModel = m.into();
+                am = am.reset_all();
+                am.sync_seq = Set(new_seq);
+                am.sync_version = Set(new_version);
+                am.update(db).await?;
+            }
+        }
+        "note_entity_ref" => {
+            if let Some(m) = note_entity_refs::Entity::find_by_id(entity_id).one(db).await? {
+                let mut am: note_entity_refs::ActiveModel = m.into();
+                am = am.reset_all();
+                am.sync_seq = Set(new_seq);
+                am.update(db).await?;
+            }
+        }
+        "task_dependency" => {
+            if let Some(m) = task_dependencies::Entity::find_by_id(entity_id).one(db).await? {
+                let mut am: task_dependencies::ActiveModel = m.into();
+                am = am.reset_all();
+                am.sync_seq = Set(new_seq);
+                am.sync_version = Set(new_version);
+                am.update(db).await?;
+            }
+        }
+        "ai_provider" => {
+            if let Some(m) = ai_providers::Entity::find_by_id(entity_id).one(db).await? {
+                let mut am: ai_providers::ActiveModel = m.into();
                 am = am.reset_all();
                 am.sync_seq = Set(new_seq);
                 am.sync_version = Set(new_version);

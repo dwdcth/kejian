@@ -266,7 +266,7 @@ pub async fn upsert_provider(
 
     if let Some(org) = saved.organization_id {
         let payload = redacted_change_payload(&saved);
-        append_change(
+        let rec = append_change(
             db,
             None,
             NewChange {
@@ -281,6 +281,19 @@ pub async fn upsert_provider(
             },
         )
         .await?;
+        sjgl_sync::entities::upsert_snapshot(
+            db,
+            org,
+            "ai_provider",
+            saved.id,
+            &payload,
+            saved.sync_version,
+        )
+        .await?;
+        let mut seq_am: ai_providers::ActiveModel = saved.clone().into();
+        seq_am = seq_am.reset_all();
+        seq_am.sync_seq = Set(rec.seq);
+        seq_am.update(db).await?;
     }
 
     Ok(to_view(&saved))
@@ -322,8 +335,9 @@ pub async fn delete_provider(
     };
     let updated = am.update(db).await?;
     if let Some(org) = updated.organization_id {
-        let payload = json!({ "deleted": true, "deleted_at": now.to_string() });
-        append_change(
+        let raw_payload = redacted_change_payload(&updated);
+        let payload = sjgl_sync::change_log::make_tombstone(Some(&raw_payload), Utc::now());
+        let rec = append_change(
             db,
             None,
             NewChange {
@@ -338,6 +352,19 @@ pub async fn delete_provider(
             },
         )
         .await?;
+        sjgl_sync::entities::upsert_snapshot(
+            db,
+            org,
+            "ai_provider",
+            updated.id,
+            &payload,
+            updated.sync_version,
+        )
+        .await?;
+        let mut seq_am: ai_providers::ActiveModel = updated.into();
+        seq_am = seq_am.reset_all();
+        seq_am.sync_seq = Set(rec.seq);
+        seq_am.update(db).await?;
     }
     Ok(())
 }

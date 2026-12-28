@@ -179,7 +179,7 @@ fn visible_to_user(
     user_id: Option<Id>,
     can_view_all_time_entries: bool,
 ) -> bool {
-    if rec.op == SyncOp::Upsert && rec.payload_json.is_null() {
+    if rec.version <= 0 || (rec.op == SyncOp::Upsert && rec.payload_json.is_null()) {
         return false;
     }
     if rec.entity_type == "time_entry" && !can_view_all_time_entries {
@@ -194,7 +194,9 @@ fn visible_to_user(
             _ => false,
         };
     }
-    if rec.entity_type != EntityType::Note.as_str() {
+    if rec.entity_type != EntityType::Note.as_str()
+        && rec.entity_type != EntityType::NoteEntityRef.as_str()
+    {
         return true;
     }
     let payload = &rec.payload_json;

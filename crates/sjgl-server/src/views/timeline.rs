@@ -5,6 +5,10 @@ use std::collections::HashMap;
 
 use chrono::{NaiveDate, NaiveDateTime, Timelike};
 use sjgl_core::entities::{fixed_events, projects, tasks, time_entries};
+use sjgl_core::timeline_colors::{
+    extract_inline_tags, format_hex_rgb, parse_hex_rgb, resolve_block_color, TimelineBlockKind,
+    TimelineColorPrefs,
+};
 use sjgl_core::timer::assign_lanes;
 use uuid::Uuid;
 
@@ -19,6 +23,7 @@ pub struct TimelineData {
     pub tasks: Vec<tasks::Model>,
     pub fixed: Vec<fixed_events::Model>,
     pub projects: Vec<projects::Model>,
+    pub color_prefs: TimelineColorPrefs,
     pub today_cumulative_secs: i64,
     pub today_wall_secs: i64,
 }
@@ -37,10 +42,10 @@ fn clamp_day_minutes(start: NaiveDateTime, end: NaiveDateTime, day: NaiveDate) -
 }
 
 pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
-    let proj_names: HashMap<Uuid, &str> = data
+    let proj_meta: HashMap<Uuid, (&str, Option<u32>)> = data
         .projects
         .iter()
-        .map(|p| (p.id, p.name.as_str()))
+        .map(|p| (p.id, (p.name.as_str(), parse_hex_rgb(&p.color))))
         .collect();
 
     let now_naive = ctx.now_utc.naive_utc();
@@ -56,6 +61,7 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
         end: NaiveDateTime,
         start_min: i32,
         dur_min: i32,
+        color_rgb: u32,
         draggable: bool,
         running: bool,
     }
@@ -64,14 +70,24 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
     for e in &data.entries {
         let end = e.end_.unwrap_or(now_naive);
         if let Some((sm, dur)) = clamp_day_minutes(e.start, end, data.day) {
+            let (pname, pcol) = e
+                .project_id
+                .and_then(|pid| proj_meta.get(&pid).copied())
+                .unwrap_or(("无标题工时", None));
             let label = if e.description.trim().is_empty() {
-                e.project_id
-                    .and_then(|pid| proj_names.get(&pid).copied())
-                    .unwrap_or("无标题工时")
-                    .to_string()
+                pname.to_string()
             } else {
                 e.description.clone()
             };
+            let tags = extract_inline_tags(&e.description);
+            let override_rgb = e.color.as_deref().and_then(parse_hex_rgb);
+            let color_rgb = resolve_block_color(
+                &data.color_prefs,
+                override_rgb,
+                TimelineBlockKind::Actual,
+                &tags,
+                pcol,
+            );
             blocks.push(BlockItem {
                 id: e.id.to_string(),
                 kind: "time_entry",
@@ -80,6 +96,7 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
                 end,
                 start_min: sm,
                 dur_min: dur,
+                color_rgb,
                 draggable: e.end_.is_some(),
                 running: e.end_.is_none(),
             });
@@ -89,6 +106,17 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
         if let (Some(ss), Some(se)) = (t.scheduled_start, t.scheduled_end)
             && let Some((sm, dur)) = clamp_day_minutes(ss.naive_utc(), se.naive_utc(), data.day)
         {
+            let pcol = t
+                .project_id
+                .and_then(|pid| proj_meta.get(&pid).and_then(|x| x.1));
+            let tags = extract_inline_tags(&t.name);
+            let color_rgb = resolve_block_color(
+                &data.color_prefs,
+                None,
+                TimelineBlockKind::Planned,
+                &tags,
+                pcol,
+            );
             blocks.push(BlockItem {
                 id: t.id.to_string(),
                 kind: "planned_task",
@@ -101,6 +129,7 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
                 end: se.naive_utc(),
                 start_min: sm,
                 dur_min: dur,
+                color_rgb,
                 draggable: true,
                 running: false,
             });
@@ -109,6 +138,14 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
     for f in &data.fixed {
         if let Some((sm, dur)) = clamp_day_minutes(f.start.naive_utc(), f.end.naive_utc(), data.day)
         {
+            let tags = extract_inline_tags(&f.title);
+            let color_rgb = resolve_block_color(
+                &data.color_prefs,
+                None,
+                TimelineBlockKind::Fixed,
+                &tags,
+                None,
+            );
             blocks.push(BlockItem {
                 id: f.id.to_string(),
                 kind: "fixed_event",
@@ -117,6 +154,7 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
                 end: f.end.naive_utc(),
                 start_min: sm,
                 dur_min: dur,
+                color_rgb,
                 draggable: false,
                 running: false,
             });
@@ -154,8 +192,22 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
         } else {
             ""
         };
+        let hex = format_hex_rgb(b.color_rgb);
+        let r = (b.color_rgb >> 16) & 0xFF;
+        let g = (b.color_rgb >> 8) & 0xFF;
+        let bl = b.color_rgb & 0xFF;
+        let color_style = match b.kind {
+            "time_entry" => {
+                let luma = 0.299 * (r as f32) + 0.587 * (g as f32) + 0.114 * (bl as f32);
+                let fg = if luma > 175.0 { "#141A26" } else { "#FFFFFF" };
+                format!("background:{hex};color:{fg};border-color:{hex}")
+            }
+            _ => format!(
+                "background:rgba({r},{g},{bl},0.16);border-left:3px solid {hex}"
+            ),
+        };
         blocks_html.push_str(&format!(
-            "<div class=\"{cls}\" style=\"top:{top:.1}px;height:{height:.1}px;left:calc({left:.2}% + 2px);width:calc({lane_w:.2}% - 4px)\" data-draggable=\"{drag}\" data-kind=\"{kind}\" data-id=\"{id}\" data-org-id=\"{org}\" data-start-min=\"{sm}\" data-dur-min=\"{dm}\" title=\"{title}\"><strong>{title}</strong> <span style=\"opacity:.85\">{dur}</span>{handle}</div>",
+            "<div class=\"{cls}\" style=\"top:{top:.1}px;height:{height:.1}px;left:calc({left:.2}% + 2px);width:calc({lane_w:.2}% - 4px);{color_style}\" data-draggable=\"{drag}\" data-kind=\"{kind}\" data-id=\"{id}\" data-org-id=\"{org}\" data-start-min=\"{sm}\" data-dur-min=\"{dm}\" title=\"{title}\"><strong>{title}</strong> <span style=\"opacity:.85\">{dur}</span>{handle}</div>",
             drag = if b.draggable { "true" } else { "false" },
             kind = b.kind,
             id = esc(&b.id),
@@ -372,4 +424,199 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
     ));
 
     (main_html, aside_html)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use sjgl_core::entities::{members, organizations, users};
+
+    #[test]
+    fn renders_safe_hex_colors_auto_contrast_and_escapes_html() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let now_utc = chrono::Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+        let org_id = Uuid::new_v4();
+        let user_id = Uuid::new_v4();
+        let member_id = Uuid::new_v4();
+        let proj_id = Uuid::new_v4();
+
+        let ctx = ShellCtx {
+            user: users::Model {
+                id: user_id,
+                name: "Tester".into(),
+                email: "t@example.com".into(),
+                pending_email: None,
+                email_verified_at: None,
+                password: None,
+                two_factor_secret: None,
+                two_factor_recovery_codes: None,
+                two_factor_confirmed_at: None,
+                remember_token: None,
+                is_placeholder: false,
+                current_team_id: Some(org_id),
+                profile_photo_path: None,
+                timezone: "UTC".into(),
+                week_start: "monday".into(),
+                created_at: None,
+                updated_at: None,
+            },
+            org: organizations::Model {
+                id: org_id,
+                user_id,
+                name: "Org".into(),
+                personal_team: true,
+                billable_rate: None,
+                currency: "CNY".into(),
+                employees_can_see_billable_rates: false,
+                employees_can_manage_tasks: true,
+                prevent_overlapping_time_entries: false,
+                breaks_enabled: true,
+                number_format: "point-comma".into(),
+                currency_format: "symbol-before".into(),
+                date_format: "Y-m-d".into(),
+                interval_format: "hours-minutes".into(),
+                time_format: "24h".into(),
+                created_at: None,
+                updated_at: None,
+                sync_seq: 0,
+                sync_version: 1,
+                deleted_at: None,
+                last_modified_by: None,
+                last_device_id: None,
+                allow_overlapping_entries: true,
+                allow_multiple_running_timers: true,
+                default_daily_capacity_minutes: 480,
+                workday_start: "09:00".into(),
+                workday_end: "18:00".into(),
+                workdays_mask: 31,
+            },
+            member: members::Model {
+                id: member_id,
+                organization_id: org_id,
+                user_id,
+                role: Some("owner".into()),
+                billable_rate: None,
+                created_at: None,
+                updated_at: None,
+                sync_seq: 0,
+                sync_version: 1,
+                deleted_at: None,
+                last_modified_by: None,
+                last_device_id: None,
+            },
+            memberships: vec![],
+            perms: vec![],
+            running_timers: vec![],
+            open_conflict_count: 0,
+            tab: crate::views::ViewTab::Timeline,
+            flash: None,
+            device_id: "test".into(),
+            now_utc,
+        };
+
+        let mut color_prefs = TimelineColorPrefs::default();
+        color_prefs.set_tag_color("开发", 0x0D9488);
+        color_prefs.planned_color = 0x7C3AED;
+        color_prefs.fixed_color = 0xE11D48;
+
+        let entry = time_entries::Model {
+            id: Uuid::new_v4(),
+            description: "<script>alert(1)</script> #开发".into(),
+            start: day.and_hms_opt(9, 0, 0).unwrap(),
+            end_: Some(day.and_hms_opt(10, 0, 0).unwrap()),
+            billable_rate: None,
+            billable: true,
+            type_: "work".into(),
+            tags: serde_json::json!([]),
+            user_id,
+            member_id,
+            is_imported: false,
+            still_active_email_sent_at: None,
+            created_at: None,
+            updated_at: None,
+            organization_id: org_id,
+            project_id: Some(proj_id),
+            client_id: None,
+            task_id: None,
+            color: Some("#FACC15".into()),
+            sync_seq: 1,
+            sync_version: 1,
+            deleted_at: None,
+            last_modified_by: None,
+            last_device_id: None,
+        };
+        let planned = tasks::Model {
+            id: Uuid::new_v4(),
+            name: "PlannedTask".into(),
+            project_id: None,
+            organization_id: org_id,
+            done_at: None,
+            estimated_time: None,
+            spent_time: 0,
+            status: "todo".into(),
+            due_at: None,
+            scheduled_start: Some(chrono::Utc.with_ymd_and_hms(2026, 12, 28, 11, 0, 0).unwrap()),
+            scheduled_end: Some(chrono::Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap()),
+            schedule_pinned: false,
+            estimate_minutes: Some(60),
+            remaining_minutes: Some(60),
+            priority: 100,
+            assignee_id: None,
+            parent_id: None,
+            order_key: None,
+            created_at: None,
+            updated_at: None,
+            sync_seq: 1,
+            sync_version: 1,
+            deleted_at: None,
+            last_modified_by: None,
+            last_device_id: None,
+        };
+        let fe = fixed_events::Model {
+            id: Uuid::new_v4(),
+            organization_id: org_id,
+            title: "Standup".into(),
+            start: chrono::Utc.with_ymd_and_hms(2026, 12, 28, 13, 0, 0).unwrap(),
+            end: chrono::Utc.with_ymd_and_hms(2026, 12, 28, 13, 30, 0).unwrap(),
+            member_id: None,
+            category: Some("meeting".into()),
+            created_at: None,
+            updated_at: None,
+            sync_seq: 1,
+            sync_version: 1,
+            deleted_at: None,
+            last_modified_by: None,
+            last_device_id: None,
+        };
+
+        let (main_html, _) = render(
+            &ctx,
+            &TimelineData {
+                day,
+                entries: vec![entry],
+                tasks: vec![planned],
+                fixed: vec![fe],
+                projects: vec![],
+                color_prefs,
+                today_cumulative_secs: 3600,
+                today_wall_secs: 3600,
+            },
+        );
+        let html = main_html.0;
+        assert!(
+            html.contains("background:#FACC15;color:#141A26;border-color:#FACC15"),
+            "bright yellow block must pick dark ink: {html}"
+        );
+        assert!(
+            html.contains("background:rgba(124,58,237,0.16);border-left:3px solid #7C3AED"),
+            "planned task must render purple tint: {html}"
+        );
+        assert!(
+            html.contains("background:rgba(225,29,72,0.16);border-left:3px solid #E11D48"),
+            "fixed event must render rose tint: {html}"
+        );
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
 }

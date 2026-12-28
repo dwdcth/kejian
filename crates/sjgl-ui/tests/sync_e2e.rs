@@ -925,3 +925,558 @@ async fn e2e_note_image_bidirectional_sync_and_org_isolation() {
         .expect("outsider PUT");
     assert_eq!(put_resp.status().as_u16(), 403);
 }
+
+#[tokio::test]
+async fn e2e_timeline_colors_and_settings_bidirectional_sync() {
+    use sjgl_core::entities::settings;
+    use sjgl_core::timeline_colors::{
+        synced_setting_id, TimelineColorPrefs, TimelineColorPriority, TIMELINE_COLOR_PREFS_KEY,
+    };
+
+    let srv = spawn_test_server().await;
+    let repos = srv.backend.repos();
+    let (alice, org) = srv
+        .backend
+        .bootstrap_local_user("ColorAlice", "color-alice@example.com", "pw-color-123456")
+        .await
+        .expect("register alice");
+    let token = repos
+        .issue_token(&alice, "color-sync")
+        .await
+        .expect("token");
+
+    let client_tmp = tempfile::tempdir().expect("client tmp");
+    let dev_a = connect_desktop(&client_tmp, "color_a", "dev-color-a").await;
+    let dev_b = connect_desktop(&client_tmp, "color_b", "dev-color-b").await;
+
+    let pair_a = pair_with_remote(dev_a.db(), dev_a.device_id(), &srv.url, &token, None)
+        .await
+        .expect("pair a");
+    let pair_b = pair_with_remote(dev_b.db(), dev_b.device_id(), &srv.url, &token, None)
+        .await
+        .expect("pair b");
+    assert_eq!(pair_a.org_id, org.id);
+    assert_eq!(pair_b.org_id, org.id);
+
+    // 1. Device A creates a project + colored time entry + synced TimelineColorPrefs setting
+    let proj_id = Uuid::new_v4();
+    let now_naive = Utc::now().naive_utc();
+    projects::ActiveModel {
+        id: Set(proj_id),
+        name: Set("配色同步项目".into()),
+        color: Set("#0D9488".into()),
+        billable_rate: Set(None),
+        is_public: Set(true),
+        client_id: Set(None),
+        organization_id: Set(org.id),
+        is_billable: Set(true),
+        estimated_time: Set(None),
+        spent_time: Set(0),
+        archived_at: Set(None),
+        created_at: Set(Some(now_naive)),
+        updated_at: Set(Some(now_naive)),
+        sync_seq: Set(0),
+        sync_version: Set(1),
+        deleted_at: Set(None),
+        last_modified_by: Set(Some(pair_a.user_id)),
+        last_device_id: Set(Some(dev_a.device_id().into())),
+    }
+    .insert(dev_a.db())
+    .await
+    .expect("insert project on A");
+
+    let start = Utc::now() - Duration::minutes(60);
+    let end = start + Duration::minutes(30);
+    let entry_a = dev_a
+        .create_time_entry_with_color(
+            org.id,
+            pair_a.user_id,
+            pair_a.member_id,
+            Some(proj_id),
+            None,
+            "独立颜色同步测试 #开发",
+            true,
+            vec![],
+            start,
+            Some(end),
+            Some("#e11d48"),
+        )
+        .await
+        .expect("create colored entry on A");
+    assert_eq!(entry_a.color.as_deref(), Some("#E11D48"));
+
+    let mut prefs_a = TimelineColorPrefs::default();
+    prefs_a.priority = TimelineColorPriority::TagFirst;
+    prefs_a.set_tag_color("开发", 0x7C3AED);
+    prefs_a.fixed_color = 0x4F46E5;
+    let setting_id = synced_setting_id(org.id, TIMELINE_COLOR_PREFS_KEY);
+    settings::ActiveModel {
+        id: Set(setting_id),
+        key: Set(TIMELINE_COLOR_PREFS_KEY.into()),
+        scope: Set("synced".into()),
+        organization_id: Set(Some(org.id)),
+        value_json: Set(serde_json::to_value(&prefs_a).unwrap()),
+        created_at: Set(Some(now_naive)),
+        updated_at: Set(Some(now_naive)),
+        sync_seq: Set(0),
+        sync_version: Set(1),
+        deleted_at: Set(None),
+        last_modified_by: Set(Some(pair_a.user_id)),
+        last_device_id: Set(Some(dev_a.device_id().into())),
+    }
+    .insert(dev_a.db())
+    .await
+    .expect("insert color prefs setting on A");
+
+    // Pre-insert a same-key scope="local" row on A to verify local rows never push or shadow synced prefs
+    let local_setting_id = Uuid::new_v4();
+    settings::ActiveModel {
+        id: Set(local_setting_id),
+        key: Set(TIMELINE_COLOR_PREFS_KEY.into()),
+        scope: Set("local".into()),
+        organization_id: Set(Some(org.id)),
+        value_json: Set(serde_json::json!({ "priority": "ProjectFirst", "fixed_color": 0x111111 })),
+        created_at: Set(Some(now_naive)),
+        updated_at: Set(Some(now_naive)),
+        sync_seq: Set(0),
+        sync_version: Set(1),
+        deleted_at: Set(None),
+        last_modified_by: Set(Some(pair_a.user_id)),
+        last_device_id: Set(Some(dev_a.device_id().into())),
+    }
+    .insert(dev_a.db())
+    .await
+    .expect("insert local same-key setting on A");
+
+    // Pre-insert a legacy random-UUID synced setting row (+ stale base snapshot) on B
+    // to confirm canonical UUIDv5 convergence also cleans up stale snapshot PKs
+    let legacy_b_setting_id = Uuid::new_v4();
+    settings::ActiveModel {
+        id: Set(legacy_b_setting_id),
+        key: Set(TIMELINE_COLOR_PREFS_KEY.into()),
+        scope: Set("synced".into()),
+        organization_id: Set(Some(org.id)),
+        value_json: Set(serde_json::json!({ "priority": "TagFirst" })),
+        created_at: Set(Some(now_naive)),
+        updated_at: Set(Some(now_naive)),
+        sync_seq: Set(1),
+        sync_version: Set(1),
+        deleted_at: Set(None),
+        last_modified_by: Set(Some(pair_b.user_id)),
+        last_device_id: Set(Some(dev_b.device_id().into())),
+    }
+    .insert(dev_b.db())
+    .await
+    .expect("insert legacy setting on B");
+    sjgl_sync::entities::upsert_snapshot(
+        dev_b.db(),
+        org.id,
+        "setting",
+        legacy_b_setting_id,
+        &serde_json::json!({ "key": TIMELINE_COLOR_PREFS_KEY, "scope": "synced" }),
+        1,
+    )
+    .await
+    .expect("insert stale base snapshot on B");
+
+    // Reject invalid hex upfront without corrupting stored entry color
+    assert!(
+        dev_a
+            .set_time_entry_color(org.id, entry_a.id, Some("not-a-hex"))
+            .await
+            .is_err()
+    );
+
+    let sum_a = sync_once(
+        dev_a.db(),
+        dev_a.device_id(),
+        org.id,
+        pair_a.user_id,
+        &srv.url,
+        &token,
+        200,
+    )
+    .await
+    .expect("sync A push colors");
+    assert_eq!(sum_a.conflicts, 0);
+    assert!(sum_a.pushed >= 3);
+
+    // 2. Device B pulls project.color, time_entries.color, and settings["timeline.color_prefs"]
+    let sum_b = sync_once(
+        dev_b.db(),
+        dev_b.device_id(),
+        org.id,
+        pair_b.user_id,
+        &srv.url,
+        &token,
+        200,
+    )
+    .await
+    .expect("sync B pull colors");
+    assert_eq!(sum_b.conflicts, 0);
+
+    let proj_b = projects::Entity::find_by_id(proj_id)
+        .one(dev_b.db())
+        .await
+        .unwrap()
+        .expect("proj B");
+    assert_eq!(proj_b.color, "#0D9488");
+
+    let entry_b = time_entries::Entity::find_by_id(entry_a.id)
+        .one(dev_b.db())
+        .await
+        .unwrap()
+        .expect("entry B");
+    assert_eq!(entry_b.color.as_deref(), Some("#E11D48"));
+
+    let setting_b = settings::Entity::find()
+        .filter(settings::Column::OrganizationId.eq(org.id))
+        .filter(settings::Column::Key.eq(TIMELINE_COLOR_PREFS_KEY))
+        .filter(settings::Column::Scope.eq("synced"))
+        .one(dev_b.db())
+        .await
+        .unwrap()
+        .expect("setting B");
+    assert_eq!(
+        setting_b.id, setting_id,
+        "legacy random UUID setting must converge to canonical UUIDv5"
+    );
+    let stale_snap = sjgl_sync::entities::load_snapshot(dev_b.db(), org.id, legacy_b_setting_id)
+        .await
+        .expect("query stale snapshot");
+    assert!(
+        stale_snap.is_none(),
+        "stale base snapshot for legacy UUID must be cleaned up on canonical migration"
+    );
+    let server_local_rows = settings::Entity::find()
+        .filter(settings::Column::OrganizationId.eq(org.id))
+        .filter(settings::Column::Scope.eq("local"))
+        .all(srv.backend.db())
+        .await
+        .expect("query server local settings");
+    assert!(
+        server_local_rows.is_empty(),
+        "scope=local settings must never push to server"
+    );
+    let parsed_b: TimelineColorPrefs =
+        serde_json::from_value(setting_b.value_json.clone()).expect("parse B prefs");
+    assert_eq!(parsed_b, prefs_a);
+
+    // 3. Device B clears entry.color to NULL and updates prefs -> pushes -> Device A converges
+    dev_b
+        .set_time_entry_color(org.id, entry_a.id, None)
+        .await
+        .expect("B clears entry color");
+    let mut prefs_b = parsed_b;
+    prefs_b.priority = TimelineColorPriority::ProjectFirst;
+    prefs_b.set_tag_color("会议", 0xEA580C);
+    let mut sm: settings::ActiveModel = setting_b.into();
+    sm = sm.reset_all();
+    sm.value_json = Set(serde_json::to_value(&prefs_b).unwrap());
+    sm.updated_at = Set(Some(Utc::now().naive_utc()));
+    sm.sync_seq = Set(0);
+    sm.update(dev_b.db()).await.expect("B updates setting");
+
+    let sum_b2 = sync_once(
+        dev_b.db(),
+        dev_b.device_id(),
+        org.id,
+        pair_b.user_id,
+        &srv.url,
+        &token,
+        200,
+    )
+    .await
+    .expect("sync B push clears");
+    assert_eq!(sum_b2.conflicts, 0);
+
+    let sum_a2 = sync_once(
+        dev_a.db(),
+        dev_a.device_id(),
+        org.id,
+        pair_a.user_id,
+        &srv.url,
+        &token,
+        200,
+    )
+    .await
+    .expect("sync A pull clears");
+    assert_eq!(sum_a2.conflicts, 0);
+
+    let entry_a_reloaded = time_entries::Entity::find_by_id(entry_a.id)
+        .one(dev_a.db())
+        .await
+        .unwrap()
+        .expect("entry A reloaded");
+    assert_eq!(entry_a_reloaded.color, None, "clearing color must sync back as NULL");
+
+    let setting_a_reloaded = settings::Entity::find()
+        .filter(settings::Column::OrganizationId.eq(org.id))
+        .filter(settings::Column::Key.eq(TIMELINE_COLOR_PREFS_KEY))
+        .filter(settings::Column::Scope.eq("synced"))
+        .one(dev_a.db())
+        .await
+        .unwrap()
+        .expect("setting A reloaded");
+    let parsed_a2: TimelineColorPrefs =
+        serde_json::from_value(setting_a_reloaded.value_json).expect("parse A2 prefs");
+    assert_eq!(parsed_a2, prefs_b);
+}
+
+#[tokio::test]
+async fn d13_note_entity_refs_sync_prevents_duplicate_tasks_across_devices() {
+    use sjgl_core::entities::note_entity_refs;
+
+    let srv = spawn_test_server().await;
+    let repos = srv.backend.repos();
+    let (user, org) = srv
+        .backend
+        .bootstrap_local_user("D13Owner", "d13-sync@example.com", "secret-pass")
+        .await
+        .unwrap();
+    let token = repos.issue_token(&user, "d13-dev").await.unwrap();
+
+    let ta = tempfile::tempdir().expect("tempdir A");
+    let tb = tempfile::tempdir().expect("tempdir B");
+    let dev_a = connect_desktop(&ta, "desktop-a-d13.sqlite", "dev-a-d13").await;
+    let dev_b = connect_desktop(&tb, "desktop-b-d13.sqlite", "dev-b-d13").await;
+    let pair_a = pair_with_remote(dev_a.db(), dev_a.device_id(), &srv.url, &token, None)
+        .await
+        .expect("pair A");
+    let pair_b = pair_with_remote(dev_b.db(), dev_b.device_id(), &srv.url, &token, None)
+        .await
+        .expect("pair B");
+
+    // 1. Device A creates note and saves a D13 task line via NotesService + Buffering-like insert
+    let svc_a = NotesService::new(dev_a.db().clone());
+    let note_a = svc_a
+        .create_note(NewNote {
+            organization_id: org.id,
+            author_id: pair_a.user_id,
+            visibility: NoteVisibility::Org,
+            title: "跨设备 D13".into(),
+            format: NoteFormat::Markdown,
+            body: String::new(),
+            project_id: None,
+            task_id: None,
+            time_entry_id: None,
+            parent_note_id: None,
+            tags: vec![],
+            auto_extract_tasks: true,
+            device_id: Some(dev_a.device_id().into()),
+        })
+        .await
+        .unwrap();
+    let now_utc = Utc::now();
+    let pctx = ParseContext::new(now_utc.date_naive(), now_utc, chrono::FixedOffset::east_opt(0).unwrap());
+    let adapter = CoreSyntaxAdapter::new(&pctx);
+    let syntax = adapter.syntax();
+
+    struct CreatingSink(Vec<(Id, String)>);
+    impl EntitySink for CreatingSink {
+        fn create_task(&mut self, _anchor: &AnchorId, d: &NoteDirective) -> SjglResult<Id> {
+            let id = Uuid::new_v4();
+            self.0.push((id, d.text.title.clone()));
+            Ok(id)
+        }
+        fn update_task(&mut self, _a: &AnchorId, _id: Id, _d: &NoteDirective) -> SjglResult<()> {
+            Ok(())
+        }
+        fn create_time_entry(&mut self, _a: &AnchorId, _d: &NoteDirective) -> SjglResult<Id> {
+            Ok(Uuid::new_v4())
+        }
+        fn update_time_entry(&mut self, _a: &AnchorId, _id: Id, _d: &NoteDirective) -> SjglResult<()> {
+            Ok(())
+        }
+        fn line_removed(&mut self, _a: &AnchorId, _id: Id) -> SjglResult<()> {
+            Ok(())
+        }
+        fn write_note_body(&mut self, _b: &str) -> SjglResult<()> {
+            Ok(())
+        }
+    }
+
+    let mut sink_a = CreatingSink(vec![]);
+    let (saved_a, _) = svc_a
+        .save_body(
+            org.id,
+            note_a.id,
+            "- [ ] 跨设备任务",
+            "initial",
+            pair_a.user_id,
+            Some(dev_a.device_id()),
+            &syntax,
+            &mut sink_a,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sink_a.0.len(), 1);
+    let (task_id, task_title) = sink_a.0.pop().unwrap();
+    let now_naive = Utc::now().naive_utc();
+    tasks::ActiveModel {
+        id: Set(task_id),
+        name: Set(task_title),
+        organization_id: Set(org.id),
+        status: Set(TaskStatus::Todo.as_str().into()),
+        created_at: Set(Some(now_naive)),
+        updated_at: Set(Some(now_naive)),
+        sync_seq: Set(0),
+        sync_version: Set(1),
+        ..Default::default()
+    }
+    .insert(dev_a.db())
+    .await
+    .unwrap();
+
+    // 2. Push A -> Pull B
+    let sum_a = sync_once(dev_a.db(), dev_a.device_id(), org.id, pair_a.user_id, &srv.url, &token, 200)
+        .await
+        .expect("push A");
+    assert_eq!(sum_a.conflicts, 0);
+    let sum_b = sync_once(dev_b.db(), dev_b.device_id(), org.id, pair_b.user_id, &srv.url, &token, 200)
+        .await
+        .expect("pull B");
+    assert_eq!(sum_b.conflicts, 0);
+
+    let refs_b = note_entity_refs::Entity::find()
+        .filter(note_entity_refs::Column::OrganizationId.eq(org.id))
+        .filter(note_entity_refs::Column::NoteId.eq(note_a.id))
+        .filter(note_entity_refs::Column::DeletedAt.is_null())
+        .all(dev_b.db())
+        .await
+        .unwrap();
+    assert_eq!(refs_b.len(), 1, "B must receive note_entity_ref via sync");
+    assert_eq!(refs_b[0].entity_id, task_id);
+    assert_eq!(
+        refs_b[0].id,
+        sjgl_core::note_entity_ref_id(org.id, &refs_b[0].anchor_id)
+    );
+
+    // 3. B re-saves the same note body with an edit -> MUST NOT create duplicate task
+    let svc_b = NotesService::new(dev_b.db().clone());
+    let mut sink_b = CreatingSink(vec![]);
+    let edited_body = format!("{}\n补充说明", saved_a.body);
+    let _ = svc_b
+        .save_body(
+            org.id,
+            note_a.id,
+            &edited_body,
+            "edit on B",
+            pair_b.user_id,
+            Some(dev_b.device_id()),
+            &syntax,
+            &mut sink_b,
+        )
+        .await
+        .unwrap();
+    assert!(
+        sink_b.0.is_empty(),
+        "B must reuse synced note_entity_ref and never create duplicate task"
+    );
+    let task_count_b = tasks::Entity::find()
+        .filter(tasks::Column::OrganizationId.eq(org.id))
+        .filter(tasks::Column::DeletedAt.is_null())
+        .all(dev_b.db())
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(task_count_b, 1);
+
+    // 4. B removes the directive line -> ref tombstone syncs back to A, task preserved
+    let mut sink_b2 = CreatingSink(vec![]);
+    let _ = svc_b
+        .save_body(
+            org.id,
+            note_a.id,
+            "只剩普通正文",
+            "remove directive",
+            pair_b.user_id,
+            Some(dev_b.device_id()),
+            &syntax,
+            &mut sink_b2,
+        )
+        .await
+        .unwrap();
+    let _ = sync_once(dev_b.db(), dev_b.device_id(), org.id, pair_b.user_id, &srv.url, &token, 200)
+        .await
+        .expect("push B removal");
+    let _ = sync_once(dev_a.db(), dev_a.device_id(), org.id, pair_a.user_id, &srv.url, &token, 200)
+        .await
+        .expect("pull A removal");
+
+    let ref_a_after = note_entity_refs::Entity::find_by_id(refs_b[0].id)
+        .one(dev_a.db())
+        .await
+        .unwrap()
+        .expect("ref row still present on A as tombstone");
+    assert!(ref_a_after.deleted_at.is_some(), "ref tombstone must sync back to A");
+    assert!(
+        tasks::Entity::find_by_id(task_id)
+            .one(dev_a.db())
+            .await
+            .unwrap()
+            .is_some_and(|t| t.deleted_at.is_none()),
+        "historical task must be preserved when directive line is removed"
+    );
+
+    // 5. Private note ref is hidden from other org members during pull_changes_scoped
+    let other_user = repos
+        .register_user("Colleague", "colleague-d13@example.com", "secret-pass", "UTC", "monday", true)
+        .await
+        .unwrap();
+    let _ = repos.add_member(&other_user, org.id, Role::Employee).await.unwrap();
+    let priv_note = svc_a
+        .create_note(NewNote {
+            organization_id: org.id,
+            author_id: pair_a.user_id,
+            visibility: NoteVisibility::Private,
+            title: "私密笔记".into(),
+            format: NoteFormat::Markdown,
+            body: String::new(),
+            project_id: None,
+            task_id: None,
+            time_entry_id: None,
+            parent_note_id: None,
+            tags: vec![],
+            auto_extract_tasks: true,
+            device_id: Some(dev_a.device_id().into()),
+        })
+        .await
+        .unwrap();
+    let mut priv_sink = CreatingSink(vec![]);
+    let _ = svc_a
+        .save_body(
+            org.id,
+            priv_note.id,
+            "- [ ] 私密待办",
+            "priv",
+            pair_a.user_id,
+            Some(dev_a.device_id()),
+            &syntax,
+            &mut priv_sink,
+        )
+        .await
+        .unwrap();
+    let _ = sync_once(dev_a.db(), dev_a.device_id(), org.id, pair_a.user_id, &srv.url, &token, 200)
+        .await
+        .expect("push private note ref");
+    let pulled_other = sjgl_sync::change_log::pull_changes_scoped(
+        srv.backend.db(),
+        org.id,
+        0,
+        200,
+        Some(other_user.id),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !pulled_other
+            .changes
+            .iter()
+            .any(|c| c.entity_type == "note_entity_ref"
+                && c.payload_json.get("note_id").and_then(|v| v.as_str())
+                    == Some(&priv_note.id.to_string())),
+        "private note_entity_ref must not leak to other org members"
+    );
+}

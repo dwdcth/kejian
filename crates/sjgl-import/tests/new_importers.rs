@@ -680,3 +680,70 @@ async fn siyuan_prose_parens_stay_literal_and_harvest_rejects_bad_hours() {
         );
     }
 }
+
+#[tokio::test]
+async fn quiet_md_soft_deleted_note_is_not_revived_on_reimport() {
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let dir = TempDirGuard::new("sjgl-qmd-no-revive");
+    let note_id = Uuid::new_v4();
+    let note_path = dir.path.join("kept.md");
+    std::fs::write(
+        &note_path,
+        format!("---\nid: {note_id}\ntitle: Keep Deleted\n---\n\noriginal body\n"),
+    )
+    .unwrap();
+
+    let backend = SjglBackend::connect_memory().await.unwrap();
+    let db = backend.db();
+    let (user, org) = backend
+        .bootstrap_local_user("QUser", "q-norevive@example.com", "pw123456")
+        .await
+        .unwrap();
+    let opts = ImportOptions {
+        organization_id: org.id,
+        actor_user_id: user.id,
+        dry_run: false,
+    };
+
+    let r1 = run_import_path(db, ImportKind::QuietMd, &dir.path, &opts)
+        .await
+        .unwrap();
+    assert_eq!(r1.notes_created, 1);
+
+    let existing = notes::Entity::find()
+        .filter(notes::Column::OrganizationId.eq(org.id))
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    let note_id = existing.id;
+    let mut am: notes::ActiveModel = existing.into();
+    am.deleted_at = Set(Some(chrono::Utc::now().naive_utc()));
+    am.update(db).await.unwrap();
+
+    // dry_run 与真实重导均不得复活软删笔记
+    let dry_opts = ImportOptions {
+        dry_run: true,
+        ..opts.clone()
+    };
+    let rd = run_import_path(db, ImportKind::QuietMd, &dir.path, &dry_opts)
+        .await
+        .unwrap();
+    assert_eq!(rd.skipped_existing, 1);
+
+    let r2 = run_import_path(db, ImportKind::QuietMd, &dir.path, &opts)
+        .await
+        .unwrap();
+    assert_eq!(r2.skipped_existing, 1);
+
+    let after = notes::Entity::find_by_id(note_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        after.deleted_at.is_some(),
+        "soft-deleted quiet_md note must stay deleted on reimport"
+    );
+}

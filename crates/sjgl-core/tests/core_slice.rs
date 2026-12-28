@@ -359,3 +359,115 @@ async fn employee_visibility_and_permissions() {
     // tasks 计数：inbox 1（clients 烟囱断言属于造过 client 的用例，此处未造）。
     assert_eq!(tasks::Entity::find().count(&db).await.unwrap(), 1);
 }
+
+#[tokio::test]
+async fn backend_time_entry_writes_are_atomic_with_no_zero_version_change_log() {
+    use sea_orm::Set;
+    use sjgl_core::entities::{change_log, projects};
+
+    let db = test_db().await;
+    let s = seed(&db, "atomic@example.com").await;
+    let backend = SjglBackend::new(db.clone(), "dev-atomic");
+    let now = chrono::Utc::now().naive_utc();
+    let project_id = uuid::Uuid::new_v4();
+    projects::ActiveModel {
+        id: Set(project_id),
+        name: Set("Atomic Proj".into()),
+        color: Set("#3B82F6".into()),
+        is_public: Set(true),
+        is_billable: Set(false),
+        spent_time: Set(0),
+        organization_id: Set(s.org_id),
+        created_at: Set(Some(now)),
+        updated_at: Set(Some(now)),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let t0 = chrono::Utc::now() - chrono::Duration::hours(3);
+
+    // 1. create_time_entry_with_color (3600s)
+    let e1 = backend
+        .create_time_entry_with_color(
+            s.org_id,
+            s.user_id,
+            s.member_id,
+            Some(project_id),
+            None,
+            "Atomic create",
+            false,
+            vec![],
+            t0,
+            Some(t0 + chrono::Duration::hours(1)),
+            Some("#3B82F6"),
+        )
+        .await
+        .unwrap();
+    let p1 = projects::Entity::find_by_id(project_id).one(&db).await.unwrap().unwrap();
+    assert_eq!(p1.spent_time, 3600);
+    assert_eq!(e1.sync_seq, 0);
+    assert_eq!(e1.sync_version, 1);
+
+    // 2. update_time_entry_with_color (7200s)
+    let e2 = backend
+        .update_time_entry_with_color(
+            s.org_id,
+            e1.id,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(t0 + chrono::Duration::hours(2))),
+            None,
+            None,
+            None,
+            None,
+            Some(Some("#10B981")),
+        )
+        .await
+        .unwrap();
+    let p2 = projects::Entity::find_by_id(project_id).one(&db).await.unwrap().unwrap();
+    assert_eq!(p2.spent_time, 7200);
+    assert_eq!(e2.sync_version, 2);
+
+    // 3. set_time_entry_color bumps sync_version
+    let e3 = backend
+        .set_time_entry_color(s.org_id, e1.id, Some("#F59E0B"))
+        .await
+        .unwrap();
+    assert_eq!(e3.sync_version, 3);
+    assert_eq!(e3.sync_seq, 0);
+
+    // 4. clear_all_time_entry_colors clears atomically and bumps sync_version
+    let cleared = backend
+        .clear_all_time_entry_colors(s.org_id, Some(s.member_id))
+        .await
+        .unwrap();
+    assert_eq!(cleared, 1);
+    let e4 = sjgl_core::entities::time_entries::Entity::find_by_id(e1.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(e4.color, None);
+    assert_eq!(e4.sync_version, 4);
+
+    // 5. delete_time_entry recalculates spent_time back to 0
+    backend.delete_time_entry(s.org_id, e1.id).await.unwrap();
+    let p5 = projects::Entity::find_by_id(project_id).one(&db).await.unwrap().unwrap();
+    assert_eq!(p5.spent_time, 0);
+
+    // 6. Zero placeholder (version=0 or NULL payload) rows in change_log
+    let bad_logs = change_log::Entity::find()
+        .filter(change_log::Column::OrganizationId.eq(s.org_id))
+        .all(&db)
+        .await
+        .unwrap();
+    assert!(
+        bad_logs
+            .iter()
+            .all(|l| l.version > 0 && !l.payload_json.is_null()),
+        "backend must not emit version=0/null change_log placeholders: {bad_logs:?}"
+    );
+}

@@ -162,7 +162,7 @@ pub async fn stage_pending_action(
     .await?;
 
     let payload = action_change_payload(&model);
-    append_change(
+    let rec = append_change(
         db,
         bus_opt,
         NewChange {
@@ -177,6 +177,19 @@ pub async fn stage_pending_action(
         },
     )
     .await?;
+    sjgl_sync::entities::upsert_snapshot(
+        db,
+        org_id,
+        "ai_pending_action",
+        model.id,
+        &payload,
+        model.sync_version,
+    )
+    .await?;
+    let mut seq_am: ai_pending_actions::ActiveModel = model.clone().into();
+    seq_am = seq_am.reset_all();
+    seq_am.sync_seq = Set(rec.seq);
+    seq_am.update(db).await?;
 
     Ok(model.pending_action())
 }
@@ -437,7 +450,7 @@ pub async fn approve_pending_with_registry(
     .await?;
 
     let payload = action_change_payload(&updated);
-    append_change(
+    let rec = append_change(
         db,
         bus_opt,
         NewChange {
@@ -452,6 +465,19 @@ pub async fn approve_pending_with_registry(
         },
     )
     .await?;
+    sjgl_sync::entities::upsert_snapshot(
+        db,
+        org_id,
+        "ai_pending_action",
+        updated.id,
+        &payload,
+        updated.sync_version,
+    )
+    .await?;
+    let mut seq_am: ai_pending_actions::ActiveModel = updated.clone().into();
+    seq_am = seq_am.reset_all();
+    seq_am.sync_seq = Set(rec.seq);
+    seq_am.update(db).await?;
 
     Ok(ApprovedAction {
         action: updated.pending_action(),
@@ -529,7 +555,7 @@ pub async fn reject_pending(
     .await?;
 
     let payload = action_change_payload(&updated);
-    append_change(
+    let rec = append_change(
         db,
         bus_opt,
         NewChange {
@@ -544,6 +570,19 @@ pub async fn reject_pending(
         },
     )
     .await?;
+    sjgl_sync::entities::upsert_snapshot(
+        db,
+        org_id,
+        "ai_pending_action",
+        updated.id,
+        &payload,
+        updated.sync_version,
+    )
+    .await?;
+    let mut seq_am: ai_pending_actions::ActiveModel = updated.clone().into();
+    seq_am = seq_am.reset_all();
+    seq_am.sync_seq = Set(rec.seq);
+    seq_am.update(db).await?;
 
     Ok(updated.pending_action())
 }
@@ -596,7 +635,7 @@ pub async fn expire_stale_pending(
             updated_model.status = "expired".to_string();
             updated_model.sync_version += 1;
             let payload = action_change_payload(&updated_model);
-            append_change(
+            let rec = append_change(
                 db,
                 bus_opt,
                 NewChange {
@@ -611,6 +650,19 @@ pub async fn expire_stale_pending(
                 },
             )
             .await?;
+            sjgl_sync::entities::upsert_snapshot(
+                db,
+                org_id,
+                "ai_pending_action",
+                updated_model.id,
+                &payload,
+                updated_model.sync_version,
+            )
+            .await?;
+            let mut seq_am: ai_pending_actions::ActiveModel = updated_model.into();
+            seq_am = seq_am.reset_all();
+            seq_am.sync_seq = Set(rec.seq);
+            seq_am.update(db).await?;
         }
     }
     Ok(expired)

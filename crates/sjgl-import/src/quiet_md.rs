@@ -551,6 +551,10 @@ async fn persist_docs(
                 .one(&tx)
                 .await?;
             match existing {
+                Some(ref m) if m.deleted_at.is_some() => {
+                    summary.skipped_existing += 1;
+                    continue;
+                }
                 Some(ref m) if note_unchanged(m, &doc.imported, doc.is_folder, doc.is_docxml) => {
                     summary.skipped_existing += 1;
                 }
@@ -657,6 +661,10 @@ async fn persist_docs(
             "markdown"
         };
         let saved_id = match existing {
+            Some(ref m) if m.deleted_at.is_some() => {
+                summary.skipped_existing += 1;
+                continue;
+            }
             Some(ref m) if note_unchanged(m, &doc.imported, doc.is_folder, doc.is_docxml) => {
                 summary.skipped_existing += 1;
                 m.id

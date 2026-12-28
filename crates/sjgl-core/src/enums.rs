@@ -87,6 +87,31 @@ pub enum EntityType {
 }
 
 impl EntityType {
+    /// 全部枚举变体的单一权威清单（用于注册表漂移检测）。
+    pub const ALL: &'static [Self] = &[
+        Self::Organization,
+        Self::Member,
+        Self::Role,
+        Self::Client,
+        Self::Project,
+        Self::Task,
+        Self::Tag,
+        Self::TimeEntry,
+        Self::TaskDependency,
+        Self::ResourceCalendar,
+        Self::MemberLeave,
+        Self::FixedEvent,
+        Self::Note,
+        Self::NoteRevision,
+        Self::NoteLink,
+        Self::NoteEntityRef,
+        Self::AiProvider,
+        Self::AiSession,
+        Self::AiMessage,
+        Self::AiPendingAction,
+        Self::Setting,
+    ];
+
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Organization => "organization",
@@ -110,6 +135,60 @@ impl EntityType {
             Self::AiMessage => "ai_message",
             Self::AiPendingAction => "ai_pending_action",
             Self::Setting => "setting",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "organization" => Some(Self::Organization),
+            "member" => Some(Self::Member),
+            "role" => Some(Self::Role),
+            "client" => Some(Self::Client),
+            "project" => Some(Self::Project),
+            "task" => Some(Self::Task),
+            "tag" => Some(Self::Tag),
+            "time_entry" => Some(Self::TimeEntry),
+            "task_dependency" => Some(Self::TaskDependency),
+            "resource_calendar" => Some(Self::ResourceCalendar),
+            "member_leave" => Some(Self::MemberLeave),
+            "fixed_event" => Some(Self::FixedEvent),
+            "note" => Some(Self::Note),
+            "note_revision" => Some(Self::NoteRevision),
+            "note_link" => Some(Self::NoteLink),
+            "note_entity_ref" => Some(Self::NoteEntityRef),
+            "ai_provider" => Some(Self::AiProvider),
+            "ai_session" => Some(Self::AiSession),
+            "ai_message" => Some(Self::AiMessage),
+            "ai_pending_action" => Some(Self::AiPendingAction),
+            "setting" => Some(Self::Setting),
+            _ => None,
+        }
+    }
+
+    /// 是否参与跨设备双向同步并具备业务表物化逻辑（详尽匹配，无通配符）。
+    pub const fn is_synced(&self) -> bool {
+        match self {
+            Self::Client
+            | Self::Project
+            | Self::Task
+            | Self::Tag
+            | Self::TimeEntry
+            | Self::TaskDependency
+            | Self::ResourceCalendar
+            | Self::MemberLeave
+            | Self::FixedEvent
+            | Self::Note
+            | Self::NoteEntityRef
+            | Self::AiProvider
+            | Self::AiPendingAction
+            | Self::Setting => true,
+            Self::Organization
+            | Self::Member
+            | Self::Role
+            | Self::NoteRevision
+            | Self::NoteLink
+            | Self::AiSession
+            | Self::AiMessage => false,
         }
     }
 }

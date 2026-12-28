@@ -15,10 +15,10 @@ use sea_orm::{
 };
 use serde_json::Value;
 use sjgl_core::entities::{
-    clients, fixed_events, member_leaves, notes, projects, resource_calendars, settings, tags,
-    task_dependencies, tasks, time_entries,
+    ai_pending_actions, ai_providers, clients, fixed_events, member_leaves, note_entity_refs,
+    notes, projects, resource_calendars, settings, tags, task_dependencies, tasks, time_entries,
 };
-use sjgl_core::{Id, SjglError, SjglResult, SyncEvent, SyncOp};
+use sjgl_core::{EntityType, Id, SjglError, SjglResult, SyncEvent, SyncOp};
 
 use crate::change_log::{insert_change_row, make_tombstone, NewChange};
 use crate::engine::{load_server_state, ApplyContext, EntityApplier};
@@ -36,6 +36,7 @@ pub fn sync_write_permission(entity_type: &str) -> &'static str {
         "note" | "note_revision" | "note_link" | "note_entity_ref" => "tasks:view",
         "task_dependency" => "tasks:update",
         "resource_calendar" | "member_leave" | "fixed_event" => "organizations:update",
+        "ai_provider" | "ai_pending_action" => "organizations:update",
         "setting" => "organizations:update",
         "organization" => "organizations:update",
         "member" => "members:update",
@@ -43,24 +44,9 @@ pub fn sync_write_permission(entity_type: &str) -> &'static str {
     }
 }
 
-/// 实体读取/可见所需的最低权限（pull/SSE 使用）。
+/// 实体是否属于受支持的可同步实体（单一权威来源：`EntityType::is_synced`）。
 pub fn is_valid_sync_entity(entity_type: &str) -> bool {
-    matches!(
-        entity_type,
-        "organization"
-            | "member"
-            | "client"
-            | "project"
-            | "task"
-            | "tag"
-            | "time_entry"
-            | "task_dependency"
-            | "resource_calendar"
-            | "member_leave"
-            | "fixed_event"
-            | "note"
-            | "setting"
-    )
+    EntityType::from_str_opt(entity_type).is_some_and(|t| t.is_synced())
 }
 
 /// 项目标准同步载荷（供服务端发布与桌面端推送共享）。
@@ -110,6 +96,59 @@ pub fn time_entry_payload(e: &time_entries::Model) -> Value {
         "project_id": e.project_id,
         "client_id": e.client_id,
         "task_id": e.task_id,
+        "color": e.color,
+    })
+}
+
+/// 组织级 `synced` 设置标准同步载荷（供服务端发布与桌面端推送共享）。
+pub fn setting_payload(s: &settings::Model) -> Value {
+    serde_json::json!({
+        "key": s.key,
+        "scope": s.scope,
+        "value_json": s.value_json,
+    })
+}
+
+/// D13 `note_entity_refs` 标准同步载荷（携带父笔记可见性/作者以保证 pull/push 隐私隔离）。
+pub fn note_entity_ref_payload(
+    r: &note_entity_refs::Model,
+    note_visibility: Option<&str>,
+    note_author_id: Option<Id>,
+) -> Value {
+    serde_json::json!({
+        "note_id": r.note_id,
+        "anchor_id": r.anchor_id,
+        "entity_type": r.entity_type,
+        "entity_id": r.entity_id,
+        "line_hash": r.line_hash,
+        "visibility": note_visibility.unwrap_or("org"),
+        "author_id": note_author_id,
+    })
+}
+
+/// 排班依赖边标准同步载荷。
+pub fn task_dependency_payload(d: &task_dependencies::Model) -> Value {
+    serde_json::json!({
+        "predecessor_type": d.predecessor_type,
+        "predecessor_id": d.predecessor_id,
+        "successor_type": d.successor_type,
+        "successor_id": d.successor_id,
+        "dep_type": d.dep_type,
+        "lag_minutes": d.lag_minutes,
+    })
+}
+
+/// 组织级 AI 提供商脱敏同步载荷（严禁包含明文或本机包裹后的密文 `api_key_encrypted`）。
+pub fn ai_provider_payload(p: &ai_providers::Model) -> Value {
+    serde_json::json!({
+        "id": p.id,
+        "organization_id": p.organization_id,
+        "name": p.name,
+        "base_url": p.base_url,
+        "model": p.model,
+        "api_key_hint": p.api_key_hint,
+        "has_api_key": p.api_key_encrypted.is_some(),
+        "enabled": p.enabled,
     })
 }
 
@@ -221,21 +260,38 @@ async fn apply_entity(
         None
     };
 
-    match ctx.entity_type {
-        "note" => apply_note(txn, &ctx, now, deleted_at).await,
-        "task" => apply_task(txn, &ctx, now, deleted_at).await,
-        "time_entry" => {
+    match EntityType::from_str_opt(ctx.entity_type) {
+        Some(EntityType::Note) => apply_note(txn, &ctx, now, deleted_at).await,
+        Some(EntityType::NoteEntityRef) => apply_note_entity_ref(txn, &ctx, now, deleted_at).await,
+        Some(EntityType::Task) => apply_task(txn, &ctx, now, deleted_at).await,
+        Some(EntityType::TimeEntry) => {
             apply_time_entry(txn, &ctx, now, deleted_at, enforce_time_entry_rbac).await
         }
-        "project" => apply_project(txn, &ctx, now, deleted_at).await,
-        "client" => apply_client(txn, &ctx, now, deleted_at).await,
-        "tag" => apply_tag(txn, &ctx, now, deleted_at).await,
-        "task_dependency" => apply_dep(txn, &ctx, now, deleted_at).await,
-        "resource_calendar" => apply_calendar(txn, &ctx, now, deleted_at).await,
-        "member_leave" => apply_leave(txn, &ctx, now, deleted_at).await,
-        "fixed_event" => apply_fixed_event(txn, &ctx, now, deleted_at).await,
-        "setting" => apply_setting(txn, &ctx, now, deleted_at).await,
-        _ => Ok(()),
+        Some(EntityType::Project) => apply_project(txn, &ctx, now, deleted_at).await,
+        Some(EntityType::Client) => apply_client(txn, &ctx, now, deleted_at).await,
+        Some(EntityType::Tag) => apply_tag(txn, &ctx, now, deleted_at).await,
+        Some(EntityType::TaskDependency) => apply_dep(txn, &ctx, now, deleted_at).await,
+        Some(EntityType::ResourceCalendar) => apply_calendar(txn, &ctx, now, deleted_at).await,
+        Some(EntityType::MemberLeave) => apply_leave(txn, &ctx, now, deleted_at).await,
+        Some(EntityType::FixedEvent) => apply_fixed_event(txn, &ctx, now, deleted_at).await,
+        Some(EntityType::AiProvider) => apply_ai_provider(txn, &ctx, now, deleted_at).await,
+        Some(EntityType::AiPendingAction) => {
+            apply_ai_pending_action(txn, &ctx, now, deleted_at).await
+        }
+        Some(EntityType::Setting) => apply_setting(txn, &ctx, now, deleted_at).await,
+        Some(
+            EntityType::Organization
+            | EntityType::Member
+            | EntityType::Role
+            | EntityType::NoteRevision
+            | EntityType::NoteLink
+            | EntityType::AiSession
+            | EntityType::AiMessage,
+        )
+        | None => Err(SjglError::BadRequest(format!(
+            "unsupported sync entity_type: {}",
+            ctx.entity_type
+        ))),
     }
 }
 
@@ -479,6 +535,23 @@ async fn apply_task(
     Ok(())
 }
 
+fn parse_payload_color(p: &Value) -> SjglResult<Option<String>> {
+    match p.get("color") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                sjgl_core::timeline_colors::normalize_hex_color(trimmed)
+                    .map(Some)
+                    .ok_or_else(|| SjglError::BadRequest("invalid time_entry color".into()))
+            }
+        }
+        Some(_) => Err(SjglError::BadRequest("invalid time_entry color".into())),
+    }
+}
+
 async fn apply_time_entry(
     txn: &DatabaseTransaction,
     ctx: &ApplyContext<'_>,
@@ -547,6 +620,9 @@ async fn apply_time_entry(
             if p.get("task_id").is_some() {
                 am.task_id = Set(opt_uuid(p, "task_id"));
             }
+            if p.get("color").is_some() {
+                am.color = Set(parse_payload_color(p)?);
+            }
             if let Some(tags) = p.get("tags") {
                 am.tags = Set(tags.clone());
             }
@@ -606,6 +682,7 @@ async fn apply_time_entry(
                 project_id: Set(opt_uuid(p, "project_id")),
                 client_id: Set(opt_uuid(p, "client_id")),
                 task_id: Set(opt_uuid(p, "task_id")),
+                color: Set(parse_payload_color(p)?),
                 created_at: Set(Some(now)),
                 updated_at: Set(Some(now)),
                 sync_seq: Set(ctx.new_seq),
@@ -1022,16 +1099,63 @@ async fn apply_setting(
         .await?;
     let p = ctx.payload;
     if ctx.op == SyncOp::Delete {
-        if let Some(m) = existing {
+        let target = match existing {
+            Some(m) => Some(m),
+            None => {
+                if let Some(key) = opt_str(p, "key") {
+                    settings::Entity::find()
+                        .filter(settings::Column::OrganizationId.eq(ctx.organization_id))
+                        .filter(settings::Column::Scope.eq("synced"))
+                        .filter(settings::Column::Key.eq(key))
+                        .one(txn)
+                        .await?
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(m) = target {
             if m.scope == "local" {
                 return Err(SjglError::Forbidden("cannot sync local settings".into()));
             }
-            let mut am: settings::ActiveModel = m.into();
-            am = am.reset_all();
-            am.deleted_at = Set(deleted_at);
-            am.sync_seq = Set(ctx.new_seq);
-            am.sync_version = Set(ctx.new_version);
-            am.update(txn).await?;
+            if m.id != ctx.entity_id {
+                let preserved_created_at = m.created_at.or(Some(now));
+                let preserved_key = m.key.clone();
+                let preserved_value = m.value_json.clone();
+                settings::Entity::delete_by_id(m.id).exec(txn).await?;
+                sjgl_core::entities::sync_base_snapshots::Entity::delete_by_id((
+                    ctx.organization_id,
+                    m.id,
+                ))
+                .exec(txn)
+                .await?;
+                settings::ActiveModel {
+                    id: Set(ctx.entity_id),
+                    key: Set(opt_str(p, "key").unwrap_or(preserved_key)),
+                    scope: Set("synced".into()),
+                    organization_id: Set(Some(ctx.organization_id)),
+                    value_json: Set(preserved_value),
+                    created_at: Set(preserved_created_at),
+                    updated_at: Set(Some(now)),
+                    sync_seq: Set(ctx.new_seq),
+                    sync_version: Set(ctx.new_version),
+                    deleted_at: Set(deleted_at),
+                    last_modified_by: Set(ctx.actor_user_id),
+                    last_device_id: Set(Some(ctx.device_id.to_owned())),
+                }
+                .insert(txn)
+                .await?;
+            } else {
+                let mut am: settings::ActiveModel = m.into();
+                am = am.reset_all();
+                am.deleted_at = Set(deleted_at);
+                am.updated_at = Set(Some(now));
+                am.sync_seq = Set(ctx.new_seq);
+                am.sync_version = Set(ctx.new_version);
+                am.last_modified_by = Set(ctx.actor_user_id);
+                am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+                am.update(txn).await?;
+            }
         }
         return Ok(());
     }
@@ -1039,21 +1163,74 @@ async fn apply_setting(
     if scope != "synced" {
         return Err(SjglError::Forbidden("cannot sync local settings".into()));
     }
+    let existing = match existing {
+        Some(m) => Some(m),
+        None => {
+            if let Some(key) = opt_str(p, "key") {
+                settings::Entity::find()
+                    .filter(settings::Column::OrganizationId.eq(ctx.organization_id))
+                    .filter(settings::Column::Scope.eq("synced"))
+                    .filter(settings::Column::Key.eq(key))
+                    .one(txn)
+                    .await?
+            } else {
+                None
+            }
+        }
+    };
     match existing {
         Some(m) => {
             if m.scope == "local" {
                 return Err(SjglError::Forbidden("cannot sync local settings".into()));
             }
-            let mut am: settings::ActiveModel = m.into();
-            am = am.reset_all();
-            if let Some(v) = p.get("value_json") {
-                am.value_json = Set(v.clone());
+            if m.id != ctx.entity_id {
+                if m.deleted_at.is_some() {
+                    return Err(SjglError::Forbidden(
+                        "cannot resurrect deleted setting under mismatched id".into(),
+                    ));
+                }
+                // 旧随机 UUID 活行收敛为权威实体 ID，并同步清理旧 ID 的 base 快照，
+                // 避免后续双端编辑分叉到两套 `sync_base_snapshots` 记录。
+                let preserved_created_at = m.created_at.or(Some(now));
+                let preserved_key = m.key.clone();
+                let next_value = p.get("value_json").cloned().unwrap_or(m.value_json);
+                settings::Entity::delete_by_id(m.id).exec(txn).await?;
+                sjgl_core::entities::sync_base_snapshots::Entity::delete_by_id((
+                    ctx.organization_id,
+                    m.id,
+                ))
+                .exec(txn)
+                .await?;
+                settings::ActiveModel {
+                    id: Set(ctx.entity_id),
+                    key: Set(opt_str(p, "key").unwrap_or(preserved_key)),
+                    scope: Set("synced".into()),
+                    organization_id: Set(Some(ctx.organization_id)),
+                    value_json: Set(next_value),
+                    created_at: Set(preserved_created_at),
+                    updated_at: Set(Some(now)),
+                    sync_seq: Set(ctx.new_seq),
+                    sync_version: Set(ctx.new_version),
+                    deleted_at: Set(None),
+                    last_modified_by: Set(ctx.actor_user_id),
+                    last_device_id: Set(Some(ctx.device_id.to_owned())),
+                }
+                .insert(txn)
+                .await?;
+            } else {
+                let mut am: settings::ActiveModel = m.into();
+                am = am.reset_all();
+                if let Some(v) = p.get("value_json") {
+                    am.value_json = Set(v.clone());
+                }
+                am.updated_at = Set(Some(now));
+                am.deleted_at = Set(None);
+                am.sync_seq = Set(ctx.new_seq);
+                am.sync_version = Set(ctx.new_version);
+                am.last_modified_by = Set(ctx.actor_user_id);
+                am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+                am.update(txn).await?;
             }
-            am.updated_at = Set(Some(now));
-            am.deleted_at = Set(None);
-            am.sync_seq = Set(ctx.new_seq);
-            am.sync_version = Set(ctx.new_version);
-            am.update(txn).await?;
         }
         None => {
             if let Some(key) = opt_str(p, "key") {
@@ -1325,5 +1502,785 @@ pub async fn publish_dirty_server_entities(
         published += 1;
     }
 
+    // 5. settings (scope = "synced")
+    let dirty_settings = settings::Entity::find()
+        .filter(settings::Column::OrganizationId.eq(org_id))
+        .filter(settings::Column::Scope.eq("synced"))
+        .filter(settings::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for s in dirty_settings {
+        let txn = db.begin().await?;
+        let prev = load_server_state(&txn, org_id, "setting", s.id).await?;
+        if s.deleted_at.is_some() && prev.is_none() {
+            let mut am: settings::ActiveModel = s.into();
+            am = am.reset_all();
+            am.sync_seq = Set(-1);
+            am.update(&txn).await?;
+            txn.commit().await?;
+            continue;
+        }
+        let raw_payload = setting_payload(&s);
+        let (op, payload) = if s.deleted_at.is_some() {
+            (SyncOp::Delete, make_tombstone(Some(&raw_payload), Utc::now()))
+        } else {
+            (SyncOp::Upsert, raw_payload)
+        };
+        let new_ver = prev.map(|st| st.version + 1).unwrap_or(1).max(s.sync_version);
+        let actor = s.last_modified_by;
+        let rec = insert_change_row(
+            &txn,
+            NewChange {
+                organization_id: org_id,
+                entity_type: "setting",
+                entity_id: s.id,
+                op,
+                version: new_ver,
+                device_id,
+                actor_user_id: actor,
+                payload: &payload,
+            },
+        )
+        .await?;
+        entities::upsert_snapshot(&txn, org_id, "setting", s.id, &payload, new_ver).await?;
+        let id = s.id;
+        let mut am: settings::ActiveModel = s.into();
+        am = am.reset_all();
+        am.sync_seq = Set(rec.seq);
+        am.sync_version = Set(new_ver);
+        am.update(&txn).await?;
+        txn.commit().await?;
+        if let Some(b) = bus {
+            b.publish(SyncEvent {
+                organization_id: org_id,
+                seq: rec.seq,
+                entity_type: "setting".into(),
+                entity_id: id,
+                op,
+            });
+        }
+        published += 1;
+    }
+
+    // 6. note_entity_refs（D13 跨设备锚点关联同步）
+    let dirty_refs = note_entity_refs::Entity::find()
+        .filter(note_entity_refs::Column::OrganizationId.eq(org_id))
+        .filter(note_entity_refs::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for r in dirty_refs {
+        let parent_note = notes::Entity::find_by_id(r.note_id)
+            .filter(notes::Column::OrganizationId.eq(org_id))
+            .one(db)
+            .await?;
+        let txn = db.begin().await?;
+        let prev = load_server_state(&txn, org_id, "note_entity_ref", r.id).await?;
+        if r.deleted_at.is_some() && prev.is_none() {
+            let mut am: note_entity_refs::ActiveModel = r.into();
+            am = am.reset_all();
+            am.sync_seq = Set(-1);
+            am.update(&txn).await?;
+            txn.commit().await?;
+            continue;
+        }
+        let (vis, author) = parent_note
+            .as_ref()
+            .map(|n| (Some(n.visibility.as_str()), Some(n.author_id)))
+            .unwrap_or((Some("org"), None));
+        let raw_payload = note_entity_ref_payload(&r, vis, author);
+        let (op, payload) = if r.deleted_at.is_some() {
+            (SyncOp::Delete, make_tombstone(Some(&raw_payload), Utc::now()))
+        } else {
+            (SyncOp::Upsert, raw_payload)
+        };
+        let new_ver = prev.map(|st| st.version + 1).unwrap_or(1);
+        let rec = insert_change_row(
+            &txn,
+            NewChange {
+                organization_id: org_id,
+                entity_type: "note_entity_ref",
+                entity_id: r.id,
+                op,
+                version: new_ver,
+                device_id,
+                actor_user_id: author,
+                payload: &payload,
+            },
+        )
+        .await?;
+        entities::upsert_snapshot(&txn, org_id, "note_entity_ref", r.id, &payload, new_ver).await?;
+        let id = r.id;
+        let mut am: note_entity_refs::ActiveModel = r.into();
+        am = am.reset_all();
+        am.sync_seq = Set(rec.seq);
+        am.update(&txn).await?;
+        txn.commit().await?;
+        if let Some(b) = bus {
+            b.publish(SyncEvent {
+                organization_id: org_id,
+                seq: rec.seq,
+                entity_type: "note_entity_ref".into(),
+                entity_id: id,
+                op,
+            });
+        }
+        published += 1;
+    }
+
+    // 7. task_dependencies
+    let dirty_deps = task_dependencies::Entity::find()
+        .filter(task_dependencies::Column::OrganizationId.eq(org_id))
+        .filter(task_dependencies::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for d in dirty_deps {
+        let txn = db.begin().await?;
+        let prev = load_server_state(&txn, org_id, "task_dependency", d.id).await?;
+        if d.deleted_at.is_some() && prev.is_none() {
+            let mut am: task_dependencies::ActiveModel = d.into();
+            am = am.reset_all();
+            am.sync_seq = Set(-1);
+            am.update(&txn).await?;
+            txn.commit().await?;
+            continue;
+        }
+        let raw_payload = task_dependency_payload(&d);
+        let (op, payload) = if d.deleted_at.is_some() {
+            (SyncOp::Delete, make_tombstone(Some(&raw_payload), Utc::now()))
+        } else {
+            (SyncOp::Upsert, raw_payload)
+        };
+        let new_ver = prev.map(|st| st.version + 1).unwrap_or(1).max(d.sync_version);
+        let actor = d.last_modified_by;
+        let rec = insert_change_row(
+            &txn,
+            NewChange {
+                organization_id: org_id,
+                entity_type: "task_dependency",
+                entity_id: d.id,
+                op,
+                version: new_ver,
+                device_id,
+                actor_user_id: actor,
+                payload: &payload,
+            },
+        )
+        .await?;
+        entities::upsert_snapshot(&txn, org_id, "task_dependency", d.id, &payload, new_ver).await?;
+        let id = d.id;
+        let mut am: task_dependencies::ActiveModel = d.into();
+        am = am.reset_all();
+        am.sync_seq = Set(rec.seq);
+        am.sync_version = Set(new_ver);
+        am.update(&txn).await?;
+        txn.commit().await?;
+        if let Some(b) = bus {
+            b.publish(SyncEvent {
+                organization_id: org_id,
+                seq: rec.seq,
+                entity_type: "task_dependency".into(),
+                entity_id: id,
+                op,
+            });
+        }
+        published += 1;
+    }
+
+    // 8. ai_providers（仅组织级，严禁同步密钥密文）
+    let dirty_providers = ai_providers::Entity::find()
+        .filter(ai_providers::Column::OrganizationId.eq(org_id))
+        .filter(ai_providers::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for p in dirty_providers {
+        let txn = db.begin().await?;
+        let prev = load_server_state(&txn, org_id, "ai_provider", p.id).await?;
+        if p.deleted_at.is_some() && prev.is_none() {
+            let mut am: ai_providers::ActiveModel = p.into();
+            am = am.reset_all();
+            am.sync_seq = Set(-1);
+            am.update(&txn).await?;
+            txn.commit().await?;
+            continue;
+        }
+        let raw_payload = ai_provider_payload(&p);
+        let (op, payload) = if p.deleted_at.is_some() {
+            (SyncOp::Delete, make_tombstone(Some(&raw_payload), Utc::now()))
+        } else {
+            (SyncOp::Upsert, raw_payload)
+        };
+        let new_ver = prev.map(|st| st.version + 1).unwrap_or(1).max(p.sync_version);
+        let actor = p.last_modified_by;
+        let rec = insert_change_row(
+            &txn,
+            NewChange {
+                organization_id: org_id,
+                entity_type: "ai_provider",
+                entity_id: p.id,
+                op,
+                version: new_ver,
+                device_id,
+                actor_user_id: actor,
+                payload: &payload,
+            },
+        )
+        .await?;
+        entities::upsert_snapshot(&txn, org_id, "ai_provider", p.id, &payload, new_ver).await?;
+        let id = p.id;
+        let mut am: ai_providers::ActiveModel = p.into();
+        am = am.reset_all();
+        am.sync_seq = Set(rec.seq);
+        am.sync_version = Set(new_ver);
+        am.update(&txn).await?;
+        txn.commit().await?;
+        if let Some(b) = bus {
+            b.publish(SyncEvent {
+                organization_id: org_id,
+                seq: rec.seq,
+                entity_type: "ai_provider".into(),
+                entity_id: id,
+                op,
+            });
+        }
+        published += 1;
+    }
+
     Ok(published)
+}
+
+async fn apply_note_entity_ref(
+    txn: &DatabaseTransaction,
+    ctx: &ApplyContext<'_>,
+    now: NaiveDateTime,
+    deleted_at: Option<NaiveDateTime>,
+) -> SjglResult<()> {
+    let p = ctx.payload;
+    let by_id = note_entity_refs::Entity::find_by_id(ctx.entity_id)
+        .filter(note_entity_refs::Column::OrganizationId.eq(ctx.organization_id))
+        .one(txn)
+        .await?;
+    let existing = match by_id {
+        Some(m) => Some(m),
+        None => match opt_str(p, "anchor_id").filter(|s| !s.trim().is_empty()) {
+            Some(anchor) => {
+                note_entity_refs::Entity::find()
+                    .filter(note_entity_refs::Column::OrganizationId.eq(ctx.organization_id))
+                    .filter(note_entity_refs::Column::AnchorId.eq(anchor))
+                    .one(txn)
+                    .await?
+            }
+            None => None,
+        },
+    };
+
+    if ctx.op == SyncOp::Delete {
+        if let Some(m) = existing {
+            let mut am: note_entity_refs::ActiveModel = m.into();
+            am = am.reset_all();
+            am.deleted_at = Set(deleted_at);
+            am.updated_at = Set(Some(now));
+            am.sync_seq = Set(ctx.new_seq);
+            am.update(txn).await?;
+        }
+        return Ok(());
+    }
+
+    let note_id = opt_uuid(p, "note_id")
+        .ok_or_else(|| SjglError::BadRequest("note_entity_ref missing note_id".into()))?;
+    let anchor_id = opt_str(p, "anchor_id")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| SjglError::BadRequest("note_entity_ref missing anchor_id".into()))?;
+    let target_type = opt_str(p, "entity_type")
+        .filter(|s| matches!(s.as_str(), "task" | "time_entry"))
+        .ok_or_else(|| {
+            SjglError::BadRequest("note_entity_ref invalid entity_type (expected task|time_entry)".into())
+        })?;
+    let target_id = opt_uuid(p, "entity_id")
+        .ok_or_else(|| SjglError::BadRequest("note_entity_ref missing entity_id".into()))?;
+    let line_hash = opt_str(p, "line_hash");
+
+    match existing {
+        Some(m) if m.id != ctx.entity_id => {
+            // 迁移旧随机 UUID 行至规范 UUIDv5 主键，避免 UNIQUE(organization_id, anchor_id) 冲突。
+            let preserved_created_at = m.created_at;
+            note_entity_refs::Entity::delete_by_id(m.id)
+                .exec(txn)
+                .await?;
+            sjgl_core::entities::sync_base_snapshots::Entity::delete_by_id((
+                ctx.organization_id,
+                m.id,
+            ))
+            .exec(txn)
+            .await?;
+            note_entity_refs::ActiveModel {
+                id: Set(ctx.entity_id),
+                organization_id: Set(ctx.organization_id),
+                note_id: Set(note_id),
+                anchor_id: Set(anchor_id),
+                entity_type: Set(target_type),
+                entity_id: Set(target_id),
+                line_hash: Set(line_hash),
+                created_at: Set(preserved_created_at),
+                updated_at: Set(Some(now)),
+                deleted_at: Set(None),
+                sync_seq: Set(ctx.new_seq),
+            }
+            .insert(txn)
+            .await?;
+        }
+        Some(m) => {
+            let mut am: note_entity_refs::ActiveModel = m.into();
+            am = am.reset_all();
+            am.note_id = Set(note_id);
+            am.anchor_id = Set(anchor_id);
+            am.entity_type = Set(target_type);
+            am.entity_id = Set(target_id);
+            if p.get("line_hash").is_some() {
+                am.line_hash = Set(line_hash);
+            }
+            am.updated_at = Set(Some(now));
+            am.deleted_at = Set(None);
+            am.sync_seq = Set(ctx.new_seq);
+            am.update(txn).await?;
+        }
+        None => {
+            note_entity_refs::ActiveModel {
+                id: Set(ctx.entity_id),
+                organization_id: Set(ctx.organization_id),
+                note_id: Set(note_id),
+                anchor_id: Set(anchor_id),
+                entity_type: Set(target_type),
+                entity_id: Set(target_id),
+                line_hash: Set(line_hash),
+                created_at: Set(Some(now)),
+                updated_at: Set(Some(now)),
+                deleted_at: Set(None),
+                sync_seq: Set(ctx.new_seq),
+            }
+            .insert(txn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn apply_ai_provider(
+    txn: &DatabaseTransaction,
+    ctx: &ApplyContext<'_>,
+    now: NaiveDateTime,
+    deleted_at: Option<NaiveDateTime>,
+) -> SjglResult<()> {
+    let existing = ai_providers::Entity::find_by_id(ctx.entity_id)
+        .filter(ai_providers::Column::OrganizationId.eq(ctx.organization_id))
+        .one(txn)
+        .await?;
+    let p = ctx.payload;
+
+    if ctx.op == SyncOp::Delete {
+        if let Some(m) = existing {
+            let mut am: ai_providers::ActiveModel = m.into();
+            am = am.reset_all();
+            am.api_key_encrypted = Set(None);
+            am.api_key_hint = Set(None);
+            am.enabled = Set(false);
+            am.deleted_at = Set(deleted_at);
+            am.updated_at = Set(Some(now));
+            am.sync_seq = Set(ctx.new_seq);
+            am.sync_version = Set(ctx.new_version);
+            am.last_modified_by = Set(ctx.actor_user_id);
+            am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+            am.update(txn).await?;
+        }
+        return Ok(());
+    }
+
+    if let Some(base_url) = opt_str(p, "base_url")
+        && !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+    {
+        return Err(SjglError::BadRequest(
+            "ai_provider base_url must start with http:// or https://".into(),
+        ));
+    }
+
+    // 安全红线：同步层永不读取或覆写本机加密密钥 api_key_encrypted。
+    match existing {
+        Some(m) => {
+            let has_local_key = m.api_key_encrypted.is_some();
+            let mut am: ai_providers::ActiveModel = m.into();
+            am = am.reset_all();
+            if let Some(name) = opt_str(p, "name") {
+                am.name = Set(name);
+            }
+            if let Some(base_url) = opt_str(p, "base_url") {
+                am.base_url = Set(base_url);
+            }
+            if let Some(model) = opt_str(p, "model") {
+                am.model = Set(model);
+            }
+            if !has_local_key && p.get("api_key_hint").is_some() {
+                am.api_key_hint = Set(opt_str(p, "api_key_hint"));
+            }
+            if let Some(enabled) = opt_bool(p, "enabled") {
+                am.enabled = Set(enabled);
+            }
+            am.updated_at = Set(Some(now));
+            am.deleted_at = Set(None);
+            am.sync_seq = Set(ctx.new_seq);
+            am.sync_version = Set(ctx.new_version);
+            am.last_modified_by = Set(ctx.actor_user_id);
+            am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+            am.update(txn).await?;
+        }
+        None => {
+            let name = opt_str(p, "name").unwrap_or_else(|| "Provider".into());
+            let base_url = opt_str(p, "base_url")
+                .ok_or_else(|| SjglError::BadRequest("ai_provider missing base_url".into()))?;
+            let model = opt_str(p, "model")
+                .ok_or_else(|| SjglError::BadRequest("ai_provider missing model".into()))?;
+            ai_providers::ActiveModel {
+                id: Set(ctx.entity_id),
+                organization_id: Set(Some(ctx.organization_id)),
+                name: Set(name),
+                base_url: Set(base_url),
+                model: Set(model),
+                api_key_encrypted: Set(None),
+                api_key_hint: Set(opt_str(p, "api_key_hint")),
+                enabled: Set(opt_bool(p, "enabled").unwrap_or(true)),
+                created_at: Set(Some(now)),
+                updated_at: Set(Some(now)),
+                sync_seq: Set(ctx.new_seq),
+                sync_version: Set(ctx.new_version),
+                deleted_at: Set(None),
+                last_modified_by: Set(ctx.actor_user_id),
+                last_device_id: Set(Some(ctx.device_id.to_owned())),
+            }
+            .insert(txn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn apply_ai_pending_action(
+    txn: &DatabaseTransaction,
+    ctx: &ApplyContext<'_>,
+    now: NaiveDateTime,
+    deleted_at: Option<NaiveDateTime>,
+) -> SjglResult<()> {
+    let existing = ai_pending_actions::Entity::find_by_id(ctx.entity_id)
+        .filter(ai_pending_actions::Column::OrganizationId.eq(ctx.organization_id))
+        .one(txn)
+        .await?;
+    let p = ctx.payload;
+
+    if ctx.op == SyncOp::Delete {
+        if let Some(m) = existing {
+            let mut am: ai_pending_actions::ActiveModel = m.into();
+            am = am.reset_all();
+            am.deleted_at = Set(deleted_at);
+            am.updated_at = Set(Some(now));
+            am.sync_seq = Set(ctx.new_seq);
+            am.sync_version = Set(ctx.new_version);
+            am.last_modified_by = Set(ctx.actor_user_id);
+            am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+            am.update(txn).await?;
+        }
+        return Ok(());
+    }
+
+    if let Some(status) = opt_str(p, "status")
+        && !matches!(
+            status.as_str(),
+            "pending" | "executing" | "applied" | "rejected" | "expired"
+        )
+    {
+        return Err(SjglError::BadRequest(format!(
+            "ai_pending_action invalid status: {status}"
+        )));
+    }
+
+    match existing {
+        Some(m) => {
+            let mut am: ai_pending_actions::ActiveModel = m.into();
+            am = am.reset_all();
+            if let Some(tool_name) = opt_str(p, "tool_name") {
+                am.tool_name = Set(tool_name);
+            }
+            if let Some(args) = p.get("args_json") {
+                am.args_json = Set(args.clone());
+            }
+            if let Some(prev) = p.get("preview_diff_json") {
+                am.preview_diff_json = Set(prev.clone());
+            }
+            if let Some(status) = opt_str(p, "status") {
+                am.status = Set(status);
+            }
+            am.updated_at = Set(Some(now));
+            am.deleted_at = Set(None);
+            am.sync_seq = Set(ctx.new_seq);
+            am.sync_version = Set(ctx.new_version);
+            am.last_modified_by = Set(ctx.actor_user_id);
+            am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+            am.update(txn).await?;
+        }
+        None => {
+            let session_id = opt_uuid(p, "session_id")
+                .ok_or_else(|| SjglError::BadRequest("ai_pending_action missing session_id".into()))?;
+            let tool_name = opt_str(p, "tool_name")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| SjglError::BadRequest("ai_pending_action missing tool_name".into()))?;
+            let status = opt_str(p, "status").unwrap_or_else(|| "pending".into());
+            ai_pending_actions::ActiveModel {
+                id: Set(ctx.entity_id),
+                organization_id: Set(ctx.organization_id),
+                session_id: Set(session_id),
+                tool_name: Set(tool_name),
+                args_json: Set(p.get("args_json").cloned().unwrap_or(Value::Object(Default::default()))),
+                preview_diff_json: Set(p
+                    .get("preview_diff_json")
+                    .cloned()
+                    .unwrap_or(Value::Object(Default::default()))),
+                status: Set(status),
+                created_at: Set(Some(now)),
+                updated_at: Set(Some(now)),
+                sync_seq: Set(ctx.new_seq),
+                sync_version: Set(ctx.new_version),
+                deleted_at: Set(None),
+                last_modified_by: Set(ctx.actor_user_id),
+                last_device_id: Set(Some(ctx.device_id.to_owned())),
+            }
+            .insert(txn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sjgl_core::backend::SjglBackend;
+
+    #[tokio::test]
+    async fn entity_type_registry_has_zero_drift() {
+        assert_eq!(EntityType::ALL.len(), 21);
+        let backend = SjglBackend::connect_memory().await.unwrap();
+        let (_, org) = backend
+            .bootstrap_local_user("Owner", "reg-drift@example.com", "pw123456")
+            .await
+            .unwrap();
+        let applier = CoreEntityApplier::client();
+
+        for &et in EntityType::ALL {
+            let s = et.as_str();
+            assert_eq!(EntityType::from_str_opt(s), Some(et), "roundtrip {s}");
+            assert_eq!(
+                is_valid_sync_entity(s),
+                et.is_synced(),
+                "is_valid_sync_entity drift for {s}"
+            );
+
+            let txn = backend.db().begin().await.unwrap();
+            let payload = serde_json::json!({});
+            let res = applier
+                .apply(
+                    &txn,
+                    ApplyContext {
+                        organization_id: org.id,
+                        entity_type: s,
+                        entity_id: uuid::Uuid::new_v4(),
+                        op: SyncOp::Delete,
+                        payload: &payload,
+                        new_version: 1,
+                        new_seq: 1,
+                        device_id: "test-dev",
+                        actor_user_id: None,
+                    },
+                )
+                .await;
+            let _ = txn.rollback().await;
+            if et.is_synced() {
+                assert!(
+                    res.is_ok(),
+                    "synced EntityType::{et:?} ({s}) must be handled by apply_entity, got {res:?}"
+                );
+            } else {
+                assert!(
+                    res.is_err(),
+                    "non-synced EntityType::{et:?} ({s}) must be rejected by apply_entity"
+                );
+            }
+        }
+        assert!(!is_valid_sync_entity("organization"));
+        assert!(!is_valid_sync_entity("member"));
+        assert!(is_valid_sync_entity("note_entity_ref"));
+        assert!(is_valid_sync_entity("ai_provider"));
+        assert!(is_valid_sync_entity("ai_pending_action"));
+    }
+
+    #[tokio::test]
+    async fn ai_provider_and_pending_action_sync_roundtrip() {
+        let backend = SjglBackend::connect_memory().await.unwrap();
+        let (user, org) = backend
+            .bootstrap_local_user("Owner", "ai-sync@example.com", "pw123456")
+            .await
+            .unwrap();
+        let applier = CoreEntityApplier::client();
+        let pid = uuid::Uuid::new_v4();
+        let now = Utc::now().naive_utc();
+
+        // 预置本机加密密钥的提供商
+        ai_providers::ActiveModel {
+            id: Set(pid),
+            organization_id: Set(Some(org.id)),
+            name: Set("Old".into()),
+            base_url: Set("https://old.example.com/v1".into()),
+            model: Set("gpt-old".into()),
+            api_key_encrypted: Set(Some("ENC-LOCAL-SECRET".into())),
+            api_key_hint: Set(Some("sk-…1234".into())),
+            enabled: Set(true),
+            created_at: Set(Some(now)),
+            updated_at: Set(Some(now)),
+            sync_seq: Set(1),
+            sync_version: Set(1),
+            deleted_at: Set(None),
+            last_modified_by: Set(Some(user.id)),
+            last_device_id: Set(Some("dev-a".into())),
+        }
+        .insert(backend.db())
+        .await
+        .unwrap();
+
+        // 1. 远端更新元数据不得覆盖本机密文或 hint
+        let upsert_payload = serde_json::json!({
+            "name": "NewName",
+            "base_url": "https://new.example.com/v1",
+            "model": "gpt-new",
+            "api_key_encrypted": "ATTACKER-OVERRIDE",
+            "api_key_hint": "sk-…evil",
+            "enabled": false,
+        });
+        let txn = backend.db().begin().await.unwrap();
+        applier
+            .apply(
+                &txn,
+                ApplyContext {
+                    organization_id: org.id,
+                    entity_type: "ai_provider",
+                    entity_id: pid,
+                    op: SyncOp::Upsert,
+                    payload: &upsert_payload,
+                    new_version: 2,
+                    new_seq: 10,
+                    device_id: "dev-b",
+                    actor_user_id: Some(user.id),
+                },
+            )
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        let p_after = ai_providers::Entity::find_by_id(pid)
+            .one(backend.db())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p_after.name, "NewName");
+        assert_eq!(p_after.model, "gpt-new");
+        assert!(!p_after.enabled);
+        assert_eq!(p_after.api_key_encrypted.as_deref(), Some("ENC-LOCAL-SECRET"));
+        assert_eq!(p_after.api_key_hint.as_deref(), Some("sk-…1234"));
+
+        // 2. 删除墓碑须清空本机密文和 hint
+        let del_payload = serde_json::json!({ "deleted": true });
+        let txn = backend.db().begin().await.unwrap();
+        applier
+            .apply(
+                &txn,
+                ApplyContext {
+                    organization_id: org.id,
+                    entity_type: "ai_provider",
+                    entity_id: pid,
+                    op: SyncOp::Delete,
+                    payload: &del_payload,
+                    new_version: 3,
+                    new_seq: 11,
+                    device_id: "dev-b",
+                    actor_user_id: Some(user.id),
+                },
+            )
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        let p_del = ai_providers::Entity::find_by_id(pid)
+            .one(backend.db())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(p_del.deleted_at.is_some());
+        assert_eq!(p_del.api_key_encrypted, None);
+        assert_eq!(p_del.api_key_hint, None);
+
+        // 3. ai_pending_action 正常物化 & 非法 status 拒绝
+        let aid = uuid::Uuid::new_v4();
+        let sid = uuid::Uuid::new_v4();
+        let action_payload = serde_json::json!({
+            "session_id": sid,
+            "tool_name": "delete_task",
+            "args_json": { "id": "x" },
+            "preview_diff_json": { "summary": "delete" },
+            "status": "pending",
+        });
+        let txn = backend.db().begin().await.unwrap();
+        applier
+            .apply(
+                &txn,
+                ApplyContext {
+                    organization_id: org.id,
+                    entity_type: "ai_pending_action",
+                    entity_id: aid,
+                    op: SyncOp::Upsert,
+                    payload: &action_payload,
+                    new_version: 1,
+                    new_seq: 12,
+                    device_id: "dev-b",
+                    actor_user_id: Some(user.id),
+                },
+            )
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let act = ai_pending_actions::Entity::find_by_id(aid)
+            .one(backend.db())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(act.status, "pending");
+
+        let bad_payload = serde_json::json!({
+            "session_id": sid,
+            "tool_name": "delete_task",
+            "status": "bogus_status",
+        });
+        let txn = backend.db().begin().await.unwrap();
+        let bad_res = applier
+            .apply(
+                &txn,
+                ApplyContext {
+                    organization_id: org.id,
+                    entity_type: "ai_pending_action",
+                    entity_id: aid,
+                    op: SyncOp::Upsert,
+                    payload: &bad_payload,
+                    new_version: 2,
+                    new_seq: 13,
+                    device_id: "dev-b",
+                    actor_user_id: Some(user.id),
+                },
+            )
+            .await;
+        let _ = txn.rollback().await;
+        assert!(matches!(bad_res, Err(SjglError::BadRequest(_))));
+    }
 }

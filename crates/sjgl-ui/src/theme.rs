@@ -273,3 +273,68 @@ pub fn risk_tone(risk: sjgl_core::RiskLevel) -> (Tone, &'static str) {
         sjgl_core::RiskLevel::WriteHigh => (Tone::Danger, "高风险写入"),
     }
 }
+
+/// 时间块精选色板单项（浅/深双主题均衡可读）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorSwatch {
+    pub name: &'static str,
+    pub rgb: u32,
+}
+
+/// 12 色精选时间块调色板。
+pub const TIMELINE_COLOR_PALETTE: &[ColorSwatch] = &[
+    ColorSwatch { name: "经典蓝", rgb: 0x3B63D6 },
+    ColorSwatch { name: "天空蓝", rgb: 0x0284C7 },
+    ColorSwatch { name: "翡翠青", rgb: 0x0D9488 },
+    ColorSwatch { name: "森林绿", rgb: 0x16A34A },
+    ColorSwatch { name: "青柠绿", rgb: 0x65A30D },
+    ColorSwatch { name: "琥珀黄", rgb: 0xD97706 },
+    ColorSwatch { name: "活力橙", rgb: 0xEA580C },
+    ColorSwatch { name: "珊瑚红", rgb: 0xE11D48 },
+    ColorSwatch { name: "玫瑰粉", rgb: 0xDB2777 },
+    ColorSwatch { name: "星云紫", rgb: 0x7C3AED },
+    ColorSwatch { name: "靛蓝紫", rgb: 0x4F46E5 },
+    ColorSwatch { name: "石板灰", rgb: 0x64748B },
+];
+
+pub use sjgl_core::timeline_colors::{format_hex_rgb, parse_hex_rgb};
+
+fn rgb_luma(rgb: u32) -> f32 {
+    let r = ((rgb >> 16) & 0xFF) as f32;
+    let g = ((rgb >> 8) & 0xFF) as f32;
+    let b = (rgb & 0xFF) as f32;
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let k = t.clamp(0.0, 1.0);
+    let mix = |ca: u32, cb: u32| -> u32 {
+        (ca as f32 * (1.0 - k) + cb as f32 * k).round().clamp(0.0, 255.0) as u32
+    };
+    let r = mix((a >> 16) & 0xFF, (b >> 16) & 0xFF);
+    let g = mix((a >> 8) & 0xFF, (b >> 8) & 0xFF);
+    let bl = mix(a & 0xFF, b & 0xFF);
+    (r << 16) | (g << 8) | bl
+}
+
+/// 基于 BT.601 亮度自动选择前景对比色（浅底深字，深底白字）。
+pub fn contrast_text_on(rgb: u32) -> Color {
+    if rgb_luma(rgb) > 175.0 {
+        Color::hex(0x141A26)
+    } else {
+        Color::hex(0xFFFFFF)
+    }
+}
+
+/// 调整标签色在深/浅底卡片上的文字可读性。
+pub fn legible_tag_color(rgb: u32, dark: bool) -> Color {
+    let luma = rgb_luma(rgb);
+    let adj = if dark && luma < 110.0 {
+        blend_rgb(rgb, 0xFFFFFF, 0.42)
+    } else if !dark && luma > 170.0 {
+        blend_rgb(rgb, 0x141A26, 0.35)
+    } else {
+        rgb & 0x00FF_FFFF
+    };
+    Color::hex(adj)
+}

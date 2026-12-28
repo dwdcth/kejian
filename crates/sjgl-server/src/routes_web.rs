@@ -282,6 +282,15 @@ async fn render_tab_inner(
             let dual = SjglBackend::new(state.db.clone(), &state.device_id)
                 .aggregate_dual(org_id, &filter, None, None, &ctx.user.timezone, week_start, false)
                 .await?;
+            let color_prefs = settings::Entity::find()
+                .filter(settings::Column::Key.eq(sjgl_core::timeline_colors::TIMELINE_COLOR_PREFS_KEY))
+                .filter(settings::Column::Scope.eq("synced"))
+                .filter(settings::Column::OrganizationId.eq(org_id))
+                .filter(settings::Column::DeletedAt.is_null())
+                .one(&state.db)
+                .await?
+                .and_then(|r| serde_json::from_value(r.value_json).ok())
+                .unwrap_or_default();
             Ok(views::timeline::render(
                 ctx,
                 &views::timeline::TimelineData {
@@ -290,6 +299,7 @@ async fn render_tab_inner(
                     tasks: tasks_list,
                     fixed,
                     projects: projects_list,
+                    color_prefs,
                     today_cumulative_secs: dual.task_cumulative_seconds,
                     today_wall_secs: dual.wall_clock_seconds,
                 },
@@ -572,6 +582,7 @@ async fn render_tab_inner(
             let providers = ai_bridge::list_providers(&state.db, org_id, ctx.user.id).await?;
             let allow_row = settings::Entity::find()
                 .filter(settings::Column::Key.eq(ALLOWLIST_SETTING_KEY))
+                .filter(settings::Column::Scope.eq("synced"))
                 .filter(settings::Column::OrganizationId.eq(org_id))
                 .filter(settings::Column::DeletedAt.is_null())
                 .one(&state.db)
@@ -1496,6 +1507,7 @@ async fn web_ai_chat(
     let (_, org) = active_org_for_user(&state.db, &auth.user).await?;
     let allow_row = settings::Entity::find()
         .filter(settings::Column::Key.eq(ALLOWLIST_SETTING_KEY))
+        .filter(settings::Column::Scope.eq("synced"))
         .filter(settings::Column::OrganizationId.eq(org.id))
         .filter(settings::Column::DeletedAt.is_null())
         .one(&state.db)
@@ -1900,8 +1912,8 @@ async fn web_settings_allowlist(
     let now = Utc::now().naive_utc();
     let existing = settings::Entity::find()
         .filter(settings::Column::Key.eq(ALLOWLIST_SETTING_KEY))
+        .filter(settings::Column::Scope.eq("synced"))
         .filter(settings::Column::OrganizationId.eq(org.id))
-        .filter(settings::Column::DeletedAt.is_null())
         .one(&state.db)
         .await?;
     match existing {
@@ -1910,11 +1922,18 @@ async fn web_settings_allowlist(
             am = am.reset_all();
             am.value_json = Set(val);
             am.updated_at = Set(Some(now));
+            am.deleted_at = Set(None);
+            am.sync_seq = Set(0);
+            am.last_modified_by = Set(Some(auth.user.id));
+            am.last_device_id = Set(Some(state.device_id.clone()));
             am.update(&state.db).await?;
         }
         None => {
             settings::ActiveModel {
-                id: Set(Uuid::new_v4()),
+                id: Set(sjgl_core::timeline_colors::synced_setting_id(
+                    org.id,
+                    ALLOWLIST_SETTING_KEY,
+                )),
                 key: Set(ALLOWLIST_SETTING_KEY.into()),
                 scope: Set("synced".into()),
                 organization_id: Set(Some(org.id)),

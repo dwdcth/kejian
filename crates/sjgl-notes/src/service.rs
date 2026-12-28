@@ -636,11 +636,12 @@ impl NotesService {
                 am.line_hash = Set(Some(row.line_hash.clone()));
                 am.updated_at = Set(now);
                 am.deleted_at = Set(None); // 复活
+                am.sync_seq = Set(0);
                 am.update(db).await?;
             }
             None => {
                 note_entity_refs::ActiveModel {
-                    id: Set(Uuid::new_v4()),
+                    id: Set(sjgl_core::note_entity_ref_id(org, &row.anchor.0)),
                     organization_id: Set(org),
                     note_id: Set(row.note_id),
                     anchor_id: Set(row.anchor.0.clone()),
@@ -661,11 +662,17 @@ impl NotesService {
 
     async fn soft_delete_ref<C: ConnectionTrait>(db: &C, org: Id, anchor: &AnchorId) -> SjglResult<()> {
         use sea_orm::sea_query::Expr;
+        let now = now_naive();
         note_entity_refs::Entity::update_many()
             .col_expr(
                 note_entity_refs::Column::DeletedAt,
-                Expr::value(Some(now_naive())),
+                Expr::value(Some(now)),
             )
+            .col_expr(
+                note_entity_refs::Column::UpdatedAt,
+                Expr::value(Some(now)),
+            )
+            .col_expr(note_entity_refs::Column::SyncSeq, Expr::value(0i64))
             .filter(note_entity_refs::Column::OrganizationId.eq(org))
             .filter(note_entity_refs::Column::AnchorId.eq(anchor.0.clone()))
             .filter(note_entity_refs::Column::DeletedAt.is_null())

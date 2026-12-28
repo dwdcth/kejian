@@ -1179,7 +1179,9 @@ impl RichEditorSession {
     /// 插入 Notion 风格内联数据库（默认含表格与看板双视图及实时公式列）。
     pub fn insert_database(&mut self, title: &str, start_kanban: bool) -> BlockId {
         let base = crate::database::default_notion_db(title, start_kanban);
-        let xml = crate::database::serialize_inline_db(&base);
+        let Ok(xml) = crate::database::serialize_inline_db(&base) else {
+            return self.current_block_id();
+        };
         let blk = Block::new(
             BlockKind::Raw {
                 tag: crate::database::INLINE_DB_TAG.into(),
@@ -1215,7 +1217,9 @@ impl RichEditorSession {
     }
 
     pub fn update_inline_db(&mut self, block_id: BlockId, base: &crate::database::Base) -> bool {
-        let xml = crate::database::serialize_inline_db(base);
+        let Ok(xml) = crate::database::serialize_inline_db(base) else {
+            return false;
+        };
         let Some(blk) = self.core.block_mut(block_id) else {
             return false;
         };

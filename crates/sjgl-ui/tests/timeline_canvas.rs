@@ -9,8 +9,14 @@ use cpui::{App, Context, Frame, Offscreen, Rect, Sizing, Theme, Ui};
 use sjgl_core::Id;
 use sjgl_ui::app::SjglApp;
 use sjgl_ui::bus::{AppMsg, UiBus, WorkerCmd};
-use sjgl_ui::state::{BlockKind, Tab, TimelineBlock, TimelineRange};
-use sjgl_ui::theme::build_theme;
+use sjgl_ui::state::{
+    resolve_block_color, resolve_block_color_source, resolve_block_stripes, BlockKind, ColorSource,
+    Tab, TimelineBlock, TimelineColorPrefs, TimelineColorPriority, TimelineColorTab, TimelineRange,
+};
+use sjgl_ui::theme::{
+    build_theme, contrast_text_on, format_hex_rgb, legible_tag_color, parse_hex_rgb,
+    TIMELINE_COLOR_PALETTE,
+};
 use sjgl_ui::timeline_canvas::{
     aggregate_overview_items, extract_inline_tags, find_gap_around, format_duration_hm,
     parse_duration_input, snap_minute, TimelineCanvasAction, TimelineCanvasState,
@@ -34,6 +40,7 @@ fn make_block(id: u128, date: NaiveDate, s: i32, e: i32, title: &str, running: b
         lane: 0,
         lane_count: 1,
         color: 0x3B63D6,
+        color_override: None,
         running,
         pinned: false,
     }
@@ -352,7 +359,21 @@ fn offscreen_renders_week_and_time_record_modal_light_and_dark() {
             write_png(target.snapshot(), &d.join(format!("01_timeline_week_{mode}.png")));
         }
 
-        // Day view + New Record Modal
+        // Day view with custom tag colors, multi-tag stripes & single entry override
+        let mut app_d = SjglApp::for_demo(Tab::Timeline, dark);
+        let override_id = Id::from_u128(0x6002);
+        app_d.set_entry_color_override(override_id, Some(0xEA580C));
+        let mut target_d = Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx_d = Context::new(build_theme(dark, app_d.settings.accent_seed, false));
+        ctx_d.frame(&mut target_d, &mut app_d);
+        ctx_d.frame(&mut target_d, &mut app_d);
+        let uniq_d: HashSet<u32> = target_d.snapshot().pixels.iter().copied().collect();
+        assert!(uniq_d.len() > 20);
+        if let Some(ref d) = out_dir {
+            write_png(target_d.snapshot(), &d.join(format!("01_timeline_day_colors_{mode}.png")));
+        }
+
+        // Day view + New Record Modal (with color swatches & hex picker)
         let mut app_m = SjglApp::for_demo(Tab::Timeline, dark);
         let today = chrono::Local::now().date_naive();
         app_m.open_create_time_record_modal(today, 17 * 60 + 33, 18 * 60 + 2, false);
@@ -368,7 +389,81 @@ fn offscreen_renders_week_and_time_record_modal_light_and_dark() {
         if let Some(ref d) = out_dir {
             write_png(target_m.snapshot(), &d.join(format!("01_timeline_modal_{mode}.png")));
         }
+
+        // Day view + Timeline Colors Manager Modal
+        let mut app_c = SjglApp::for_demo(Tab::Timeline, dark);
+        app_c.open_timeline_colors_modal(TimelineColorTab::Tags, Some("评审".into()));
+        let mut target_c = Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx_c = Context::new(build_theme(dark, app_c.settings.accent_seed, false));
+        ctx_c.frame(&mut target_c, &mut app_c);
+        std::thread::sleep(Duration::from_millis(350));
+        ctx_c.frame(&mut target_c, &mut app_c);
+        ctx_c.frame(&mut target_c, &mut app_c);
+        let uniq_c: HashSet<u32> = target_c.snapshot().pixels.iter().copied().collect();
+        assert!(uniq_c.len() > 20);
+        if let Some(ref d) = out_dir {
+            write_png(target_c.snapshot(), &d.join(format!("01_timeline_colors_modal_{mode}.png")));
+        }
     }
+}
+
+#[test]
+fn timeline_color_resolution_palette_hex_and_stripes() {
+    assert_eq!(TIMELINE_COLOR_PALETTE.len(), 12);
+    assert_eq!(parse_hex_rgb("#3B63D6"), Some(0x3B63D6));
+    assert_eq!(parse_hex_rgb("3b63d6"), Some(0x3B63D6));
+    assert_eq!(parse_hex_rgb("#f0a"), Some(0xFF00AA));
+    assert_eq!(parse_hex_rgb("xyz"), None);
+    assert_eq!(parse_hex_rgb("#12345"), None);
+    assert_eq!(format_hex_rgb(0x0D9488), "#0D9488");
+
+    assert_eq!(contrast_text_on(0xFACC15), cpui::Color::hex(0x141A26));
+    assert_eq!(contrast_text_on(0x3B63D6), cpui::Color::hex(0xFFFFFF));
+    assert_ne!(legible_tag_color(0x111827, true), cpui::Color::hex(0x111827));
+    assert_ne!(legible_tag_color(0xFDE047, false), cpui::Color::hex(0xFDE047));
+
+    let tags = vec!["评审".to_string(), "同步".to_string()];
+    let mut prefs = TimelineColorPrefs::default();
+    prefs.set_tag_color(" #评审 ", 0x7C3AED);
+    prefs.set_tag_color("同步", 0x0D9488);
+    prefs.unassigned_color = 0x0284C7;
+    prefs.planned_color = 0xEA580C;
+    prefs.fixed_color = 0x4F46E5;
+
+    // TagFirst: #tag > project > default
+    let (c1, s1) = resolve_block_color_source(&prefs, None, BlockKind::Actual, &tags, Some(0xE11D48));
+    assert_eq!(c1, 0x7C3AED);
+    assert_eq!(s1, ColorSource::Tag("评审".into()));
+    assert_eq!(
+        resolve_block_stripes(&prefs, None, BlockKind::Actual, &tags, c1),
+        vec![0x7C3AED, 0x0D9488]
+    );
+
+    // ProjectFirst: project > #tag > default
+    prefs.priority = TimelineColorPriority::ProjectFirst;
+    let (c2, s2) = resolve_block_color_source(&prefs, None, BlockKind::Actual, &tags, Some(0xE11D48));
+    assert_eq!(c2, 0xE11D48);
+    assert_eq!(s2, ColorSource::Project);
+    assert_eq!(
+        resolve_block_stripes(&prefs, None, BlockKind::Actual, &tags, c2),
+        vec![0xE11D48]
+    );
+
+    // Single entry override wins over everything and suppresses stripes
+    prefs.priority = TimelineColorPriority::TagFirst;
+    let (c3, s3) =
+        resolve_block_color_source(&prefs, Some(0x16A34A), BlockKind::Actual, &tags, Some(0xE11D48));
+    assert_eq!(c3, 0x16A34A);
+    assert_eq!(s3, ColorSource::EntryOverride);
+    assert_eq!(
+        resolve_block_stripes(&prefs, Some(0x16A34A), BlockKind::Actual, &tags, c3),
+        vec![0x16A34A]
+    );
+
+    // Block kind defaults when no override / tag / project
+    assert_eq!(resolve_block_color(&prefs, None, BlockKind::Actual, &[], None), 0x0284C7);
+    assert_eq!(resolve_block_color(&prefs, None, BlockKind::Planned, &[], None), 0xEA580C);
+    assert_eq!(resolve_block_color(&prefs, None, BlockKind::Fixed, &[], None), 0x4F46E5);
 }
 
 #[test]
@@ -409,6 +504,7 @@ fn worker_time_entry_crud_split_and_soft_delete_roundtrip() {
             task_id: None,
             start,
             end: Some(end),
+            color_override: None,
         })
         .expect("create");
     let snap1 = wait_snapshot(&rx_msg);
@@ -429,6 +525,7 @@ fn worker_time_entry_crud_split_and_soft_delete_roundtrip() {
             project_id: None,
             start: Some(start),
             end: Some(Some(new_end)),
+            color_override: None,
         })
         .expect("update");
     let snap2 = wait_snapshot(&rx_msg);
@@ -492,5 +589,254 @@ fn worker_time_entry_crud_split_and_soft_delete_roundtrip() {
             assert_eq!(row.sync_seq, 0, "deleted row must remain dirty for sync");
         }
         let _ = (Utc::now().hour(), Utc::now().minute());
+    });
+}
+
+#[test]
+fn worker_persists_timeline_color_prefs_and_project_color_roundtrip() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("tl_colors.sqlite");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    // Pre-insert a project directly so UpdateProjectColor can be tested
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    let wait_snapshot = |rx: &std::sync::mpsc::Receiver<AppMsg>| {
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < dl {
+            if let Ok(AppMsg::SnapshotLoaded(snap)) = rx.recv_timeout(Duration::from_millis(200)) {
+                return snap;
+            }
+        }
+        panic!("timed out waiting for SnapshotLoaded");
+    };
+
+    let (tx_msg, rx_msg) = std::sync::mpsc::channel();
+    let bus = UiBus::new(tx_msg, cpui::Waker::new(|| {}));
+    let (worker_tx, handle) = spawn_worker(bus);
+    worker_tx
+        .send(WorkerCmd::ConnectAndLoad {
+            database_url: db_url.clone(),
+            active_org_id: None,
+        })
+        .expect("connect");
+    let init = wait_snapshot(&rx_msg);
+    let org_id = init.active_org_id;
+
+    let project_id = rt.block_on(async {
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::Set;
+        let db = sjgl_core::backend::SjglBackend::connect(&db_url, "seed-proj")
+            .await
+            .expect("open");
+        let pid = uuid::Uuid::new_v4();
+        let now = Utc::now().naive_utc();
+        sjgl_core::entities::projects::ActiveModel {
+            id: Set(pid),
+            name: Set("配色项目".into()),
+            color: Set("#3B63D6".into()),
+            billable_rate: Set(None),
+            is_public: Set(true),
+            client_id: Set(None),
+            organization_id: Set(org_id),
+            is_billable: Set(true),
+            estimated_time: Set(None),
+            spent_time: Set(0),
+            archived_at: Set(None),
+            created_at: Set(Some(now)),
+            updated_at: Set(Some(now)),
+            sync_seq: Set(0),
+            sync_version: Set(1),
+            deleted_at: Set(None),
+            last_modified_by: Set(None),
+            last_device_id: Set(None),
+        }
+        .insert(db.db())
+        .await
+        .expect("insert proj");
+        pid
+    });
+
+    // Save custom TimelineColorPrefs
+    let mut prefs = TimelineColorPrefs::default();
+    prefs.priority = TimelineColorPriority::ProjectFirst;
+    prefs.set_tag_color("开发", 0x7C3AED);
+    prefs.unassigned_color = 0x0284C7;
+    prefs.planned_color = 0xEA580C;
+    prefs.fixed_color = 0x4F46E5;
+    worker_tx
+        .send(WorkerCmd::SaveTimelineColorPrefs(prefs))
+        .expect("save prefs");
+    let s1 = wait_snapshot(&rx_msg);
+    assert_eq!(s1.timeline_color_prefs.priority, TimelineColorPriority::ProjectFirst);
+    assert_eq!(s1.timeline_color_prefs.tag_color("开发"), Some(0x7C3AED));
+    assert_eq!(s1.timeline_color_prefs.fixed_color, 0x4F46E5);
+
+    // Update project color
+    worker_tx
+        .send(WorkerCmd::UpdateProjectColor {
+            project_id,
+            color_hex: "#0d9488".into(),
+        })
+        .expect("update proj color");
+    let s2 = wait_snapshot(&rx_msg);
+    assert_eq!(
+        s2.projects.iter().find(|p| p.id == project_id).map(|p| p.color),
+        Some(0x0D9488)
+    );
+
+    // Create entry with explicit color_override & verify Split preserves it
+    let start = Utc::now() - chrono::Duration::minutes(90);
+    let end = start + chrono::Duration::minutes(60);
+    worker_tx
+        .send(WorkerCmd::CreateTimeEntry {
+            title: "覆盖颜色测试 #开发".into(),
+            project_id: Some(project_id),
+            task_id: None,
+            start,
+            end: Some(end),
+            color_override: Some(0xE11D48),
+        })
+        .expect("create colored entry");
+    let s3 = wait_snapshot(&rx_msg);
+    let created = s3
+        .timeline_blocks
+        .iter()
+        .find(|b| b.title.contains("覆盖颜色测试"))
+        .expect("created colored block");
+    assert_eq!(created.color, 0xE11D48);
+    assert_eq!(created.color_override, Some(0xE11D48));
+
+    let orig_id = created.id;
+    let mid = start + chrono::Duration::minutes(30);
+    worker_tx
+        .send(WorkerCmd::SplitTimeEntry {
+            entry_id: orig_id,
+            split_at: mid,
+        })
+        .expect("split colored");
+    let s4 = wait_snapshot(&rx_msg);
+    let parts: Vec<_> = s4
+        .timeline_blocks
+        .iter()
+        .filter(|b| b.title == "覆盖颜色测试 #开发")
+        .collect();
+    assert_eq!(parts.len(), 2);
+    for p in &parts {
+        assert_eq!(p.color, 0xE11D48, "both split segments keep override color");
+        assert_eq!(p.color_override, Some(0xE11D48));
+    }
+
+    worker_tx.send(WorkerCmd::Shutdown).expect("shutdown");
+    drop(worker_tx);
+    handle.join().expect("join");
+
+    // Verify Plan B storage directly in SQLite:
+    // 1) time_entries.color holds "#E11D48" on both rows;
+    // 2) settings["timeline.color_prefs"] uses deterministic UUIDv5 and has NO entry_colors key.
+    rt.block_on(async {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let db = sjgl_core::backend::SjglBackend::connect(&db_url, "verify-planb")
+            .await
+            .expect("open verify");
+        let rows = sjgl_core::entities::time_entries::Entity::find()
+            .filter(sjgl_core::entities::time_entries::Column::OrganizationId.eq(org_id))
+            .all(db.db())
+            .await
+            .expect("query time_entries");
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.color.as_deref(), Some("#E11D48"));
+        }
+        let srow = sjgl_core::entities::settings::Entity::find()
+            .filter(
+                sjgl_core::entities::settings::Column::Key
+                    .eq(sjgl_core::timeline_colors::TIMELINE_COLOR_PREFS_KEY),
+            )
+            .filter(sjgl_core::entities::settings::Column::Scope.eq("synced"))
+            .filter(sjgl_core::entities::settings::Column::OrganizationId.eq(org_id))
+            .one(db.db())
+            .await
+            .expect("query setting")
+            .expect("setting exists");
+        assert_eq!(
+            srow.id,
+            sjgl_core::timeline_colors::synced_setting_id(
+                org_id,
+                sjgl_core::timeline_colors::TIMELINE_COLOR_PREFS_KEY
+            )
+        );
+        assert!(
+            srow.value_json.get("entry_colors").is_none(),
+            "slim settings JSON must not contain entry_colors: {}",
+            srow.value_json
+        );
+    });
+
+    // Reconnect a brand new worker and confirm full DB persistence + ClearAllTimeEntryColors
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let bus2 = UiBus::new(tx2, cpui::Waker::new(|| {}));
+    let (worker_tx2, handle2) = spawn_worker(bus2);
+    worker_tx2
+        .send(WorkerCmd::ConnectAndLoad {
+            database_url: db_url.clone(),
+            active_org_id: None,
+        })
+        .expect("reconnect");
+    let s5 = wait_snapshot(&rx2);
+    assert_eq!(s5.timeline_color_prefs.priority, TimelineColorPriority::ProjectFirst);
+    assert_eq!(s5.timeline_color_prefs.tag_color("开发"), Some(0x7C3AED));
+    assert_eq!(s5.timeline_color_prefs.unassigned_color, 0x0284C7);
+    assert_eq!(s5.timeline_color_prefs.planned_color, 0xEA580C);
+    assert_eq!(s5.timeline_color_prefs.fixed_color, 0x4F46E5);
+    assert_eq!(
+        s5.projects.iter().find(|p| p.id == project_id).map(|p| p.color),
+        Some(0x0D9488)
+    );
+    let reloaded_parts: Vec<_> = s5
+        .timeline_blocks
+        .iter()
+        .filter(|b| b.title == "覆盖颜色测试 #开发")
+        .collect();
+    assert_eq!(reloaded_parts.len(), 2);
+    for p in &reloaded_parts {
+        assert_eq!(p.color, 0xE11D48);
+        assert_eq!(p.color_override, Some(0xE11D48));
+    }
+
+    // Clear all entry color overrides -> blocks revert to ProjectFirst project color (0x0D9488)
+    worker_tx2
+        .send(WorkerCmd::ClearAllTimeEntryColors)
+        .expect("clear all overrides");
+    let s6 = wait_snapshot(&rx2);
+    let cleared_parts: Vec<_> = s6
+        .timeline_blocks
+        .iter()
+        .filter(|b| b.title == "覆盖颜色测试 #开发")
+        .collect();
+    assert_eq!(cleared_parts.len(), 2);
+    for p in &cleared_parts {
+        assert_eq!(p.color_override, None);
+        assert_eq!(p.color, 0x0D9488);
+    }
+
+    worker_tx2.send(WorkerCmd::Shutdown).expect("shutdown2");
+    drop(worker_tx2);
+    handle2.join().expect("join2");
+
+    rt.block_on(async {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let db = sjgl_core::backend::SjglBackend::connect(&db_url, "verify-cleared")
+            .await
+            .expect("open verify cleared");
+        let rows = sjgl_core::entities::time_entries::Entity::find()
+            .filter(sjgl_core::entities::time_entries::Column::OrganizationId.eq(org_id))
+            .all(db.db())
+            .await
+            .expect("query entries");
+        assert!(rows.iter().all(|r| r.color.is_none()));
     });
 }

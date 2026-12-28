@@ -632,6 +632,7 @@ mod tests {
             project_id: None,
             client_id: None,
             task_id: None,
+            color: None,
             sync_seq: 0,
             sync_version: 0,
             deleted_at: None,

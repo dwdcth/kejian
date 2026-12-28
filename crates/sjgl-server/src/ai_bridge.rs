@@ -156,6 +156,7 @@ pub async fn handle_mcp_json_rpc(state: &ServerState, user_id: Id, req_json: Val
     if org_id != Uuid::nil()
         && let Ok(Some(row)) = settings::Entity::find()
             .filter(settings::Column::Key.eq("ai.auto_allow_tools"))
+            .filter(settings::Column::Scope.eq("synced"))
             .filter(settings::Column::OrganizationId.eq(org_id))
             .filter(settings::Column::DeletedAt.is_null())
             .one(&state.db)

@@ -300,7 +300,7 @@ async fn process_one(
     //   private 时仅作者可改/可删——不信任 push 载荷里被抹掉的字段；
     // - 新建：payload 声明 `visibility == "private"` 时 `author_id` 必须
     //   等于 actor（缺失视为越权，宁拒不漏）。
-    if entity_type == "note" {
+    if entity_type == "note" || entity_type == "note_entity_ref" {
         match &state {
             Some(server) => {
                 let author = server

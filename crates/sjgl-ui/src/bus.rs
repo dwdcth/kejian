@@ -51,6 +51,7 @@ pub enum WorkerCmd {
         task_id: Option<Id>,
         start: chrono::DateTime<chrono::Utc>,
         end: Option<chrono::DateTime<chrono::Utc>>,
+        color_override: Option<u32>,
     },
     UpdateTimeEntry {
         entry_id: Id,
@@ -58,11 +59,18 @@ pub enum WorkerCmd {
         project_id: Option<Option<Id>>,
         start: Option<chrono::DateTime<chrono::Utc>>,
         end: Option<Option<chrono::DateTime<chrono::Utc>>>,
+        color_override: Option<Option<u32>>,
     },
     DeleteTimeEntry(Id),
     SplitTimeEntry {
         entry_id: Id,
         split_at: chrono::DateTime<chrono::Utc>,
+    },
+    SaveTimelineColorPrefs(crate::state::TimelineColorPrefs),
+    ClearAllTimeEntryColors,
+    UpdateProjectColor {
+        project_id: Id,
+        color_hex: String,
     },
     CreateTask {
         title: String,

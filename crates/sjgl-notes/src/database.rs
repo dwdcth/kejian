@@ -69,9 +69,15 @@ fn rehydrate_ids(base: &mut Base) {
 }
 
 /// 将 `Base` 序列化为可无损写入 DocxXML 的 `<sjgl-db>...</sjgl-db>` 元素。
-pub fn serialize_inline_db(base: &Base) -> String {
-    let json = serde_json::to_string(base).unwrap_or_else(|_| "{}".to_string());
-    format!("<{INLINE_DB_TAG}>{}</{INLINE_DB_TAG}>", xml_escape(&json))
+/// 序列化失败时显式返回错误，禁止回退 `{}` 导致整表丢失。
+pub fn serialize_inline_db(base: &Base) -> sjgl_core::SjglResult<String> {
+    let json = serde_json::to_string(base).map_err(|e| {
+        sjgl_core::SjglError::Internal(format!("serialize inline db failed: {e}"))
+    })?;
+    Ok(format!(
+        "<{INLINE_DB_TAG}>{}</{INLINE_DB_TAG}>",
+        xml_escape(&json)
+    ))
 }
 
 /// 从 `<sjgl-db>...</sjgl-db>` XML 片段解析并重算所有计算列。
@@ -610,4 +616,19 @@ pub fn db_plain_text(base: &Base) -> String {
         .map(|t| csv::plain_text(base, t))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serialize_inline_db_returns_ok_and_roundtrips() {
+        let base = default_notion_db("测试库", false);
+        let xml = serialize_inline_db(&base).expect("serialize inline db should return Ok");
+        assert!(xml.starts_with(&format!("<{INLINE_DB_TAG}>")));
+        let parsed = parse_inline_db(&xml).expect("parse inline db roundtrip");
+        assert_eq!(parsed.tables.len(), base.tables.len());
+        assert_eq!(parsed.tables[0].name, "测试库");
+    }
 }

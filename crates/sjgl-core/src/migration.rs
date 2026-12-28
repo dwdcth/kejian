@@ -110,6 +110,69 @@ mod tests {
         assert!(sql.to_lowercase().contains("unique"), "index: {sql}");
         assert!(sql.contains("anchor_id"), "index: {sql}");
     }
+
+    #[tokio::test]
+    async fn m0005_adds_nullable_color_column_preserving_existing_rows() {
+        let mut opts = sea_orm::ConnectOptions::new("sqlite::memory:");
+        opts.max_connections(1).sqlx_logging(false);
+        let db = sea_orm::Database::connect(opts).await.unwrap();
+        Migrator::up(&db, Some(4)).await.unwrap();
+
+        let org_id = uuid::Uuid::new_v4();
+        let user_id = uuid::Uuid::new_v4();
+        let member_id = uuid::Uuid::new_v4();
+        let entry_id = uuid::Uuid::new_v4();
+        db.execute_unprepared(&format!(
+            "INSERT INTO users (id, name, email, password, week_start, timezone, is_placeholder) VALUES ('{user_id}', 'Alice', 'alice@example.com', 'hash', 'monday', 'UTC', 0)"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO organizations (id, user_id, name, personal_team, currency, number_format, currency_format, date_format, interval_format, time_format) VALUES ('{org_id}', '{user_id}', 'LegacyOrg', 1, 'CNY', 'point-comma', 'symbol-before', 'Y-m-d', 'hours-minutes', '24h')"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO members (id, user_id, organization_id, role) VALUES ('{member_id}', '{user_id}', '{org_id}', 'owner')"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO time_entries (id, description, start, billable, type, tags, user_id, member_id, is_imported, organization_id) VALUES ('{entry_id}', 'legacy row', '2026-12-28 09:00:00', 1, 'work', '[]', '{user_id}', '{member_id}', 0, '{org_id}')"
+        ))
+        .await
+        .unwrap();
+
+        Migrator::up(&db, None).await.unwrap();
+
+        let row = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                format!("SELECT description, color FROM time_entries WHERE id = '{entry_id}'"),
+            ))
+            .await
+            .unwrap()
+            .expect("legacy entry preserved");
+        let desc: String = row.try_get("", "description").unwrap();
+        let col: Option<String> = row.try_get("", "color").unwrap();
+        assert_eq!(desc, "legacy row");
+        assert_eq!(col, None);
+
+        db.execute_unprepared(&format!(
+            "UPDATE time_entries SET color = '#E11D48' WHERE id = '{entry_id}'"
+        ))
+        .await
+        .unwrap();
+        let row2 = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                format!("SELECT color FROM time_entries WHERE id = '{entry_id}'"),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row2.try_get::<Option<String>>("", "color").unwrap().as_deref(), Some("#E11D48"));
+    }
 }
 
 #[async_trait::async_trait]
@@ -120,6 +183,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0002InfraAndReports),
             Box::new(M0003SyncColumnsAndExtensions),
             Box::new(M0004SjglExtensions),
+            Box::new(M0005TimeEntryColor),
         ]
     }
 }
@@ -2330,6 +2394,30 @@ impl MigrationTrait for M0004SjglExtensions {
         manager
             .drop_table(Table::drop().table(Settings::Table).to_owned())
             .await?;
+        Ok(())
+    }
+}
+
+pub struct M0005TimeEntryColor;
+
+impl MigrationName for M0005TimeEntryColor {
+    fn name(&self) -> &str {
+        "m0005_time_entry_color"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0005TimeEntryColor {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared("ALTER TABLE time_entries ADD COLUMN color text NULL")
+            .await?;
+        Ok(())
+    }
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        // 加列不可逆（SQLite 旧版无 DROP COLUMN），与 M0003 保持一致。
         Ok(())
     }
 }

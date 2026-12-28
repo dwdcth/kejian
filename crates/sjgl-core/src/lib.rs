@@ -44,14 +44,15 @@ pub mod scheduler;
 pub mod session;
 pub mod short_syntax;
 pub mod storage;
+pub mod timeline_colors;
 pub mod timer;
 pub mod twofactor;
 
 pub use contracts::{
-    AnchorId, ChangeRecord, ConflictPayload, ConflictRecord, DirectiveKind, EntityLineChange,
-    EntityLineUpdate, Id, Ms, NoteDirective, NoteDirectiveText, PendingAction, PullResponse,
-    PushOutcome, PushRequest, PushResult, Resolution, RiskLevel, SyncEvent, SyncOp, TimeRange,
-    Tool, ToolContext, Ts,
+    note_entity_ref_id, AnchorId, ChangeRecord, ConflictPayload, ConflictRecord, DirectiveKind,
+    EntityLineChange, EntityLineUpdate, Id, Ms, NoteDirective, NoteDirectiveText, PendingAction,
+    PullResponse, PushOutcome, PushRequest, PushResult, Resolution, RiskLevel, SyncEvent, SyncOp,
+    TimeRange, Tool, ToolContext, Ts,
 };
 pub use enums::{ConflictStatus, DepType, EntityType, NoteFormat, NoteVisibility, TaskStatus};
 pub use error::{SjglError, SjglResult};

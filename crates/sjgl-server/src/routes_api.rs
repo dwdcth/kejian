@@ -1256,6 +1256,7 @@ async fn projects_create(
         ..Default::default()
     };
     let proj = repos.project_insert(active).await?;
+    publish_org_dirty(&state, org_id).await;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "data": resources::project_json(&proj, true) })),
@@ -1295,7 +1296,9 @@ async fn projects_update(
         am.estimated_time = Set(body.estimated_time.map(i64::from));
     }
     am.updated_at = Set(Some(Utc::now().naive_utc()));
+    am.sync_seq = Set(0);
     let updated = am.update(&state.db).await?;
+    publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({ "data": resources::project_json(&updated, true) })))
 }
 
@@ -1313,6 +1316,7 @@ async fn projects_delete(
         return Err(ApiError::bad_request("project is still in use"));
     }
     repos.project_destroy(id).await?;
+    publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -1477,11 +1481,13 @@ async fn tasks_create(
         am = am.reset_all();
         am.due_at = Set(Some(due));
         let updated = am.update(&state.db).await?;
+        publish_org_dirty(&state, org_id).await;
         return Ok((
             StatusCode::CREATED,
             Json(json!({ "data": resources::task_json(&updated) })),
         ));
     }
+    publish_org_dirty(&state, org_id).await;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "data": resources::task_json(&created) })),
@@ -1541,6 +1547,7 @@ async fn tasks_quick_create(
     } else {
         created
     };
+    publish_org_dirty(&state, org_id).await;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "data": resources::task_json(&final_task), "parsed": parsed })),
@@ -1629,6 +1636,7 @@ async fn tasks_update(
         am.order_key = Set(Some(k));
     }
     am.updated_at = Set(Some(Utc::now().naive_utc()));
+    am.sync_seq = Set(0);
     let updated = am.update(&state.db).await?;
     let new_done = updated.status_enum() == TaskStatus::Done;
     if new_done != old_done {
@@ -1644,6 +1652,7 @@ async fn tasks_update(
         )
         .await;
     }
+    publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({ "data": resources::task_json(&updated) })))
 }
 
@@ -1673,7 +1682,9 @@ async fn task_update_schedule_block(
         am.schedule_pinned = Set(pinned);
     }
     am.updated_at = Set(Some(Utc::now().naive_utc()));
+    am.sync_seq = Set(0);
     let updated = am.update(&state.db).await?;
+    publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({ "data": resources::task_json(&updated) })))
 }
 
@@ -1691,7 +1702,9 @@ async fn tasks_delete(
     am = am.reset_all();
     am.deleted_at = Set(Some(Utc::now().naive_utc()));
     am.updated_at = Set(Some(Utc::now().naive_utc()));
+    am.sync_seq = Set(0);
     am.update(&state.db).await?;
+    publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -1759,8 +1772,14 @@ async fn time_entries_create(
         Some(e) => Some(parse_utc_fixed(e).ok_or_else(|| ApiError::bad_request("invalid end format"))?),
         None => None,
     };
+    let color_clean = body.color.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(c) = color_clean
+        && sjgl_core::timeline_colors::normalize_hex_color(c).is_none()
+    {
+        return Err(ApiError::bad_request("invalid color format, expected #RRGGBB"));
+    }
     let entry = SjglBackend::new(state.db.clone(), &state.device_id)
-        .create_time_entry(
+        .create_time_entry_with_color(
             org_id,
             auth.user.id,
             body.member_id,
@@ -1771,8 +1790,10 @@ async fn time_entries_create(
             body.tags.unwrap_or_default(),
             start,
             end,
+            color_clean,
         )
         .await?;
+    publish_org_dirty(&state, org_id).await;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "data": resources::time_entry_json(&entry) })),
@@ -1819,6 +1840,7 @@ async fn time_entries_start(
             body.tags,
         )
         .await?;
+    publish_org_dirty(&state, org_id).await;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "data": resources::time_entry_json(&entry) })),
@@ -1861,6 +1883,7 @@ async fn time_entries_stop(
         )
         .await;
     }
+    publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({ "data": resources::time_entry_json(&stopped) })))
 }
 
@@ -1882,6 +1905,9 @@ async fn time_entries_stop_all(
         if let Ok(s) = backend.stop_timer(org_id, e.id, Some(now)).await {
             stopped_ids.push(s.id);
         }
+    }
+    if !stopped_ids.is_empty() {
+        publish_org_dirty(&state, org_id).await;
     }
     Ok(Json(json!({ "stopped": stopped_ids })))
 }
@@ -1911,8 +1937,23 @@ async fn time_entries_update(
         Some(None) => Some(None),
         None => None,
     };
+    let color_patch: Option<Option<&str>> = match body.color.as_ref() {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(c)) => {
+            let trimmed = c.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                if sjgl_core::timeline_colors::normalize_hex_color(trimmed).is_none() {
+                    return Err(ApiError::bad_request("invalid color format, expected #RRGGBB"));
+                }
+                Some(Some(trimmed))
+            }
+        }
+    };
     let updated = SjglBackend::new(state.db.clone(), &state.device_id)
-        .update_time_entry(
+        .update_time_entry_with_color(
             org_id,
             id,
             body.member_id,
@@ -1924,8 +1965,10 @@ async fn time_entries_update(
             body.type_,
             body.description.flatten(),
             body.tags.flatten(),
+            color_patch,
         )
         .await?;
+    publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({ "data": resources::time_entry_json(&updated) })))
 }
 
@@ -1945,6 +1988,7 @@ async fn time_entries_delete(
     SjglBackend::new(state.db.clone(), &state.device_id)
         .delete_time_entry(org_id, id)
         .await?;
+    publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -2222,6 +2266,7 @@ async fn deps_create(
             body.lag_minutes,
         )
         .await?;
+    publish_org_dirty(&state, org_id).await;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "id": created.id, "dep_type": created.dep_type })),
@@ -2237,6 +2282,7 @@ async fn deps_delete(
     SjglBackend::new(state.db.clone(), &state.device_id)
         .remove_dependency(org_id, id)
         .await?;
+    publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -2687,6 +2733,7 @@ async fn notes_create(
         &auth.user.timezone,
     )
     .await?;
+    publish_org_dirty(&state, org_id).await;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "data": note_json(&final_note) })),
@@ -2776,6 +2823,7 @@ async fn notes_update(
     } else {
         svc.get_note(org_id, id).await?
     };
+    publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({ "data": note_json(&updated) })))
 }
 
@@ -2791,6 +2839,7 @@ async fn notes_delete(
         return Err(ApiError::forbidden("private note"));
     }
     svc.soft_delete_note(org_id, id).await?;
+    publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -3500,12 +3549,19 @@ async fn settings_update(
             am = am.reset_all();
             am.value_json = Set(body.value);
             am.updated_at = Set(Some(now));
+            am.sync_seq = Set(0);
             am.last_modified_by = Set(Some(auth.user.id));
+            am.last_device_id = Set(Some(state.device_id.clone()));
             am.update(&state.db).await?
         }
         None => {
+            let sid = if body.scope == "synced" {
+                sjgl_core::timeline_colors::synced_setting_id(org_id, key)
+            } else {
+                Uuid::new_v4()
+            };
             settings::ActiveModel {
-                id: Set(Uuid::new_v4()),
+                id: Set(sid),
                 key: Set(key.to_string()),
                 scope: Set(body.scope),
                 organization_id: Set(Some(org_id)),
@@ -3522,16 +3578,33 @@ async fn settings_update(
             .await?
         }
     };
+    let saved_scope = saved.scope.clone();
+    if saved_scope == "synced" {
+        publish_org_dirty(&state, org_id).await;
+    }
     let redacted = is_secret_setting_key(&saved.key);
     Ok(Json(json!({
         "data": {
             "id": saved.id,
             "key": saved.key,
-            "scope": saved.scope,
+            "scope": saved_scope,
             "redacted": redacted,
             "value": if redacted { json!("***REDACTED***") } else { saved.value_json },
         }
     })))
+}
+
+async fn publish_org_dirty(state: &ServerState, org_id: Uuid) {
+    if let Err(err) = sjgl_sync::applier::publish_dirty_server_entities(
+        &state.db,
+        Some(&state.bus),
+        org_id,
+        &state.device_id,
+    )
+    .await
+    {
+        tracing::warn!(org_id = %org_id, error = %err, "publish_dirty_server_entities failed");
+    }
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
