@@ -34,6 +34,7 @@ use sjgl_sync::engine::{ApplyContext, EntityApplier};
 use sjgl_sync::entities::{load_snapshot, upsert_snapshot};
 
 const MAX_SYNC_HTTP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NOTE_IMAGE_HTTP_BYTES: usize = 10 * 1024 * 1024;
 const MAX_PULL_PAGES: usize = 100;
 
 /// 远端配对结果。
@@ -53,8 +54,137 @@ pub struct SyncOutcomeSummary {
     pub merged: usize,
     pub conflicts: usize,
     pub pulled: usize,
+    pub images_uploaded: usize,
+    pub images_downloaded: usize,
     pub next_seq: i64,
     pub bound_org_id: Id,
+}
+
+fn build_raw_http_client() -> SjglResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| SjglError::Internal(format!("构造同步 HTTP 客户端失败：{e}")))
+}
+
+async fn upload_note_images(
+    client: &reqwest::Client,
+    remote_url: &str,
+    token: &str,
+    org_id: Id,
+    dirty_changes: &[ChangeRecord],
+    storage: &sjgl_core::storage::Storage,
+) -> SjglResult<usize> {
+    let mut seen = HashSet::new();
+    let mut uploaded = 0usize;
+    for ch in dirty_changes {
+        if ch.entity_type != "note" || ch.op != SyncOp::Upsert {
+            continue;
+        }
+        let Some(body) = ch.payload_json.get("body").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        for filename in sjgl_notes::image_store::extract_note_image_filenames(body, org_id) {
+            if !seen.insert(filename.clone()) {
+                continue;
+            }
+            let rel = format!("{org_id}/notes/{filename}");
+            if !storage.exists("local", &rel) {
+                tracing::warn!(%filename, "referenced local note image missing during sync push");
+                continue;
+            }
+            let bytes = storage
+                .get("local", &rel)
+                .map_err(SjglError::Internal)?;
+            let url = format!("{remote_url}/api/v1/organizations/{org_id}/notes/images/{filename}");
+            let mut req = client.put(&url).body(bytes);
+            if !token.is_empty() {
+                req = req.bearer_auth(token);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| SjglError::Internal(format!("上传笔记图片失败（{filename}）：{e}")))?;
+            if !resp.status().is_success() {
+                return Err(SjglError::Internal(format!(
+                    "上传笔记图片失败（{filename}）：HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+            uploaded += 1;
+        }
+    }
+    Ok(uploaded)
+}
+
+async fn download_missing_note_images(
+    db: &DatabaseConnection,
+    client: &reqwest::Client,
+    remote_url: &str,
+    token: &str,
+    org_id: Id,
+    user_id: Id,
+    storage: &sjgl_core::storage::Storage,
+) -> SjglResult<usize> {
+    let local_notes = notes::Entity::find()
+        .filter(notes::Column::OrganizationId.eq(org_id))
+        .filter(notes::Column::DeletedAt.is_null())
+        .all(db)
+        .await?;
+    let mut seen = HashSet::new();
+    let mut downloaded = 0usize;
+    for n in local_notes {
+        if n.format == "folder" || (n.visibility == "private" && n.author_id != user_id) {
+            continue;
+        }
+        for filename in sjgl_notes::image_store::extract_note_image_filenames(&n.body, org_id) {
+            if !seen.insert(filename.clone()) {
+                continue;
+            }
+            let rel = format!("{org_id}/notes/{filename}");
+            if storage.exists("local", &rel) {
+                continue;
+            }
+            let url = format!("{remote_url}/api/v1/organizations/{org_id}/notes/images/{filename}");
+            let mut req = client.get(&url);
+            if !token.is_empty() {
+                req = req.bearer_auth(token);
+            }
+            let mut resp = req
+                .send()
+                .await
+                .map_err(|e| SjglError::Internal(format!("下载笔记图片失败（{filename}）：{e}")))?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                tracing::warn!(%filename, "referenced remote note image not found during sync pull");
+                continue;
+            }
+            if !status.is_success() {
+                return Err(SjglError::Internal(format!(
+                    "下载笔记图片失败（{filename}）：HTTP {}",
+                    status.as_u16()
+                )));
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| SjglError::Internal(format!("读取笔记图片失败（{filename}）：{e}")))?
+            {
+                if bytes.len().saturating_add(chunk.len()) > MAX_NOTE_IMAGE_HTTP_BYTES {
+                    return Err(SjglError::Internal(format!(
+                        "同步笔记图片超过 10 MiB 上限：{filename}"
+                    )));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            sjgl_notes::image_store::save_note_image_with_name(storage, org_id, &filename, &bytes)?;
+            downloaded += 1;
+        }
+    }
+    Ok(downloaded)
 }
 
 /// 构造基于 `reqwest` 的同步 HTTP 传输层（禁止自动重定向 + 16 MiB 响应体上限）。
@@ -267,7 +397,7 @@ pub async fn pair_with_remote(
     })
 }
 
-/// 执行一轮完整双向增量同步（失败时会将错误信息写入 `sync_state.last_error`）。
+/// 执行一轮完整双向增量同步（默认使用进程级 `Storage::default()`）。
 pub async fn sync_once(
     db: &DatabaseConnection,
     device_id: &str,
@@ -277,8 +407,44 @@ pub async fn sync_once(
     token: &str,
     pull_limit: u64,
 ) -> SjglResult<SyncOutcomeSummary> {
+    let storage = sjgl_core::storage::Storage::default();
+    sync_once_with_storage(
+        db,
+        device_id,
+        org_id,
+        user_id,
+        remote_url,
+        token,
+        pull_limit,
+        &storage,
+    )
+    .await
+}
+
+/// 执行一轮完整双向增量同步（含笔记图片双向同步；失败时会将错误信息写入 `sync_state.last_error`）。
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_once_with_storage(
+    db: &DatabaseConnection,
+    device_id: &str,
+    org_id: Id,
+    user_id: Id,
+    remote_url: &str,
+    token: &str,
+    pull_limit: u64,
+    storage: &sjgl_core::storage::Storage,
+) -> SjglResult<SyncOutcomeSummary> {
     let remote_url = remote_url.trim().trim_end_matches('/');
-    match sync_once_inner(db, device_id, org_id, user_id, remote_url, token.trim(), pull_limit).await
+    match sync_once_inner(
+        db,
+        device_id,
+        org_id,
+        user_id,
+        remote_url,
+        token.trim(),
+        pull_limit,
+        storage,
+    )
+    .await
     {
         Ok(summary) => Ok(summary),
         Err(e) => {
@@ -298,6 +464,7 @@ pub async fn sync_once(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sync_once_inner(
     db: &DatabaseConnection,
     device_id: &str,
@@ -306,10 +473,12 @@ async fn sync_once_inner(
     remote_url: &str,
     token: &str,
     pull_limit: u64,
+    storage: &sjgl_core::storage::Storage,
 ) -> SjglResult<SyncOutcomeSummary> {
     if remote_url.is_empty() {
         return Err(SjglError::BadRequest("请先填写远端 Server URL".into()));
     }
+    let raw_http = build_raw_http_client()?;
     let transport = build_http_transport()?;
     let sync = HttpSyncClient::new(remote_url, token, transport.as_ref());
 
@@ -325,6 +494,13 @@ async fn sync_once_inner(
     let mut conflicts = 0usize;
     let mut max_pushed_seq = 0i64;
     let mut conflicted_entities: HashSet<Id> = HashSet::new();
+
+    // 推送笔记正文前先上传引用的本地图片，保证远端拉取端即可立即加载
+    let images_uploaded = if !dirty_changes.is_empty() {
+        upload_note_images(&raw_http, remote_url, token, org_id, &dirty_changes, storage).await?
+    } else {
+        0
+    };
 
     if !dirty_changes.is_empty() {
         let push_req = PushRequest {
@@ -414,6 +590,11 @@ async fn sync_once_inner(
         }
     }
 
+    // 拉取完成后补齐本地缺失的远端笔记图片
+    let images_downloaded =
+        download_missing_note_images(db, &raw_http, remote_url, token, org_id, user_id, storage)
+            .await?;
+
     let pushed_opt = (max_pushed_seq > 0).then_some(max_pushed_seq);
     upsert_sync_state_full(
         db,
@@ -431,6 +612,8 @@ async fn sync_once_inner(
         merged,
         conflicts,
         pulled: total_pulled,
+        images_uploaded,
+        images_downloaded,
         next_seq: cursor,
         bound_org_id: org_id,
     })

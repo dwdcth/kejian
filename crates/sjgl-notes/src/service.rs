@@ -189,7 +189,30 @@ impl NotesService {
     ) -> SjglResult<(notes::Model, SyncOutcome)> {
         let note = Self::find_active_note(db, org, note_id).await?;
         if note.body != new_body {
-            Self::insert_revision(db, &note, author, note.body.clone(), summary).await?;
+            let should_insert = if summary == "自动保存" {
+                let latest = note_revisions::Entity::find()
+                    .filter(note_revisions::Column::NoteId.eq(note.id))
+                    .filter(note_revisions::Column::DeletedAt.is_null())
+                    .order_by_desc(note_revisions::Column::CreatedAt)
+                    .one(db)
+                    .await?;
+                match latest {
+                    Some(rev)
+                        if rev.summary.as_deref() == Some("自动保存")
+                            && rev.created_at.is_some_and(|c| {
+                                now_naive().signed_duration_since(c).num_seconds() < 60
+                            }) =>
+                    {
+                        false
+                    }
+                    _ => true,
+                }
+            } else {
+                true
+            };
+            if should_insert {
+                Self::insert_revision(db, &note, author, note.body.clone(), summary).await?;
+            }
         }
 
         let input_is_xml = engine::looks_like_docxml(new_body);

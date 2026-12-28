@@ -19,7 +19,9 @@ use sjgl_notes::directives::{CoreSyntaxAdapter, EntitySink};
 use sjgl_notes::service::{NewNote, NotesService};
 use sjgl_server::contracts::ServerState;
 use sjgl_sync::{diff_for_ui, SyncEventBus};
-use sjgl_ui::sync_engine::{pair_with_remote, resolve_conflict_remote_or_local, sync_once};
+use sjgl_ui::sync_engine::{
+    pair_with_remote, resolve_conflict_remote_or_local, sync_once, sync_once_with_storage,
+};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -55,6 +57,7 @@ struct TestServer {
     _tmp: tempfile::TempDir,
     url: String,
     backend: SjglBackend,
+    storage: Arc<Storage>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -88,7 +91,7 @@ async fn spawn_test_server() -> TestServer {
     let state = ServerState::new(
         backend.db().clone(),
         Arc::new(SyncEventBus::new()),
-        storage,
+        Arc::clone(&storage),
         "server-e2e",
     );
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -103,6 +106,7 @@ async fn spawn_test_server() -> TestServer {
         _tmp: tmp,
         url: format!("http://{addr}"),
         backend,
+        storage,
         handle,
     }
 }
@@ -770,4 +774,154 @@ async fn e2e_invalid_token_records_sync_error() {
         .expect("sync_state should persist error");
     assert_eq!(st.remote_url.as_deref(), Some(srv.url.as_str()));
     assert!(st.last_error.is_some());
+}
+
+fn temp_local_storage(dir: &tempfile::TempDir, name: &str) -> Storage {
+    let root = dir.path().join(name);
+    Storage {
+        local_disk: StorageDisk::Local { root: root.clone() },
+        public_disk: StorageDisk::Local {
+            root: root.join("public"),
+        },
+        private_disk: StorageDisk::Local {
+            root: root.join("private"),
+        },
+    }
+}
+
+#[tokio::test]
+async fn e2e_note_image_bidirectional_sync_and_org_isolation() {
+    const TEST_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc`\x00\x00\x00\x02\x00\x01\xe5'\xde\xfc\x00\x00\x00\x00IEND\xaeB`\x82";
+
+    let srv = spawn_test_server().await;
+    let repos = srv.backend.repos();
+    let (alice, org) = srv
+        .backend
+        .bootstrap_local_user("AliceImg", "alice-img@example.com", "secret-pass")
+        .await
+        .expect("alice bootstrap");
+    let alice_tok = repos.issue_token(&alice, "img-a").await.expect("alice tok");
+
+    let (outsider, _other_org) = srv
+        .backend
+        .bootstrap_local_user("Outsider", "outsider-img@example.com", "secret-pass")
+        .await
+        .expect("outsider bootstrap");
+    let outsider_tok = repos
+        .issue_token(&outsider, "img-outsider")
+        .await
+        .expect("outsider tok");
+
+    let client_tmp = tempfile::tempdir().expect("client tempdir");
+    let dev_a = connect_desktop(&client_tmp, "img_dev_a", "desktop-img-a").await;
+    let dev_b = connect_desktop(&client_tmp, "img_dev_b", "desktop-img-b").await;
+    let storage_a = temp_local_storage(&client_tmp, "store_a");
+    let storage_b = temp_local_storage(&client_tmp, "store_b");
+
+    let pair_a = pair_with_remote(dev_a.db(), dev_a.device_id(), &srv.url, &alice_tok, None)
+        .await
+        .expect("pair A");
+    let pair_b = pair_with_remote(dev_b.db(), dev_b.device_id(), &srv.url, &alice_tok, None)
+        .await
+        .expect("pair B");
+    assert_eq!(pair_a.org_id, org.id);
+    assert_eq!(pair_b.org_id, org.id);
+
+    // 1. 桌面 A 保存本地 PNG 图片并写入 DocxXML 笔记正文
+    let (img_url, _) = sjgl_notes::image_store::save_note_image(&storage_a, org.id, TEST_PNG)
+        .expect("save image on dev A");
+    let filename = img_url
+        .rsplit('/')
+        .next()
+        .expect("filename from url")
+        .to_string();
+    let rel = format!("{}/notes/{filename}", org.id);
+
+    let svc_a = NotesService::new(dev_a.db().clone());
+    let md = format!("# 含图笔记\n\n![示意图]({img_url})\n");
+    let body = sjgl_notes::engine::markdown_to_docxml(&md, "含图笔记");
+    svc_a
+        .create_note(NewNote {
+            organization_id: org.id,
+            author_id: pair_a.user_id,
+            visibility: NoteVisibility::Org,
+            title: "含图笔记".into(),
+            format: NoteFormat::Docxml,
+            body,
+            project_id: None,
+            task_id: None,
+            time_entry_id: None,
+            parent_note_id: None,
+            tags: vec![],
+            auto_extract_tasks: false,
+            device_id: Some(dev_a.device_id().to_string()),
+        })
+        .await
+        .expect("create image note on A");
+
+    // 2. 桌面 A 同步推送：应上传 PNG 至服务端
+    let sum_a = sync_once_with_storage(
+        dev_a.db(),
+        dev_a.device_id(),
+        org.id,
+        pair_a.user_id,
+        &srv.url,
+        &alice_tok,
+        100,
+        &storage_a,
+    )
+    .await
+    .expect("sync A");
+    assert_eq!(sum_a.images_uploaded, 1);
+    assert_eq!(srv.storage.get("local", &rel).expect("server image"), TEST_PNG);
+
+    // 3. 桌面 B（空本地存储）同步拉取：应自动下载匹配字节的 PNG
+    let sum_b = sync_once_with_storage(
+        dev_b.db(),
+        dev_b.device_id(),
+        org.id,
+        pair_b.user_id,
+        &srv.url,
+        &alice_tok,
+        100,
+        &storage_b,
+    )
+    .await
+    .expect("sync B");
+    assert_eq!(sum_b.images_downloaded, 1);
+    assert_eq!(storage_b.get("local", &rel).expect("dev B image"), TEST_PNG);
+
+    // 4. 重复同步具备幂等性（不再重复下载）
+    let sum_b2 = sync_once_with_storage(
+        dev_b.db(),
+        dev_b.device_id(),
+        org.id,
+        pair_b.user_id,
+        &srv.url,
+        &alice_tok,
+        100,
+        &storage_b,
+    )
+    .await
+    .expect("sync B repeat");
+    assert_eq!(sum_b2.images_downloaded, 0);
+
+    // 5. 组织隔离校验：非本组织成员 GET / PUT 均返回 403
+    let http = reqwest::Client::new();
+    let img_endpoint = format!("{}/api/v1/organizations/{}/notes/images/{filename}", srv.url, org.id);
+    let get_resp = http
+        .get(&img_endpoint)
+        .bearer_auth(&outsider_tok)
+        .send()
+        .await
+        .expect("outsider GET");
+    assert_eq!(get_resp.status().as_u16(), 403);
+    let put_resp = http
+        .put(&img_endpoint)
+        .bearer_auth(&outsider_tok)
+        .body(TEST_PNG.to_vec())
+        .send()
+        .await
+        .expect("outsider PUT");
+    assert_eq!(put_resp.status().as_u16(), 403);
 }

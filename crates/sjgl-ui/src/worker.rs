@@ -69,11 +69,16 @@ pub fn paste_text() -> Result<String, String> {
         .map_err(|e| format!("读取剪贴板失败：{e}"))
 }
 
-/// 启动唯一后台 Tokio 运行时线程，返回异步无界命令发送端。
-pub fn spawn_worker(bus: UiBus) -> tokio::sync::mpsc::UnboundedSender<WorkerCmd> {
+/// 启动唯一后台 Tokio 运行时线程，返回异步无界命令发送端与退出等待句柄。
+pub fn spawn_worker(
+    bus: UiBus,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<WorkerCmd>,
+    std::thread::JoinHandle<()>,
+) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
     let tx_loop = tx.clone();
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("sjgl-ui-worker".into())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
@@ -89,7 +94,7 @@ pub fn spawn_worker(bus: UiBus) -> tokio::sync::mpsc::UnboundedSender<WorkerCmd>
             rt.block_on(worker_loop(rx, tx_loop, bus));
         })
         .expect("spawn sjgl-ui-worker thread");
-    tx
+    (tx, handle)
 }
 
 struct AutoSyncCfg {
@@ -146,6 +151,7 @@ async fn worker_loop(
 
     loop {
         tokio::select! {
+            biased;
             maybe_cmd = rx.recv() => match maybe_cmd {
                 Some(WorkerCmd::Shutdown) | None => break,
                 Some(cmd) => {
@@ -197,6 +203,11 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
             let (user, default_org) = backend
                 .bootstrap_local_user("本地用户", "local@sjgl.local", "local-sjgl-pass")
                 .await?;
+            if let Some(db_path) = sjgl_core::backend::sqlite_path_from_url(&database_url)
+                && let Err(e) = backend.backup_daily_sqlite(&db_path, 14).await
+            {
+                tracing::warn!(error = %e, "daily sqlite backup failed");
+            }
             let mut chosen: Option<(Id, Id, Id)> = None;
             if let Some(oid) = active_org_id {
                 // 优先恢复已配对远端组织的成员身份（重启后保持同步绑定）
@@ -678,6 +689,8 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                 note_id,
                 new_body: updated.body,
                 created_count: 0,
+                save_token: 0,
+                silent: false,
             });
             bus.toast(ToastTone::Success, "已恢复到选中历史版本");
             reload_and_send(st, bus).await?;
@@ -715,106 +728,137 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> SjglRe
                 reload_and_send(st, bus).await?;
             }
         }
+        WorkerCmd::WakeAfterMs(ms) => {
+            let bus_wake = bus.clone();
+            let delay = std::time::Duration::from_millis(ms.min(10_000));
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                bus_wake.wake();
+            });
+        }
         WorkerCmd::SaveNote {
             note_id,
             body,
             auto_extract,
+            save_token,
+            silent,
         } => {
-            let (backend, org_id, user_id, member_id) = require_ctx(st)?;
-            let svc = NotesService::new(backend.db().clone());
-            let existing = svc.get_note(org_id, note_id).await?;
-            let _ = svc
-                .update_meta(org_id, note_id, None, None, None, Some(auto_extract), None)
-                .await?;
-            let ctx = local_parse_context();
-            let adapter = CoreSyntaxAdapter::new(&ctx);
-            let syntax = adapter.syntax();
-            let mut sink = BufferingSink::default();
-            let (updated, outcome) = svc
-                .save_body(
-                    org_id,
-                    note_id,
-                    &body,
-                    "桌面端保存",
-                    user_id,
-                    Some(backend.device_id()),
-                    &syntax,
-                    &mut sink,
-                )
-                .await?;
-            // 按预分配 id 异步落库 D13 实体（保证 note_entity_refs.entity_id 与业务表主键严格一致，零 block_on）。
-            let now_naive = Utc::now().naive_utc();
-            for op in sink.ops {
-                match op {
-                    PendingDirectiveOp::CreateTask {
-                        entity_id,
-                        title,
-                        done,
-                        estimate,
-                    } => {
-                        let status = if done { TaskStatus::Done } else { TaskStatus::Todo };
-                        let mut am = tasks::ActiveModel {
-                            id: Set(entity_id),
-                            name: Set(title),
-                            project_id: Set(existing.project_id),
-                            organization_id: Set(org_id),
-                            estimated_time: Set(estimate.map(|m| i64::from(m) * 60)),
-                            estimate_minutes: Set(estimate),
-                            priority: Set(500),
-                            assignee_id: Set(Some(member_id)),
-                            created_at: Set(Some(now_naive)),
-                            updated_at: Set(Some(now_naive)),
-                            sync_seq: Set(0),
-                            sync_version: Set(1),
-                            last_modified_by: Set(Some(user_id)),
-                            last_device_id: Set(Some(backend.device_id().to_string())),
-                            ..Default::default()
-                        };
-                        am.set_status(status);
-                        tasks::Entity::insert(am).exec(backend.db()).await?;
-                    }
-                    PendingDirectiveOp::UpdateTask { entity_id, done } => {
-                        let status = if done { TaskStatus::Done } else { TaskStatus::Todo };
-                        backend.set_task_status(org_id, entity_id, status).await?;
-                    }
-                    PendingDirectiveOp::CreateTimeEntry {
-                        entity_id,
-                        title,
-                        start,
-                        end,
-                    } => {
-                        let am = time_entries::ActiveModel {
-                            id: Set(entity_id),
-                            description: Set(title),
-                            start: Set(start.naive_utc()),
-                            end_: Set(Some(end.naive_utc())),
-                            billable: Set(false),
-                            type_: Set("work".into()),
-                            tags: Set(serde_json::json!([])),
-                            user_id: Set(user_id),
-                            member_id: Set(member_id),
-                            is_imported: Set(false),
-                            organization_id: Set(org_id),
-                            project_id: Set(existing.project_id),
-                            task_id: Set(existing.task_id),
-                            created_at: Set(Some(now_naive)),
-                            updated_at: Set(Some(now_naive)),
-                            sync_seq: Set(0),
-                            sync_version: Set(1),
-                            last_modified_by: Set(Some(user_id)),
-                            last_device_id: Set(Some(backend.device_id().to_string())),
-                            ..Default::default()
-                        };
-                        time_entries::Entity::insert(am).exec(backend.db()).await?;
+            let save_res: SjglResult<(String, usize)> = async {
+                let (backend, org_id, user_id, member_id) = require_ctx(st)?;
+                let svc = NotesService::new(backend.db().clone());
+                let existing = svc.get_note(org_id, note_id).await?;
+                let _ = svc
+                    .update_meta(org_id, note_id, None, None, None, Some(auto_extract), None)
+                    .await?;
+                let ctx = local_parse_context();
+                let adapter = CoreSyntaxAdapter::new(&ctx);
+                let syntax = adapter.syntax();
+                let mut sink = BufferingSink::default();
+                let summary = if silent { "自动保存" } else { "桌面端保存" };
+                let (updated, outcome) = svc
+                    .save_body(
+                        org_id,
+                        note_id,
+                        &body,
+                        summary,
+                        user_id,
+                        Some(backend.device_id()),
+                        &syntax,
+                        &mut sink,
+                    )
+                    .await?;
+                // 按预分配 id 异步落库 D13 实体（保证 note_entity_refs.entity_id 与业务表主键严格一致，零 block_on）。
+                let now_naive = Utc::now().naive_utc();
+                for op in sink.ops {
+                    match op {
+                        PendingDirectiveOp::CreateTask {
+                            entity_id,
+                            title,
+                            done,
+                            estimate,
+                        } => {
+                            let status = if done { TaskStatus::Done } else { TaskStatus::Todo };
+                            let mut am = tasks::ActiveModel {
+                                id: Set(entity_id),
+                                name: Set(title),
+                                project_id: Set(existing.project_id),
+                                organization_id: Set(org_id),
+                                estimated_time: Set(estimate.map(|m| i64::from(m) * 60)),
+                                estimate_minutes: Set(estimate),
+                                priority: Set(500),
+                                assignee_id: Set(Some(member_id)),
+                                created_at: Set(Some(now_naive)),
+                                updated_at: Set(Some(now_naive)),
+                                sync_seq: Set(0),
+                                sync_version: Set(1),
+                                last_modified_by: Set(Some(user_id)),
+                                last_device_id: Set(Some(backend.device_id().to_string())),
+                                ..Default::default()
+                            };
+                            am.set_status(status);
+                            tasks::Entity::insert(am).exec(backend.db()).await?;
+                        }
+                        PendingDirectiveOp::UpdateTask { entity_id, done } => {
+                            let status = if done { TaskStatus::Done } else { TaskStatus::Todo };
+                            backend.set_task_status(org_id, entity_id, status).await?;
+                        }
+                        PendingDirectiveOp::CreateTimeEntry {
+                            entity_id,
+                            title,
+                            start,
+                            end,
+                        } => {
+                            let am = time_entries::ActiveModel {
+                                id: Set(entity_id),
+                                description: Set(title),
+                                start: Set(start.naive_utc()),
+                                end_: Set(Some(end.naive_utc())),
+                                billable: Set(false),
+                                type_: Set("work".into()),
+                                tags: Set(serde_json::json!([])),
+                                user_id: Set(user_id),
+                                member_id: Set(member_id),
+                                is_imported: Set(false),
+                                organization_id: Set(org_id),
+                                project_id: Set(existing.project_id),
+                                task_id: Set(existing.task_id),
+                                created_at: Set(Some(now_naive)),
+                                updated_at: Set(Some(now_naive)),
+                                sync_seq: Set(0),
+                                sync_version: Set(1),
+                                last_modified_by: Set(Some(user_id)),
+                                last_device_id: Set(Some(backend.device_id().to_string())),
+                                ..Default::default()
+                            };
+                            time_entries::Entity::insert(am).exec(backend.db()).await?;
+                        }
                     }
                 }
+                Ok((updated.body, outcome.created_total()))
             }
-            bus.send(AppMsg::NoteSaved {
-                note_id,
-                new_body: updated.body,
-                created_count: outcome.created_total(),
-            });
-            reload_and_send(st, bus).await?;
+            .await;
+
+            match save_res {
+                Ok((new_body, created_count)) => {
+                    bus.send(AppMsg::NoteSaved {
+                        note_id,
+                        new_body,
+                        created_count,
+                        save_token,
+                        silent,
+                    });
+                    if !silent || created_count > 0 {
+                        reload_and_send(st, bus).await?;
+                    }
+                }
+                Err(e) => {
+                    bus.send(AppMsg::NoteSaveFailed {
+                        note_id,
+                        save_token,
+                        error: e.to_string(),
+                    });
+                }
+            }
         }
         WorkerCmd::SaveNoteImage { bytes, caption } => {
             let (_, org_id, _, _) = require_ctx(st)?;
@@ -1312,9 +1356,17 @@ async fn execute_sync_now(
         200,
     )
     .await?;
+    let img_suffix = if summary.images_uploaded > 0 || summary.images_downloaded > 0 {
+        format!(
+            "，图片 ↑{} ↓{}",
+            summary.images_uploaded, summary.images_downloaded
+        )
+    } else {
+        String::new()
+    };
     bus.send(AppMsg::SyncFinished {
         message: format!(
-            "同步完成：推送 {}，自动合并 {}，冲突 {}，拉取 {}，游标 {}",
+            "同步完成：推送 {}，自动合并 {}，冲突 {}，拉取 {}{img_suffix}，游标 {}",
             summary.pushed, summary.merged, summary.conflicts, summary.pulled, summary.next_seq
         ),
         ok: true,

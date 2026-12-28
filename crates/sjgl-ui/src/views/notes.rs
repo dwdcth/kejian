@@ -1140,6 +1140,14 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                             }
                             if canvas_dirty {
                                 ui.badge("未保存").tone(Tone::Warning);
+                            } else {
+                                ui.text(
+                                    app.note_autosave_status
+                                        .as_deref()
+                                        .unwrap_or("已保存"),
+                                )
+                                .text_sm()
+                                .muted();
                             }
                         }
                     });

@@ -246,6 +246,12 @@ pub fn router() -> Router<ServerState> {
                 .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
         .route(
+            "/api/v1/organizations/{org_id}/notes/images/{filename}",
+            get(notes_get_named_image)
+                .put(notes_put_named_image)
+                .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
+        .route(
             "/api/v1/organizations/{org_id}/notes/{id}",
             get(notes_get).put(notes_update).delete(notes_delete),
         )
@@ -2987,6 +2993,83 @@ async fn notes_upload_image(
             "bytes": body.len(),
         })),
     ))
+}
+
+async fn notes_put_named_image(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path((org_id, filename)): Path<(Uuid, String)>,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    let (url, mime) = sjgl_notes::image_store::save_note_image_with_name(
+        &state.storage,
+        org_id,
+        &filename,
+        &body,
+    )?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "url": url,
+            "mime": mime,
+            "bytes": body.len(),
+        })),
+    ))
+}
+
+async fn notes_get_named_image(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path((org_id, filename)): Path<(Uuid, String)>,
+) -> ApiResult<Response> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    if !sjgl_notes::image_store::is_safe_note_image_filename(&filename) {
+        return Err(ApiError::bad_request("invalid image filename"));
+    }
+    let rel = format!("{org_id}/notes/{filename}");
+    let resolved = match resolve_storage_hardened(&state.storage, "local", &rel) {
+        Ok(p) => p,
+        Err(code) => {
+            return Ok((
+                code,
+                Json(json!({ "code": code.as_u16(), "error": "access denied" })),
+            )
+                .into_response());
+        }
+    };
+    let bytes = match tokio::fs::read(&resolved).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "code": 404, "error": "image not found" })),
+            )
+                .into_response());
+        }
+        Err(e) => {
+            return Err(ApiError::internal(format!("read note image failed: {e}")));
+        }
+    };
+    let mime = match filename.rsplit_once('.').map(|(_, e)| e) {
+        Some("png") => "image/png",
+        Some("jpg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    };
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn notes_export_md(

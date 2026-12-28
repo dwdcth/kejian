@@ -64,7 +64,10 @@ pub enum WorkerCmd {
         note_id: Id,
         body: String,
         auto_extract: bool,
+        save_token: u64,
+        silent: bool,
     },
+    WakeAfterMs(u64),
     SaveNoteImage {
         bytes: Vec<u8>,
         caption: Option<String>,
@@ -183,7 +186,18 @@ pub enum AppMsg {
     SyncFinished { message: String, ok: bool },
     RemoteBound { org_id: Id },
     ConflictResolved(Id),
-    NoteSaved { note_id: Id, new_body: String, created_count: usize },
+    NoteSaved {
+        note_id: Id,
+        new_body: String,
+        created_count: usize,
+        save_token: u64,
+        silent: bool,
+    },
+    NoteSaveFailed {
+        note_id: Id,
+        save_token: u64,
+        error: String,
+    },
     NoteCreated { note_id: Id, is_folder: bool },
     NoteImageSaved { url: String, caption: Option<String> },
     AiReply { text: String },
@@ -213,5 +227,9 @@ impl UiBus {
             tone,
             text: text.into(),
         });
+    }
+
+    pub fn wake(&self) {
+        self.waker.wake();
     }
 }

@@ -103,6 +103,7 @@ pub struct NoteCanvasState {
     pub format: sjgl_core::NoteFormat,
     pub dirty: bool,
     pub read_only: bool,
+    loaded_source_fingerprint: (Option<sjgl_core::Id>, u64),
     pub open_block_menu: Option<BlockId>,
     open_block_menu_pos: Option<(f32, f32)>,
     pub slash_selected_idx: usize,
@@ -311,6 +312,11 @@ impl ImageCache {
 
     fn get_cached(&self, url: &str) -> Option<&DecodedImage> {
         self.entries.get(url).and_then(Option::as_ref)
+    }
+
+    fn clear_missing(&mut self) {
+        self.entries.retain(|_, v| v.is_some());
+        self.order.retain(|k| self.entries.contains_key(k));
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -769,18 +775,59 @@ impl NoteCanvasState {
         Self::new_from_note(note_id, title, md, sjgl_core::NoteFormat::Markdown)
     }
 
+    fn source_fingerprint(title: &str, body: &str, format: sjgl_core::NoteFormat) -> u64 {
+        let mut h = DefaultHasher::new();
+        title.hash(&mut h);
+        body.hash(&mut h);
+        format.as_str().hash(&mut h);
+        h.finish()
+    }
+
+    pub fn is_composing_ime(&self) -> bool {
+        !self.preedit.is_empty()
+    }
+
+    pub fn clear_missing_image_cache(&mut self) {
+        self.image_cache.clear_missing();
+        self.invalidate_layout();
+    }
+
+    pub fn mark_synced_snapshot(
+        &mut self,
+        note_id: Option<sjgl_core::Id>,
+        title: &str,
+        body: &str,
+        format: sjgl_core::NoteFormat,
+    ) {
+        self.loaded_source_fingerprint = (note_id, Self::source_fingerprint(title, body, format));
+        self.last_synced_md = body.to_string();
+        self.format = format;
+    }
+
+    pub fn matches_loaded_snapshot(
+        &self,
+        note_id: Option<sjgl_core::Id>,
+        title: &str,
+        body: &str,
+        format: sjgl_core::NoteFormat,
+    ) -> bool {
+        self.loaded_source_fingerprint == (note_id, Self::source_fingerprint(title, body, format))
+    }
+
     pub fn new_from_note(
         note_id: Option<sjgl_core::Id>,
         title: &str,
         body: &str,
         format: sjgl_core::NoteFormat,
     ) -> Self {
+        let fp = (note_id, Self::source_fingerprint(title, body, format));
         Self {
             session: RichEditorSession::from_note_body(body, title, format),
             note_id,
             format,
             dirty: false,
             read_only: false,
+            loaded_source_fingerprint: fp,
             open_block_menu: None,
             open_block_menu_pos: None,
             slash_selected_idx: 0,
@@ -856,6 +903,7 @@ impl NoteCanvasState {
         self.format = format;
         self.dirty = false;
         self.last_synced_md = body.to_string();
+        self.loaded_source_fingerprint = (note_id, Self::source_fingerprint(title, body, format));
         self.open_block_menu = None;
         self.open_block_menu_pos = None;
         self.slash_selected_idx = 0;

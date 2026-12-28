@@ -170,6 +170,42 @@ async fn revisions_diff_and_restore() {
 }
 
 #[tokio::test]
+async fn autosave_coalesces_revisions_within_60s_while_manual_save_always_snapshots() {
+    let (_db, svc, org, alice, _bob) = setup().await;
+    let syntax = test_syntax();
+    let n = svc
+        .create_note(new_note(org, alice, "自动保存笔记", "v0"))
+        .await
+        .unwrap();
+    let mut sink = MemSink::new();
+
+    // 第 1 次自动保存：应插入一条 "自动保存" 修订（总数 2：初始版本 + 自动保存）
+    svc.save_body(org, n.id, "v1", "自动保存", alice, None, &syntax, &mut sink)
+        .await
+        .unwrap();
+    let revs1 = svc.list_revisions(org, n.id).await.unwrap();
+    assert_eq!(revs1.len(), 2);
+    assert_eq!(revs1[1].summary.as_deref(), Some("自动保存"));
+
+    // 第 2 次自动保存（60s 内连续输入）：正文仍会更新，但合并跳过冗余修订（总数仍为 2）
+    let (after_auto2, _) = svc
+        .save_body(org, n.id, "v2", "自动保存", alice, None, &syntax, &mut sink)
+        .await
+        .unwrap();
+    assert_eq!(after_auto2.body, "v2");
+    let revs2 = svc.list_revisions(org, n.id).await.unwrap();
+    assert_eq!(revs2.len(), 2, "60s 内连续自动保存应合并修订");
+
+    // 手动保存：无论间隔多久均必须保留独立快照（总数增至 3）
+    svc.save_body(org, n.id, "v3", "桌面端保存", alice, None, &syntax, &mut sink)
+        .await
+        .unwrap();
+    let revs3 = svc.list_revisions(org, n.id).await.unwrap();
+    assert_eq!(revs3.len(), 3);
+    assert_eq!(revs3[2].summary.as_deref(), Some("桌面端保存"));
+}
+
+#[tokio::test]
 async fn wiki_links_refresh_and_backlinks() {
     let (db, svc, org, alice, _bob) = setup().await;
 

@@ -4,6 +4,14 @@
 set -euo pipefail
 export LC_ALL=C
 
+APP_ONLY="${APP_ONLY:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    --app-only) APP_ONLY=1 ;;
+    *) echo "Usage: $0 [--app-only]" >&2; exit 2 ;;
+  esac
+done
+
 REPO_ROOT="$(cd "$(dirname -- "$0")/.." && pwd)"
 SDK="${MACOS_SDK:-}"
 DMG_BIN="${DMG_BIN:-$(command -v dmg || true)}"
@@ -15,14 +23,18 @@ APP_NAME="sjgl"
 APP_ID="io.sjgl.desktop"
 VOL_NAME="sjgl"
 DMG_PATH="$OUT_DIR/${APP_NAME}-${VERSION}-arm64.dmg"
+APP_PATH="$OUT_DIR/${APP_NAME}.app"
 ICON_PREVIEW="${ICON_PREVIEW:-/tmp/sjgl-icns-preview.png}"
 
-for req in xorriso 7z python3; do
-  command -v "$req" >/dev/null 2>&1 || { echo "Missing required tool: $req" >&2; exit 1; }
-done
-test -x /sbin/fsck.hfsplus || { echo "Missing /sbin/fsck.hfsplus" >&2; exit 1; }
-test -n "$DMG_BIN" && test -x "$DMG_BIN" || { echo "Missing dmg tool. Set DMG_BIN=/path/to/dmg (from libdmg-hfsplus)." >&2; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "Missing required tool: python3" >&2; exit 1; }
 test -n "$SDK" && test -d "$SDK" || { echo "Missing macOS SDK. Set MACOS_SDK=/path/to/MacOSX14.5.sdk." >&2; exit 1; }
+if [[ "$APP_ONLY" != "1" ]]; then
+  for req in xorriso 7z; do
+    command -v "$req" >/dev/null 2>&1 || { echo "Missing required tool: $req" >&2; exit 1; }
+  done
+  test -x /sbin/fsck.hfsplus || { echo "Missing /sbin/fsck.hfsplus" >&2; exit 1; }
+  test -n "$DMG_BIN" && test -x "$DMG_BIN" || { echo "Missing dmg tool. Set DMG_BIN=/path/to/dmg (from libdmg-hfsplus)." >&2; exit 1; }
+fi
 
 mkdir -p "$OUT_DIR"
 
@@ -59,6 +71,9 @@ trap cleanup EXIT
 
 echo "=== [2/3] Generate HIG AppIcon.icns ==="
 ICNS_PATH="$WORK/AppIcon.icns"
+if [[ "$APP_ONLY" == "1" ]]; then
+  ICON_PREVIEW="$WORK/icns-preview.png"
+fi
 python3 - "$ICNS_PATH" "$ICON_PREVIEW" <<'PY'
 import sys
 from PIL import Image, ImageDraw, ImageFilter
@@ -172,13 +187,17 @@ sheet.save(preview_out, format="PNG")
 print(f"ICNS OK: {icns_out} (preview: {preview_out})")
 PY
 
-echo "=== [3/3] Stage ${APP_NAME}.app & build verified UDIF UDZO .dmg ==="
+if [[ "$APP_ONLY" == "1" ]]; then
+  echo "=== [3/3] Stage & verify ${APP_NAME}.app ==="
+else
+  echo "=== [3/3] Stage ${APP_NAME}.app & build verified UDIF UDZO .dmg ==="
+fi
 python3 - "$UI_BIN" "$CLI_BIN" "$ICNS_PATH" "$VERSION" "$APP_NAME" "$APP_ID" \
-  "$VOL_NAME" "$DMG_BIN" "$AUDIT" "$WORK" "$DMG_PATH" <<'PY'
+  "$VOL_NAME" "$DMG_BIN" "$AUDIT" "$WORK" "$DMG_PATH" "$APP_PATH" "$APP_ONLY" <<'PY'
 import hashlib, os, shutil, stat, struct, subprocess, sys
 
 (ui_src, cli_src, icns_src, ver, app_name, app_id,
- vol_name, dmg_bin, audit_py, work, dmg_path) = sys.argv[1:]
+ vol_name, dmg_bin, audit_py, work, dmg_path, app_path, app_only) = sys.argv[1:]
 
 def sha256(path):
     h = hashlib.sha256()
@@ -251,6 +270,51 @@ for src, name in [(ui_src, "sjgl-ui"), (cli_src, "sjgl-cli")]:
     dst = os.path.join(macos_dir, name)
     shutil.copy2(src, dst)
     os.chmod(dst, 0o755)
+
+if app_only == "1":
+    s_app = os.path.join(stage, f"{app_name}.app")
+    s_ui = os.path.join(macos_dir, "sjgl-ui")
+    s_cli = os.path.join(macos_dir, "sjgl-cli")
+    s_icns = os.path.join(res_dir, "AppIcon.icns")
+    assert sha256(ui_src) == sha256(s_ui), "sjgl-ui SHA-256 mismatch after .app staging"
+    assert sha256(cli_src) == sha256(s_cli), "sjgl-cli SHA-256 mismatch after .app staging"
+    assert sha256(icns_src) == sha256(s_icns), "AppIcon.icns SHA-256 mismatch after .app staging"
+    assert stat.S_IMODE(os.lstat(s_ui).st_mode) == 0o755, "sjgl-ui mode lost"
+    assert stat.S_IMODE(os.lstat(s_cli).st_mode) == 0o755, "sjgl-cli mode lost"
+
+    tmp_app = f"{app_path}.new.{os.getpid()}"
+    old_app = f"{app_path}.old.{os.getpid()}"
+    if os.path.exists(tmp_app):
+        shutil.rmtree(tmp_app)
+    shutil.copytree(s_app, tmp_app, symlinks=True)
+    if os.path.exists(app_path):
+        os.rename(app_path, old_app)
+    try:
+        os.rename(tmp_app, app_path)
+    except Exception:
+        if os.path.exists(old_app) and not os.path.exists(app_path):
+            os.rename(old_app, app_path)
+        raise
+    if os.path.exists(old_app):
+        shutil.rmtree(old_app)
+
+    f_ui = os.path.join(app_path, "Contents", "MacOS", "sjgl-ui")
+    f_cli = os.path.join(app_path, "Contents", "MacOS", "sjgl-cli")
+    if audit_py and os.path.isfile(audit_py):
+        print(run(["python3", audit_py, "macos", f_ui, "--arch", "arm64"]).stdout.strip())
+        print(run(["python3", audit_py, "macos", f_cli, "--arch", "arm64"]).stdout.strip())
+    else:
+        print("INFO: AUDIT_SCRIPT not set; skipping Mach-O audit.")
+
+    total_bytes = sum(
+        os.path.getsize(os.path.join(root, fn))
+        for root, _, files in os.walk(app_path)
+        for fn in files
+    )
+    print(f"APP OK: {app_path} ({total_bytes} bytes, {total_bytes / (1024 * 1024):.2f} MiB)")
+    print(f"  sjgl-ui:  {os.path.getsize(f_ui)} bytes  sha256={sha256(f_ui)}")
+    print(f"  sjgl-cli: {os.path.getsize(f_cli)} bytes  sha256={sha256(f_cli)}")
+    sys.exit(0)
 
 os.symlink("/Applications", os.path.join(stage, "Applications"))
 

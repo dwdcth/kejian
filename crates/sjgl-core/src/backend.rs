@@ -5,9 +5,11 @@
 //! 成员/项目/任务/工时/标签/报表 + 并行计时策略 + 依赖 DAG + 双口径聚合 +
 //! change_log 写入。本 crate 不依赖 axum——HTTP 语义在 server crate 装配。
 
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use sea_orm::entity::prelude::*;
-use sea_orm::{DatabaseConnection, Set};
+use sea_orm::{DatabaseBackend, DatabaseConnection, Set, Statement};
 use sea_orm_migration::MigratorTrait;
 use uuid::Uuid;
 
@@ -47,9 +49,29 @@ impl SjglBackend {
     }
 
     /// 连接 + 迁移到最新（本地 SQLite / PostgreSQL 同一路径）。
+    ///
+    /// 对文件型 SQLite 通过 `map_sqlx_sqlite_opts` 为连接池内的**每条连接**启用：
+    /// `journal_mode = WAL`、`synchronous = FULL`、`busy_timeout = 5000ms`；
+    /// 对内存型 SQLite 仅启用 `busy_timeout = 5000ms`。
     pub async fn connect(database_url: &str, device_id: &str) -> SjglResult<Self> {
         let mut opts = sea_orm::ConnectOptions::new(database_url.to_string());
         opts.max_connections(5).sqlx_logging(false);
+        let is_sqlite = database_url.starts_with("sqlite:");
+        let is_memory = is_sqlite
+            && (database_url == "sqlite::memory:"
+                || database_url.starts_with("sqlite::memory:?")
+                || database_url.contains("mode=memory"));
+        if is_sqlite {
+            opts.map_sqlx_sqlite_opts(move |mut s| {
+                s = s.busy_timeout(std::time::Duration::from_millis(5000));
+                if !is_memory {
+                    s = s
+                        .journal_mode(sea_orm::sqlx::sqlite::SqliteJournalMode::Wal)
+                        .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Full);
+                }
+                s
+            });
+        }
         let db = sea_orm::Database::connect(opts).await?;
         crate::migration::Migrator::up(&db, None).await?;
         Ok(SjglBackend::new(db, device_id))
@@ -59,12 +81,22 @@ impl SjglBackend {
     pub async fn connect_memory() -> SjglResult<Self> {
         let mut opts = sea_orm::ConnectOptions::new("sqlite::memory:");
         opts.max_connections(1).sqlx_logging(false);
+        opts.map_sqlx_sqlite_opts(|s| s.busy_timeout(std::time::Duration::from_millis(5000)));
         let db = sea_orm::Database::connect(opts).await?;
         crate::migration::Migrator::up(&db, None).await?;
         Ok(SjglBackend::new(
             db,
             &format!("device-{}", Uuid::new_v4().simple()),
         ))
+    }
+
+    /// 执行按日滚动 SQLite 热备份（基于 `VACUUM INTO` + 原子重命名），保留最近 `keep_days` 天。
+    pub async fn backup_daily_sqlite(
+        &self,
+        db_path: &Path,
+        keep_days: usize,
+    ) -> SjglResult<Option<PathBuf>> {
+        backup_daily_sqlite(&self.db, db_path, keep_days).await
     }
 
     pub fn db(&self) -> &DatabaseConnection {
@@ -828,5 +860,261 @@ impl SjglBackend {
             )
             .await?;
         Ok(())
+    }
+}
+
+/// 从 `sqlite://...` 连接串提取本地数据库文件路径；内存库或非 SQLite 返回 `None`。
+pub fn sqlite_path_from_url(database_url: &str) -> Option<PathBuf> {
+    if database_url.contains("mode=memory") {
+        return None;
+    }
+    let rest = database_url.strip_prefix("sqlite://")?;
+    let path_part = rest.split('?').next().unwrap_or(rest);
+    if path_part.is_empty() || path_part == ":memory:" {
+        return None;
+    }
+    Some(PathBuf::from(path_part))
+}
+
+fn parse_daily_backup_date(file_name: &str) -> Option<NaiveDate> {
+    if file_name.len() != 22 {
+        return None;
+    }
+    let inner = file_name.strip_prefix("sjgl-")?.strip_suffix(".sqlite")?;
+    NaiveDate::parse_from_str(inner, "%Y-%m-%d").ok()
+}
+
+/// 使用当前本地日期在 `<db_parent>/backups/sjgl-YYYY-MM-DD.sqlite` 创建每日滚动热备份。
+pub async fn backup_daily_sqlite(
+    db: &DatabaseConnection,
+    db_path: &Path,
+    keep_days: usize,
+) -> SjglResult<Option<PathBuf>> {
+    backup_daily_sqlite_for_date(db, db_path, chrono::Local::now().date_naive(), keep_days).await
+}
+
+/// 在 `<db_parent>/backups/sjgl-YYYY-MM-DD.sqlite` 创建指定日期的原子热备份，并裁剪旧备份。
+///
+/// 当日快照已存在时幂等返回 `Ok(None)`，仍会执行过期备份与遗留临时文件清理。
+pub async fn backup_daily_sqlite_for_date(
+    db: &DatabaseConnection,
+    db_path: &Path,
+    date: NaiveDate,
+    keep_days: usize,
+) -> SjglResult<Option<PathBuf>> {
+    if db.get_database_backend() != DatabaseBackend::Sqlite {
+        return Ok(None);
+    }
+    let backup_dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("backups");
+    std::fs::create_dir_all(&backup_dir)
+        .map_err(|e| SjglError::Internal(format!("创建备份目录失败：{e}")))?;
+
+    let fname = format!("sjgl-{}.sqlite", date.format("%Y-%m-%d"));
+    let target = backup_dir.join(&fname);
+    let mut created = None;
+
+    if !target.exists() {
+        let tmp = backup_dir.join(format!("{fname}.tmp.{}", Uuid::new_v4().simple()));
+        let tmp_str = tmp
+            .to_str()
+            .ok_or_else(|| SjglError::Internal("备份路径包含非 UTF-8 字符".into()))?;
+        let escaped = tmp_str.replace('\'', "''");
+        let sql = format!("VACUUM INTO '{escaped}'");
+        if let Err(e) = db
+            .execute(Statement::from_string(DatabaseBackend::Sqlite, sql))
+            .await
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        let meta = match std::fs::metadata(&tmp) {
+            Ok(m) if m.len() > 0 => m,
+            Ok(_) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(SjglError::Internal("生成的 SQLite 备份文件为空".into()));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(SjglError::Internal(format!("校验备份文件失败：{e}")));
+            }
+        };
+        let _ = meta;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &target).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            SjglError::Internal(format!("原子落盘备份文件失败：{e}"))
+        })?;
+        created = Some(target);
+    }
+
+    // 清理超期按日备份与超过 1 小时的遗留临时文件
+    let keep = keep_days.max(1);
+    if let Ok(entries) = std::fs::read_dir(&backup_dir) {
+        let mut dailies: Vec<(NaiveDate, String, PathBuf)> = Vec::new();
+        let now = std::time::SystemTime::now();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(d) = parse_daily_backup_date(name) {
+                dailies.push((d, name.to_string(), path));
+            } else if name.starts_with("sjgl-") && name.contains(".sqlite.tmp.") {
+                let is_stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mt| now.duration_since(mt).ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+                if is_stale {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        dailies.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, _, old_path) in dailies.into_iter().skip(keep) {
+            let _ = std::fs::remove_file(old_path);
+        }
+    }
+
+    Ok(created)
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn file_sqlite_enables_wal_full_sync_and_busy_timeout() {
+        let tmp = TempDirGuard::new("sjgl-wal");
+        let db_path = tmp.0.join("test.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        assert_eq!(sqlite_path_from_url(&url), Some(db_path.clone()));
+        assert_eq!(sqlite_path_from_url("sqlite::memory:"), None);
+        assert_eq!(sqlite_path_from_url("sqlite://foo.db?mode=memory"), None);
+
+        let backend = SjglBackend::connect(&url, "dev-wal").await.expect("connect");
+
+        let jm_row = backend
+            .db()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA journal_mode;",
+            ))
+            .await
+            .expect("journal_mode query")
+            .expect("journal_mode row");
+        let jm: String = jm_row.try_get_by_index(0).expect("journal_mode str");
+        assert_eq!(jm.to_lowercase(), "wal");
+
+        let sync_row = backend
+            .db()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA synchronous;",
+            ))
+            .await
+            .expect("synchronous query")
+            .expect("synchronous row");
+        let sync_mode: i64 = sync_row.try_get_by_index(0).expect("synchronous i64");
+        assert_eq!(sync_mode, 2, "synchronous must be FULL (2)");
+
+        let bt_row = backend
+            .db()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA busy_timeout;",
+            ))
+            .await
+            .expect("busy_timeout query")
+            .expect("busy_timeout row");
+        let busy_ms: i64 = bt_row.try_get_by_index(0).expect("busy_timeout i64");
+        assert_eq!(busy_ms, 5000);
+    }
+
+    #[tokio::test]
+    async fn daily_backup_creates_valid_snapshot_is_idempotent_and_prunes() {
+        let tmp = TempDirGuard::new("sjgl-backup");
+        let db_path = tmp.0.join("sjgl.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let backend = SjglBackend::connect(&url, "dev-bak").await.expect("connect");
+        let (_user, org) = backend
+            .bootstrap_local_user("BakUser", "bak@example.com", "secret-pass")
+            .await
+            .expect("bootstrap");
+
+        let backup_dir = tmp.0.join("backups");
+        std::fs::create_dir_all(&backup_dir).expect("backup dir");
+        // 预置 3 份更早的按日备份
+        for d in ["2026-12-01", "2026-12-02", "2026-12-03"] {
+            std::fs::write(backup_dir.join(format!("sjgl-{d}.sqlite")), b"old").expect("seed old");
+        }
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 4).expect("valid date");
+        let created = backup_daily_sqlite_for_date(backend.db(), &db_path, today, 2)
+            .await
+            .expect("backup create");
+        let expected = backup_dir.join("sjgl-2026-12-04.sqlite");
+        assert_eq!(created, Some(expected.clone()));
+        assert!(expected.exists());
+
+        // 同日再次调用幂等返回 None
+        let second = backup_daily_sqlite_for_date(backend.db(), &db_path, today, 2)
+            .await
+            .expect("backup idempotent");
+        assert_eq!(second, None);
+
+        // 仅保留最新 2 份：12-04 与 12-03
+        assert!(backup_dir.join("sjgl-2026-12-04.sqlite").exists());
+        assert!(backup_dir.join("sjgl-2026-12-03.sqlite").exists());
+        assert!(!backup_dir.join("sjgl-2026-12-02.sqlite").exists());
+        assert!(!backup_dir.join("sjgl-2026-12-01.sqlite").exists());
+
+        // 验证备份快照完整性及业务数据可读取（只读打开，不触发迁移或 WAL 写入）
+        let bak_url = format!("sqlite://{}?mode=ro", expected.display());
+        let mut bak_opts = sea_orm::ConnectOptions::new(bak_url);
+        bak_opts.max_connections(1).sqlx_logging(false);
+        let bak_db = sea_orm::Database::connect(bak_opts)
+            .await
+            .expect("open backup");
+        let ic_row = bak_db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA integrity_check;",
+            ))
+            .await
+            .expect("integrity query")
+            .expect("integrity row");
+        let ic: String = ic_row.try_get_by_index(0).expect("integrity str");
+        assert_eq!(ic.to_lowercase(), "ok");
+        let loaded_org = organizations::Entity::find_by_id(org.id)
+            .one(&bak_db)
+            .await
+            .expect("query org in backup");
+        assert!(loaded_org.is_some());
     }
 }

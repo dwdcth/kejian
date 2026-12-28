@@ -77,6 +77,7 @@ pub struct SjglApp {
     rx_msg: mpsc::Receiver<AppMsg>,
     bus: Option<UiBus>,
     worker_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkerCmd>>,
+    worker_handle: Option<std::thread::JoinHandle<()>>,
     instance: Option<SingleInstance>,
     tray: Option<Tray>,
     tray_tried: bool,
@@ -114,6 +115,12 @@ pub struct SjglApp {
     pub note_search: String,
     pub note_body_draft: String,
     pub source_split_dirty: bool,
+    note_save_token: u64,
+    note_last_dirty_sig: (Option<sjgl_core::Id>, u64, u64),
+    note_last_edit_at: Option<std::time::Instant>,
+    note_autosave_wake_until: Option<std::time::Instant>,
+    note_in_flight_save: Option<(sjgl_core::Id, u64)>,
+    pub note_autosave_status: Option<String>,
     pub note_editor_mode: crate::state::NoteEditorMode,
     pub note_canvas: crate::rich_canvas::NoteCanvasState,
     pub expanded_note_folders: HashSet<sjgl_core::Id>,
@@ -235,6 +242,7 @@ impl SjglApp {
             rx_msg,
             bus: None,
             worker_tx: None,
+            worker_handle: None,
             instance,
             tray: None,
             tray_tried: false,
@@ -269,6 +277,12 @@ impl SjglApp {
             note_search: String::new(),
             note_body_draft: first_note_md,
             source_split_dirty: false,
+            note_save_token: 0,
+            note_last_dirty_sig: (None, 0, 0),
+            note_last_edit_at: None,
+            note_autosave_wake_until: None,
+            note_in_flight_save: None,
+            note_autosave_status: None,
             note_editor_mode: crate::state::NoteEditorMode::Wysiwyg,
             note_canvas,
             expanded_note_folders: initial_folders.clone(),
@@ -411,6 +425,7 @@ impl SjglApp {
     }
 
     pub fn switch_org(&mut self, org_id: sjgl_core::Id) {
+        self.flush_dirty_note_if_needed();
         self.snap.active_org_id = org_id;
         self.settings.active_org_id = Some(org_id);
         self.persist_settings();
@@ -783,6 +798,15 @@ impl SjglApp {
     }
 
     pub fn select_note(&mut self, note_id: sjgl_core::Id) {
+        let is_target_folder = self
+            .snap
+            .notes
+            .iter()
+            .find(|x| x.id == note_id)
+            .is_some_and(|x| x.is_folder);
+        if !is_target_folder && self.selected_note_id != Some(note_id) {
+            self.flush_dirty_note_if_needed();
+        }
         if let Some(n) = self.snap.notes.iter().find(|x| x.id == note_id) {
             if n.is_folder {
                 self.selected_folder_id = Some(note_id);
@@ -901,6 +925,9 @@ impl SjglApp {
         let Some(pos) = self.open_note_tabs.iter().position(|&id| id == note_id) else {
             return;
         };
+        if self.selected_note_id == Some(note_id) {
+            self.flush_dirty_note_if_needed();
+        }
         self.open_note_tabs.remove(pos);
         if self.selected_note_id == Some(note_id) {
             let next = if !self.open_note_tabs.is_empty() {
@@ -923,6 +950,7 @@ impl SjglApp {
     }
 
     pub fn open_or_create_daily_note(&mut self) {
+        self.flush_dirty_note_if_needed();
         let date_str = chrono::Local::now().format("%Y-%m-%d").to_string();
         if self.worker_tx.is_some() {
             self.send_cmd(WorkerCmd::OpenOrCreateDailyNote { date_str });
@@ -1004,6 +1032,7 @@ impl SjglApp {
         if clean.is_empty() {
             return;
         }
+        self.flush_dirty_note_if_needed();
         let target_lower = clean.to_lowercase();
         if let Some(existing) = self
             .snap
@@ -1154,6 +1183,7 @@ impl SjglApp {
     }
 
     pub fn create_note_in_folder(&mut self, parent_note_id: Option<sjgl_core::Id>) {
+        self.flush_dirty_note_if_needed();
         let note_count = self.snap.notes.iter().filter(|n| !n.is_folder).count();
         let title = format!("新笔记 {}", note_count + 1);
         if let Some(pid) = parent_note_id {
@@ -1270,6 +1300,9 @@ impl SjglApp {
         if !self.open_note_tabs.contains(&keep_id) {
             return;
         }
+        if self.selected_note_id != Some(keep_id) {
+            self.flush_dirty_note_if_needed();
+        }
         self.open_note_tabs.retain(|&id| id == keep_id);
         if self.selected_note_id != Some(keep_id) {
             self.select_note(keep_id);
@@ -1280,6 +1313,12 @@ impl SjglApp {
         let Some(pos) = self.open_note_tabs.iter().position(|&id| id == pivot_id) else {
             return;
         };
+        let closing_active = self
+            .selected_note_id
+            .is_some_and(|sid| self.open_note_tabs[pos + 1..].contains(&sid));
+        if closing_active {
+            self.flush_dirty_note_if_needed();
+        }
         self.open_note_tabs.truncate(pos + 1);
         if self
             .selected_note_id
@@ -1290,6 +1329,9 @@ impl SjglApp {
     }
 
     pub fn duplicate_note(&mut self, note_id: sjgl_core::Id) {
+        if self.selected_note_id == Some(note_id) {
+            self.flush_dirty_note_if_needed();
+        }
         if self.worker_tx.is_some() {
             self.send_cmd(WorkerCmd::DuplicateNote { note_id });
             return;
@@ -1492,13 +1534,112 @@ impl SjglApp {
         self.create_note_in_folder(self.selected_folder_id);
     }
 
+    pub fn is_active_note_dirty(&self) -> bool {
+        self.selected_note_id.is_some() && (self.note_canvas.dirty || self.source_split_dirty)
+    }
+
+    fn active_note_edit_sig(&self) -> (Option<sjgl_core::Id>, u64, u64) {
+        let draft_hash = if self.source_split_dirty {
+            let mut h = DefaultHasher::new();
+            self.note_body_draft.hash(&mut h);
+            h.finish()
+        } else {
+            0
+        };
+        (
+            self.selected_note_id,
+            self.note_canvas.session.revision(),
+            draft_hash,
+        )
+    }
+
+    fn track_note_edit_activity(&mut self) {
+        if !self.is_active_note_dirty() {
+            self.note_last_edit_at = None;
+            return;
+        }
+        let sig = self.active_note_edit_sig();
+        if sig != self.note_last_dirty_sig || self.note_last_edit_at.is_none() {
+            self.note_last_dirty_sig = sig;
+            self.note_last_edit_at = Some(std::time::Instant::now());
+        }
+        if !self.headless_demo
+            && self.worker_tx.is_some()
+            && self.note_autosave_wake_until.is_none()
+        {
+            self.send_cmd(WorkerCmd::WakeAfterMs(1600));
+            self.note_autosave_wake_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(1600));
+        }
+    }
+
+    fn maybe_trigger_note_autosave(&mut self) {
+        if self
+            .note_autosave_wake_until
+            .is_some_and(|until| std::time::Instant::now() >= until)
+        {
+            self.note_autosave_wake_until = None;
+        }
+        if !self.is_active_note_dirty() || self.note_canvas.is_composing_ime() {
+            return;
+        }
+        if let Some(last) = self.note_last_edit_at {
+            let elapsed = last.elapsed();
+            if elapsed >= std::time::Duration::from_millis(1500) {
+                self.save_active_note_internal(true);
+            } else if self.worker_tx.is_some() && self.note_autosave_wake_until.is_none() {
+                let rem_ms = 1550u64.saturating_sub(elapsed.as_millis() as u64).clamp(100, 1600);
+                self.send_cmd(WorkerCmd::WakeAfterMs(rem_ms));
+                self.note_autosave_wake_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(rem_ms));
+            }
+        }
+    }
+
+    /// 立即静默落盘当前脏笔记（切换笔记/标签/组织、同步、关闭窗口或退出前调用）。
+    pub fn flush_dirty_note_if_needed(&mut self) {
+        if self.is_active_note_dirty() {
+            self.save_active_note_internal(true);
+        }
+    }
+
+    /// 优雅停止后台工作线程：先冲刷未保存笔记与配置，再发送 `Shutdown` 并 `join` 等待全部落盘。
+    pub fn shutdown_worker_gracefully(&mut self) {
+        self.flush_dirty_note_if_needed();
+        if !self.headless_demo && self.worker_tx.is_some() {
+            self.persist_settings();
+        }
+        if let Some(tx) = self.worker_tx.take() {
+            let _ = tx.send(WorkerCmd::Shutdown);
+        }
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+    }
+
     pub fn save_active_note(&mut self) {
+        self.save_active_note_internal(false);
+    }
+
+    fn save_active_note_internal(&mut self, silent: bool) {
+        if silent && !self.is_active_note_dirty() {
+            return;
+        }
         let Some(note_id) = self.selected_note_id else {
             return;
         };
+        let (title, auto_extract) = self
+            .snap
+            .notes
+            .iter()
+            .find(|n| n.id == note_id)
+            .map(|n| (n.title.clone(), n.auto_extract_tasks))
+            .unwrap_or_else(|| (String::new(), true));
         let (body, fmt) = match self.note_editor_mode {
             crate::state::NoteEditorMode::Wysiwyg => {
-                self.note_body_draft = self.note_canvas.to_markdown();
+                if !silent {
+                    self.note_body_draft = self.note_canvas.to_markdown();
+                }
                 self.source_split_dirty = false;
                 (self.note_canvas.to_docxml(), sjgl_core::NoteFormat::Docxml)
             }
@@ -1507,13 +1648,6 @@ impl SjglApp {
                 sjgl_core::NoteFormat::Docxml,
             ),
             crate::state::NoteEditorMode::SourceSplit => {
-                let title = self
-                    .snap
-                    .notes
-                    .iter()
-                    .find(|n| n.id == note_id)
-                    .map(|n| n.title.clone())
-                    .unwrap_or_default();
                 let xml = sjgl_notes::engine::markdown_to_docxml(&self.note_body_draft, &title);
                 self.note_canvas.dirty = false;
                 self.note_canvas.sync_from_note(
@@ -1526,26 +1660,38 @@ impl SjglApp {
                 (xml, sjgl_core::NoteFormat::Docxml)
             }
         };
-        let auto_extract = self
-            .snap
-            .notes
-            .iter()
-            .find(|n| n.id == note_id)
-            .map(|n| n.auto_extract_tasks)
-            .unwrap_or(true);
+        self.note_save_token = self.note_save_token.wrapping_add(1).max(1);
+        let save_token = self.note_save_token;
+        self.note_in_flight_save = Some((note_id, save_token));
         if let Some(n) = self.snap.notes.iter_mut().find(|n| n.id == note_id) {
             n.body = body.clone();
             n.format = fmt;
             n.updated_label = "刚刚".into();
         }
+        self.note_canvas
+            .mark_synced_snapshot(Some(note_id), &title, &body, fmt);
+        self.note_canvas.dirty = false;
+        self.source_split_dirty = false;
+        self.note_last_edit_at = None;
+        self.note_last_dirty_sig = self.active_note_edit_sig();
+        let has_worker = self.worker_tx.is_some();
         self.send_cmd(WorkerCmd::SaveNote {
             note_id,
             body,
             auto_extract,
+            save_token,
+            silent,
         });
-        self.note_canvas.dirty = false;
-        if self.worker_tx.is_none() {
-            self.push_toast(ToastTone::Success, "笔记已保存（D13 锚点演示同步完成）");
+        if !has_worker {
+            self.note_in_flight_save = None;
+            let now_hm = chrono::Local::now().format("%H:%M:%S");
+            self.note_autosave_status = Some(format!(
+                "{} {now_hm}",
+                if silent { "已自动保存" } else { "已保存" }
+            ));
+            if !silent {
+                self.push_toast(ToastTone::Success, "笔记已保存（D13 锚点演示同步完成）");
+            }
         }
     }
 
@@ -1608,6 +1754,7 @@ impl SjglApp {
     }
 
     pub fn sync_now(&mut self) {
+        self.flush_dirty_note_if_needed();
         self.persist_settings();
         let url = self.settings.remote_url.clone();
         let tok = self.settings.remote_token.clone();
@@ -2328,7 +2475,15 @@ impl SjglApp {
                         .notes
                         .iter()
                         .find(|n| n.id == sel_id && !n.is_folder)
-                    && (!self.note_canvas.dirty || self.note_canvas.note_id != Some(sel_id))
+                    && !self.is_active_note_dirty()
+                    && !self.note_in_flight_save.is_some_and(|(id, _)| id == sel_id)
+                    && (self.note_canvas.note_id != Some(sel_id)
+                        || !self.note_canvas.matches_loaded_snapshot(
+                            Some(sel_id),
+                            &note.title,
+                            &note.body,
+                            note.format,
+                        ))
                 {
                     if self.note_editor_mode == crate::state::NoteEditorMode::Wysiwyg
                         || self.note_canvas.note_id != Some(sel_id)
@@ -2375,6 +2530,9 @@ impl SjglApp {
                 self.push_toast(ToastTone::Success, format!("{summary} → {path}"));
             }
             AppMsg::SyncFinished { message, ok } => {
+                if ok {
+                    self.note_canvas.clear_missing_image_cache();
+                }
                 self.push_toast(
                     if ok { ToastTone::Success } else { ToastTone::Danger },
                     message.clone(),
@@ -2395,38 +2553,86 @@ impl SjglApp {
                 note_id,
                 new_body,
                 created_count,
+                save_token,
+                silent,
             } => {
+                let is_authoritative = save_token == 0;
+                let is_current_in_flight =
+                    is_authoritative || self.note_in_flight_save == Some((note_id, save_token));
+                if self.note_in_flight_save == Some((note_id, save_token))
+                    || (is_authoritative
+                        && self.note_in_flight_save.is_some_and(|(id, _)| id == note_id))
+                {
+                    self.note_in_flight_save = None;
+                }
+                let still_clean_same_note = self.selected_note_id == Some(note_id)
+                    && (is_authoritative || (!self.is_active_note_dirty() && is_current_in_flight));
                 let is_xml = sjgl_notes::engine::looks_like_docxml(&new_body);
                 let mut saved_fmt = sjgl_core::NoteFormat::Docxml;
-                if let Some(n) = self.snap.notes.iter_mut().find(|n| n.id == note_id) {
-                    n.body = new_body.clone();
-                    if is_xml {
-                        n.format = sjgl_core::NoteFormat::Docxml;
+                let mut title = String::new();
+                if self.selected_note_id != Some(note_id) || still_clean_same_note {
+                    if let Some(n) = self.snap.notes.iter_mut().find(|n| n.id == note_id) {
+                        n.body = new_body.clone();
+                        if is_xml {
+                            n.format = sjgl_core::NoteFormat::Docxml;
+                        }
+                        saved_fmt = n.format;
+                        title = n.title.clone();
                     }
-                    saved_fmt = n.format;
+                }
+                if still_clean_same_note {
+                    let should_resync_canvas = created_count > 0
+                        || (!silent
+                            && !self.note_canvas.matches_loaded_snapshot(
+                                Some(note_id),
+                                &title,
+                                &new_body,
+                                saved_fmt,
+                            ));
+                    if should_resync_canvas {
+                        self.note_body_draft =
+                            sjgl_notes::engine::doc_to_markdown(&new_body, &title, saved_fmt);
+                        self.source_split_dirty = false;
+                        self.note_canvas.dirty = false;
+                        self.note_canvas
+                            .sync_from_note(Some(note_id), &title, &new_body, saved_fmt);
+                        self.note_canvas.dirty = false;
+                        self.note_canvas.open_block_menu = None;
+                        self.note_canvas.slash_selected_idx = 0;
+                    } else {
+                        self.note_canvas
+                            .mark_synced_snapshot(Some(note_id), &title, &new_body, saved_fmt);
+                    }
+                }
+                let now_hm = chrono::Local::now().format("%H:%M:%S");
+                self.note_autosave_status = Some(format!(
+                    "{} {now_hm}",
+                    if silent { "已自动保存" } else { "已保存" }
+                ));
+                if !silent {
+                    self.push_toast(
+                        ToastTone::Success,
+                        format!("笔记已保存（D13 新同步 {created_count} 项实体）"),
+                    );
+                } else if created_count > 0 {
+                    self.push_toast(
+                        ToastTone::Info,
+                        format!("已自动保存并提取 {created_count} 项 D13 实体"),
+                    );
+                }
+            }
+            AppMsg::NoteSaveFailed {
+                note_id,
+                save_token,
+                error,
+            } => {
+                if self.note_in_flight_save == Some((note_id, save_token)) {
+                    self.note_in_flight_save = None;
                 }
                 if self.selected_note_id == Some(note_id) {
-                    let title = self
-                        .snap
-                        .notes
-                        .iter()
-                        .find(|n| n.id == note_id)
-                        .map(|n| n.title.clone())
-                        .unwrap_or_default();
-                    self.note_body_draft =
-                        sjgl_notes::engine::doc_to_markdown(&new_body, &title, saved_fmt);
-                    self.source_split_dirty = false;
-                    self.note_canvas.dirty = false;
-                    self.note_canvas
-                        .sync_from_note(Some(note_id), &title, &new_body, saved_fmt);
-                    self.note_canvas.dirty = false;
-                    self.note_canvas.open_block_menu = None;
-                    self.note_canvas.slash_selected_idx = 0;
+                    self.note_canvas.dirty = true;
                 }
-                self.push_toast(
-                    ToastTone::Success,
-                    format!("笔记已保存（D13 新同步 {created_count} 项实体）"),
-                );
+                self.push_toast(ToastTone::Danger, format!("笔记保存失败：{error}"));
             }
             AppMsg::NoteCreated { note_id, is_folder } => {
                 if is_folder {
@@ -2542,6 +2748,8 @@ impl App for SjglApp {
 
         // 统一收口渲染全部模态框
         views::modals::render_all(self, ui);
+
+        self.track_note_edit_activity();
 
         if self.pending_image_insert {
             ui.waker().wake();
@@ -2673,6 +2881,9 @@ impl App for SjglApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
+        if window == Window::MAIN {
+            self.flush_dirty_note_if_needed();
+        }
         if window == Window::MAIN && self.settings.close_to_tray && !self.should_quit {
             // Wayland 安全 close-to-tray：严禁 hide_window()，直接允许关闭 Window::MAIN 驻留托盘
             return true;
@@ -2693,7 +2904,7 @@ impl App for SjglApp {
         // 懒初始化 UiBus + 后台 Tokio 工作线程
         if self.bus.is_none() {
             let bus = UiBus::new(self.tx_msg.clone(), waker.clone());
-            let worker_tx = worker::spawn_worker(bus.clone());
+            let (worker_tx, worker_handle) = worker::spawn_worker(bus.clone());
             let _ = worker_tx.send(WorkerCmd::ConnectAndLoad {
                 database_url: self.settings.database_url(),
                 active_org_id: self.settings.active_org_id,
@@ -2705,6 +2916,7 @@ impl App for SjglApp {
             });
             self.bus = Some(bus);
             self.worker_tx = Some(worker_tx);
+            self.worker_handle = Some(worker_handle);
         }
 
         // 懒初始化 SingleInstance 唤醒
@@ -2745,6 +2957,9 @@ impl App for SjglApp {
         while let Ok(msg) = self.rx_msg.try_recv() {
             self.handle_app_msg(msg);
         }
+
+        // 防抖静默自动保存（输入停顿 1.5s 且不在 IME 组合态时触发）
+        self.maybe_trigger_note_autosave();
 
         // 消费托盘事件
         let tray_events: Vec<TrayEvent> = self
@@ -2801,6 +3016,7 @@ impl App for SjglApp {
 
         // Esc 触发关闭主窗（托盘驻留模式，严禁 hide_window()；按需通过 reopen_main 重开）
         if std::mem::take(&mut self.close_requested_by_esc) {
+            self.flush_dirty_note_if_needed();
             self.reopen_main = false;
             if app.windows().contains(&Window::MAIN) {
                 app.close_window(Window::MAIN);
@@ -2820,11 +3036,15 @@ impl App for SjglApp {
         let no_windows = app.windows().is_empty();
         let tray_active = self.settings.close_to_tray && self.tray.is_some();
         if self.should_quit || (no_windows && !tray_active) {
-            if let Some(tx) = self.worker_tx.take() {
-                let _ = tx.send(WorkerCmd::Shutdown);
-            }
+            self.shutdown_worker_gracefully();
             app.quit();
         }
+    }
+}
+
+impl Drop for SjglApp {
+    fn drop(&mut self) {
+        self.shutdown_worker_gracefully();
     }
 }
 
@@ -3035,5 +3255,222 @@ mod tests {
         assert!(app.expanded_note_folders.is_empty());
         app.expand_all_note_folders(true);
         assert_eq!(app.expanded_note_folders.len(), folder_count);
+    }
+
+    #[test]
+    fn dirty_notes_flush_on_switches_and_stale_save_ack_does_not_clobber() {
+        let mut app = SjglApp::new(UiSettings::default(), None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.worker_tx = Some(tx);
+
+        let note_ids: Vec<_> = app
+            .snap
+            .notes
+            .iter()
+            .filter(|n| !n.is_folder)
+            .map(|n| n.id)
+            .collect();
+        assert!(note_ids.len() >= 2, "demo should have at least 2 notes");
+        let n1 = note_ids[0];
+        let n2 = note_ids[1];
+
+        // 1. 切换笔记时自动静默冲刷脏笔记
+        app.select_note(n1);
+        app.note_canvas.dirty = true;
+        app.select_note(n2);
+        let flushed_token = match rx.try_recv().expect("select_note must flush dirty note") {
+            crate::bus::WorkerCmd::SaveNote {
+                note_id,
+                save_token,
+                silent,
+                ..
+            } => {
+                assert_eq!(note_id, n1);
+                assert!(silent);
+                save_token
+            }
+            _ => panic!("expected SaveNote command"),
+        };
+        assert!(flushed_token > 0);
+
+        // 2. 过期 save_token 的 NoteSaved 不得覆盖当前编辑，也不得清掉 dirty 标记
+        app.note_canvas.dirty = true;
+        app.note_in_flight_save = Some((n2, 999));
+        let orig_body = app
+            .snap
+            .notes
+            .iter()
+            .find(|n| n.id == n2)
+            .unwrap()
+            .body
+            .clone();
+        app.handle_app_msg(crate::bus::AppMsg::NoteSaved {
+            note_id: n2,
+            new_body: "<doc><p>STALE</p></doc>".into(),
+            created_count: 0,
+            save_token: 1,
+            silent: true,
+        });
+        assert!(app.note_canvas.dirty, "stale ack must keep dirty=true");
+        assert_eq!(app.note_in_flight_save, Some((n2, 999)));
+        assert_eq!(
+            app.snap.notes.iter().find(|n| n.id == n2).unwrap().body,
+            orig_body
+        );
+
+        // 3. 匹配 token 的静默 NoteSaved 在无新增 D13 实体时不重置 canvas
+        app.note_canvas.dirty = false;
+        let rev_before = app.note_canvas.session.revision();
+        app.handle_app_msg(crate::bus::AppMsg::NoteSaved {
+            note_id: n2,
+            new_body: orig_body.clone(),
+            created_count: 0,
+            save_token: 999,
+            silent: true,
+        });
+        assert_eq!(app.note_in_flight_save, None);
+        assert_eq!(app.note_canvas.session.revision(), rev_before);
+        assert!(app
+            .note_autosave_status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("已自动保存")));
+
+        // 4. NoteSaveFailed 恢复 dirty 标记以便重试
+        app.note_in_flight_save = Some((n2, 1000));
+        app.handle_app_msg(crate::bus::AppMsg::NoteSaveFailed {
+            note_id: n2,
+            save_token: 1000,
+            error: "disk full".into(),
+        });
+        assert!(app.note_canvas.dirty);
+        assert_eq!(app.note_in_flight_save, None);
+
+        // 5. 关闭当前标签时触发冲刷
+        app.close_note_tab(n2);
+        match rx.try_recv().expect("close_note_tab must flush dirty note") {
+            crate::bus::WorkerCmd::SaveNote { note_id, silent, .. } => {
+                assert_eq!(note_id, n2);
+                assert!(silent);
+            }
+            _ => panic!("expected SaveNote command on close_note_tab"),
+        }
+
+        // 6. 切换组织时触发冲刷（先 SaveNote 后 SwitchOrg）
+        let fake_org = uuid::Uuid::new_v4();
+        app.note_canvas.dirty = true;
+        // 避免测试调用 persist_settings 触碰真实 $HOME 配置：标记 headless_demo = true
+        app.headless_demo = true;
+        app.switch_org(fake_org);
+        assert!(matches!(
+            rx.try_recv().expect("flush before SwitchOrg"),
+            crate::bus::WorkerCmd::SaveNote { silent: true, .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("SwitchOrg follows SaveNote"),
+            crate::bus::WorkerCmd::SwitchOrg(id) if id == fake_org
+        ));
+        // 丢弃 mock worker_tx，避免 Drop 再向已关闭通道发消息
+        app.worker_tx = None;
+    }
+
+    #[test]
+    fn worker_shutdown_drains_queued_note_save_and_creates_daily_backup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("sjgl.sqlite");
+        let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+        let (tx_msg, rx_msg) = std::sync::mpsc::channel();
+        let bus = crate::bus::UiBus::new(tx_msg, cpui::Waker::new(|| {}));
+        let (worker_tx, handle) = crate::worker::spawn_worker(bus);
+
+        worker_tx
+            .send(crate::bus::WorkerCmd::ConnectAndLoad {
+                database_url: db_url.clone(),
+                active_org_id: None,
+            })
+            .expect("send connect");
+
+        // 等待首次 SnapshotLoaded 完成（空库初始无笔记），随后创建一篇真实笔记并取回 note_id
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut connected = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(msg) = rx_msg.recv_timeout(std::time::Duration::from_millis(200))
+                && matches!(msg, crate::bus::AppMsg::SnapshotLoaded(_))
+            {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "worker should emit initial SnapshotLoaded");
+
+        worker_tx
+            .send(crate::bus::WorkerCmd::CreateNote {
+                title: "DrainTest".into(),
+                project_id: None,
+                parent_note_id: None,
+                is_folder: false,
+            })
+            .expect("send create note");
+
+        let mut target_note_id = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Ok(msg) = rx_msg.recv_timeout(std::time::Duration::from_millis(200))
+                && let crate::bus::AppMsg::NoteCreated { note_id, .. } = msg
+            {
+                target_note_id = Some(note_id);
+                break;
+            }
+        }
+        let note_id = target_note_id.expect("worker should create initial note");
+
+        // 紧跟 SaveNote 后立刻发送 Shutdown 并 join —— 验证 FIFO 完整排空落盘
+        let marker = "GRACEFUL_SHUTDOWN_PERSISTED_MARKER_42";
+        let xml = sjgl_notes::engine::markdown_to_docxml(&format!("# Title\n\n{marker}"), "Title");
+        worker_tx
+            .send(crate::bus::WorkerCmd::SaveNote {
+                note_id,
+                body: xml,
+                auto_extract: false,
+                save_token: 77,
+                silent: true,
+            })
+            .expect("send save");
+        worker_tx
+            .send(crate::bus::WorkerCmd::Shutdown)
+            .expect("send shutdown");
+        drop(worker_tx);
+        handle.join().expect("worker thread join");
+
+        // 验证每日滚动备份文件已自动生成
+        let backup_dir = tmp.path().join("backups");
+        let backups: Vec<_> = std::fs::read_dir(&backup_dir)
+            .expect("backup dir should exist")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".sqlite"))
+            .collect();
+        assert!(!backups.is_empty(), "expected daily rolling backup file");
+
+        // 重新打开磁盘 SQLite 验证 SaveNote 确已持久化
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let db = sjgl_core::backend::SjglBackend::connect(&db_url, "verify-drain")
+                .await
+                .expect("reopen db");
+            use sea_orm::EntityTrait;
+            let saved = sjgl_core::entities::notes::Entity::find_by_id(note_id)
+                .one(db.db())
+                .await
+                .expect("query note")
+                .expect("note exists");
+            assert!(
+                saved.body.contains(marker),
+                "expected persisted marker in body: {}",
+                saved.body
+            );
+        });
     }
 }
