@@ -1992,9 +1992,16 @@ async fn time_entries_update_multiple(
     Json(body): Json<sjgl_core::requests::TimeEntryUpdateMultipleBody>,
 ) -> ApiResult<Json<Value>> {
     let perms = require_org_member(&state.db, auth.user.id, org_id).await?;
-    if body.ids.is_empty() || body.ids.len() > 500 {
+    let mut seen = std::collections::HashSet::with_capacity(body.ids.len());
+    let mut unique_ids = Vec::with_capacity(body.ids.len());
+    for id in body.ids {
+        if seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+    if unique_ids.is_empty() || unique_ids.len() > 500 {
         return Err(ApiError::bad_request(
-            "ids must contain between 1 and 500 time entry ids",
+            "ids must contain between 1 and 500 unique time entry ids",
         ));
     }
     let ch = body.changes;
@@ -2017,7 +2024,7 @@ async fn time_entries_update_multiple(
     };
     let repos = Repositories { db: &state.db };
     let can_update_all = has_permission(&perms, "time-entries:update:all");
-    for &id in &body.ids {
+    for &id in &unique_ids {
         let entry = repos
             .time_entry_find_in_org(id, org_id)
             .await?
@@ -2027,28 +2034,24 @@ async fn time_entries_update_multiple(
         }
     }
     let backend = SjglBackend::new(state.db.clone(), &state.device_id);
-    let description = ch.description.flatten();
-    let tags = ch.tags.flatten();
-    let mut updated_rows = Vec::with_capacity(body.ids.len());
-    for id in body.ids {
-        let updated = backend
-            .update_time_entry_with_color(
-                org_id,
-                id,
-                ch.member_id,
-                ch.project_id,
-                ch.task_id,
-                None,
-                None,
-                ch.billable,
-                ch.type_.clone(),
-                description.clone(),
-                tags.clone(),
-                color_patch,
-            )
-            .await?;
-        updated_rows.push(resources::time_entry_json(&updated));
-    }
+    let updated_models = backend
+        .update_time_entries_multiple_with_color(
+            org_id,
+            &unique_ids,
+            ch.member_id,
+            ch.project_id,
+            ch.task_id,
+            ch.billable,
+            ch.type_,
+            ch.description.flatten(),
+            ch.tags.flatten(),
+            color_patch,
+        )
+        .await?;
+    let updated_rows: Vec<Value> = updated_models
+        .iter()
+        .map(resources::time_entry_json)
+        .collect();
     publish_org_dirty(&state, org_id).await;
     Ok(Json(json!({
         "updated": updated_rows.len(),
@@ -3614,7 +3617,7 @@ async fn settings_update(
             }
         }
     }
-    if key == sjgl_core::timeline_colors::TIMELINE_COLOR_PREFS_KEY {
+    let value_to_save = if key == sjgl_core::timeline_colors::TIMELINE_COLOR_PREFS_KEY {
         if !body.value.is_object() {
             return Err(ApiError::bad_request(
                 "timeline.color_prefs must be a JSON object",
@@ -3649,7 +3652,12 @@ async fn settings_update(
                 "timeline.color_prefs RGB color out of range",
             ));
         }
-    }
+        serde_json::to_value(parsed.normalized()).map_err(|e| {
+            ApiError::bad_request(format!("serialize normalized timeline.color_prefs: {e}"))
+        })?
+    } else {
+        body.value
+    };
     let org_id = match body.organization_id {
         Some(oid) => oid,
         None => active_org_for_user(&state.db, &auth.user).await?.1.id,
@@ -3660,7 +3668,7 @@ async fn settings_update(
             org_id,
             &body.scope,
             key,
-            body.value,
+            value_to_save,
             Some(auth.user.id),
             Some(&state.device_id),
         )

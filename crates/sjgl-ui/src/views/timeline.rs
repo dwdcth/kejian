@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use chrono::Timelike;
-use cpui::{Color, IconName, Sizing, Style, Tone, Ui};
+use cpui::{Color, CursorIcon, IconName, Sizing, Style, Tone, Ui};
 
 use crate::app::SjglApp;
 use crate::state::{format_zh_date_badge, BlockKind, Tab, TimelineColorTab, TimelineRange};
@@ -21,6 +21,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let border = t.border;
     let danger = t.danger;
+    let radius_sm = t.radius_sm;
     let unassigned_legend = Color::hex(app.snap.timeline_color_prefs.unassigned_color);
     let planned_legend = Color::hex(app.snap.timeline_color_prefs.planned_color).alpha(0.6);
     let fixed_legend = Color::hex(app.snap.timeline_color_prefs.fixed_color).alpha(0.55);
@@ -60,6 +61,7 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     let mut clear_tag_color: Option<String> = None;
     let mut shift_delta = 0i64;
     let mut jump_today = false;
+    let mut jump_now = false;
     let mut zoom_op: Option<&'static str> = None;
     let mut set_tag_filter: Option<Option<String>> = None;
     let mut start_tag_timer: Option<String> = None;
@@ -257,7 +259,9 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                         legend_dot(ui, unassigned_legend, "实际");
                                         legend_dot(ui, planned_legend, "计划");
                                         legend_dot(ui, fixed_legend, "固定");
-                                        legend_dot(ui, danger, &format!("Now {now_hhmm}"));
+                                        if now_jump_pill(ui, danger, radius_sm, &now_hhmm) {
+                                            jump_now = true;
+                                        }
                                     });
                                 });
                             divider_h(ui, border);
@@ -594,7 +598,9 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
                                 legend_dot(ui, unassigned_legend, "实际");
                                 legend_dot(ui, planned_legend, "计划");
                                 legend_dot(ui, fixed_legend, "固定");
-                                legend_dot(ui, danger, &format!("Now {now_hhmm}"));
+                                if now_jump_pill(ui, danger, radius_sm, &now_hhmm) {
+                                    jump_now = true;
+                                }
                             });
                         });
 
@@ -649,6 +655,10 @@ pub fn render_main(app: &mut SjglApp, ui: &mut Ui<'_>) {
     }
     if jump_today {
         app.timeline_jump_today();
+    }
+    if jump_now {
+        app.timeline_jump_today();
+        app.timeline_canvas.focus_minute(now_min_actual as f32);
     }
     if let Some(op) = zoom_op {
         match op {
@@ -1262,4 +1272,28 @@ fn legend_dot(ui: &mut Ui<'_>, color: Color, label: &str) {
             .children(|_| {});
         ui.text(label).text_sm().muted();
     });
+}
+
+fn now_jump_pill(ui: &mut Ui<'_>, danger: Color, radius: f32, now_hhmm: &str) -> bool {
+    let st = Style::row()
+        .px(8)
+        .py(3)
+        .gap(5)
+        .items_center()
+        .rounded(radius)
+        .border(1, danger.alpha(0.35))
+        .bg(danger.alpha(0.08));
+    let ((), resp) = ui.container(st).children_with_response(|ui| {
+        ui.container(Style::row().w(8).h(8).rounded(4).bg(danger))
+            .children(|_| {});
+        ui.text(format!("现在 {now_hhmm}"))
+            .text_sm()
+            .font_medium()
+            .text_color(danger);
+    });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(&resp, "点击定位到当前时间");
+    resp.clicked()
 }

@@ -256,6 +256,23 @@ impl TimelineCanvasState {
             .clamp(0.0, MAX_VIEW_SPAN_MIN - self.view_span_min);
     }
 
+    /// 将视口纵向居中定位到指定分钟（如当前时刻）。
+    /// 若当前处于近似 24h 全景视图（跨度 >= 1200 分钟），自动收窄为 8 小时（480 分钟）聚焦窗口以便清晰查看；
+    /// 否则保留用户当前缩放跨度。
+    pub fn focus_minute(&mut self, target_min: f32) {
+        if !target_min.is_finite() {
+            return;
+        }
+        let target = target_min.clamp(0.0, MAX_VIEW_SPAN_MIN);
+        let span = if self.view_span_min >= 1200.0 {
+            480.0
+        } else {
+            self.view_span_min.clamp(MIN_VIEW_SPAN_MIN, MAX_VIEW_SPAN_MIN)
+        };
+        self.view_span_min = span;
+        self.view_start_min = (target - span * 0.5).clamp(0.0, MAX_VIEW_SPAN_MIN - span);
+    }
+
     /// 围绕画布纵向比例 `anchor_y_frac`（0..=1）平滑缩放时间范围。
     pub fn zoom_around(&mut self, factor: f32, anchor_y_frac: f32) {
         if !factor.is_finite() || factor <= 0.0 {

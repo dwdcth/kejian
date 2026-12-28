@@ -11,7 +11,9 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, header};
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
-use sjgl_core::auth::{bearer_token, permissions_in_org, require_verified, user_by_token};
+use sjgl_core::auth::{
+    bearer_token, permissions_in_org, require_verified, token_auth_by_token,
+};
 use sjgl_core::entities::{members, organizations, sessions, users};
 use sjgl_core::permissions::require_permission;
 use sjgl_core::{SjglError, SjglResult};
@@ -28,7 +30,39 @@ const SESSION_TTL_SECS: i64 = 30 * 24 * 3600;
 pub struct AuthUser {
     pub user: users::Model,
     pub token_id: Option<String>,
+    /// Bearer 令牌授权的 `scopes`（Cookie Web 会话为 `None`，直接受 RBAC 约束）。
+    pub token_scopes: Option<Vec<String>>,
     pub session_id: Option<String>,
+}
+
+impl AuthUser {
+    /// 校验令牌是否具备指定 scope；Cookie 会话直接放行。
+    pub fn require_scope(&self, required: &str) -> Result<(), ApiError> {
+        if let Some(ref scopes) = self.token_scopes
+            && !scopes.iter().any(|s| s == required || s == "*")
+        {
+            return Err(ApiError::forbidden(format!(
+                "token lacks required scope: {required}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn required_scope_for_request(method: &axum::http::Method, path: &str) -> &'static str {
+    match *method {
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS => "read",
+        axum::http::Method::POST => {
+            if path == "/mcp" || path == "/api/v1/auth/logout" {
+                "read"
+            } else {
+                "create"
+            }
+        }
+        axum::http::Method::PUT | axum::http::Method::PATCH => "update",
+        axum::http::Method::DELETE => "delete",
+        _ => "read",
+    }
 }
 
 /// 可选认证（供 `GET /`、`GET /web` 判断渲染登录页或工作台）。
@@ -91,13 +125,14 @@ pub(crate) async fn resolve_auth_from_headers(
         .and_then(|v| v.to_str().ok())
     {
         let token = bearer_token(auth_hdr).ok_or_else(ApiError::unauthorized)?;
-        let user = user_by_token(db, token)
+        let auth_tok = token_auth_by_token(db, token)
             .await?
             .ok_or_else(ApiError::unauthorized)?;
-        require_verified(&user)?;
+        require_verified(&auth_tok.user)?;
         return Ok(Some(AuthUser {
-            user,
-            token_id: Some(token.to_string()),
+            user: auth_tok.user,
+            token_id: Some(auth_tok.token_id),
+            token_scopes: Some(auth_tok.scopes),
             session_id: None,
         }));
     }
@@ -110,6 +145,7 @@ pub(crate) async fn resolve_auth_from_headers(
         return Ok(Some(AuthUser {
             user,
             token_id: None,
+            token_scopes: None,
             session_id: Some(sid),
         }));
     }
@@ -124,9 +160,11 @@ impl FromRequestParts<ServerState> for AuthUser {
         parts: &mut Parts,
         state: &ServerState,
     ) -> Result<Self, Self::Rejection> {
-        resolve_auth_from_headers(&state.db, &parts.headers)
+        let auth = resolve_auth_from_headers(&state.db, &parts.headers)
             .await?
-            .ok_or_else(ApiError::unauthorized)
+            .ok_or_else(ApiError::unauthorized)?;
+        auth.require_scope(required_scope_for_request(&parts.method, parts.uri.path()))?;
+        Ok(auth)
     }
 }
 
@@ -161,15 +199,18 @@ impl FromRequestParts<ServerState> for BearerAuthUser {
             .and_then(|v| v.to_str().ok())
             .ok_or_else(ApiError::unauthorized)?;
         let token = bearer_token(auth_hdr).ok_or_else(ApiError::unauthorized)?;
-        let user = user_by_token(&state.db, token)
+        let auth_tok = token_auth_by_token(&state.db, token)
             .await?
             .ok_or_else(ApiError::unauthorized)?;
-        require_verified(&user)?;
-        Ok(BearerAuthUser(AuthUser {
-            user,
-            token_id: Some(token.to_string()),
+        require_verified(&auth_tok.user)?;
+        let auth = AuthUser {
+            user: auth_tok.user,
+            token_id: Some(auth_tok.token_id),
+            token_scopes: Some(auth_tok.scopes),
             session_id: None,
-        }))
+        };
+        auth.require_scope(required_scope_for_request(&parts.method, parts.uri.path()))?;
+        Ok(BearerAuthUser(auth))
     }
 }
 

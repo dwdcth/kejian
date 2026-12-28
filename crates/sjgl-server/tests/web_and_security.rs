@@ -1703,6 +1703,7 @@ async fn p2_token_default_scopes_settings_validation_and_bulk_time_entry_color()
     assert_eq!(bulk_json["data"][1]["color"], "#16A34A");
 
     let bulk_forbidden = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("PUT")
@@ -1721,5 +1722,226 @@ async fn p2_token_default_scopes_settings_validation_and_bulk_time_entry_color()
         .await
         .unwrap();
     assert_eq!(bulk_forbidden.status(), StatusCode::FORBIDDEN);
+
+    // 4. 默认 read-only PAT 可读/list MCP，但写/改/删 REST 与 MCP 写工具必须被拒
+    let ro_raw = created_tok["access_token"].as_str().unwrap();
+    let ro_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/tokens")
+                .header(header::AUTHORIZATION, format!("Bearer {ro_raw}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_get.status(), StatusCode::OK);
+
+    let ro_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/organizations/{}/projects", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {ro_raw}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "Denied" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_post.status(), StatusCode::FORBIDDEN);
+
+    let ro_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/organizations/{}/time-entries", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {ro_raw}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "ids": [e1.id], "changes": { "color": "#111111" } }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_put.status(), StatusCode::FORBIDDEN);
+
+    let ro_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/organizations/{}/time-entries/{}", org_a.id, e1.id))
+                .header(header::AUTHORIZATION, format!("Bearer {ro_raw}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_del.status(), StatusCode::FORBIDDEN);
+
+    let ro_mcp_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {ro_raw}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_mcp_list.status(), StatusCode::OK);
+
+    let ro_mcp_write = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {ro_raw}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": { "name": "start_timer", "arguments": { "description": "blocked" } }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_mcp_write.status(), StatusCode::OK);
+    let ro_mcp_json: Value = serde_json::from_str(&body_text(ro_mcp_write).await).unwrap();
+    assert_eq!(ro_mcp_json["error"]["code"], -32003);
+
+    // 5. settings_update 落库应使用 parsed.normalized()（"#Dev" -> "dev"）
+    let norm_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "organization_id": org_a.id,
+                        "key": "timeline.color_prefs",
+                        "scope": "synced",
+                        "value": { "priority": "TagFirst", "tag_colors": { "#Dev": 255 } },
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(norm_resp.status(), StatusCode::OK);
+    let norm_json: Value = serde_json::from_str(&body_text(norm_resp).await).unwrap();
+    assert_eq!(norm_json["data"]["value"]["tag_colors"]["dev"], 255);
+    assert!(norm_json["data"]["value"]["tag_colors"].get("#Dev").is_none());
+
+    // 6. 批量工时更新：重复 ID 去重；夹带不存在 ID 整批失败且不产生部分修改
+    let dedup_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/organizations/{}/time-entries", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "ids": [e1.id, e1.id, e2.id],
+                        "changes": { "color": "#0284c7" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dedup_resp.status(), StatusCode::OK);
+    let dedup_json: Value = serde_json::from_str(&body_text(dedup_resp).await).unwrap();
+    assert_eq!(dedup_json["updated"], 2);
+
+    let partial_fail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/organizations/{}/time-entries", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "ids": [e1.id, Uuid::new_v4()],
+                        "changes": { "color": "#000000" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial_fail.status(), StatusCode::NOT_FOUND);
+    let e1_after = repos.time_entry_find_in_org(e1.id, org_a.id).await.unwrap().unwrap();
+    assert_eq!(e1_after.color.as_deref(), Some("#0284C7"));
+
+    // 7. projects_delete 软删并发布 Delete 墓碑进 change_log
+    let proj_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/organizations/{}/projects", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "TempEmpty", "color": "#2563EB", "is_billable": false })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proj_resp.status(), StatusCode::CREATED);
+    let proj_json: Value = serde_json::from_str(&body_text(proj_resp).await).unwrap();
+    let proj_id = Uuid::parse_str(proj_json["data"]["id"].as_str().unwrap()).unwrap();
+
+    let del_proj_resp = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/organizations/{}/projects/{}", org_a.id, proj_id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_proj_resp.status(), StatusCode::OK);
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let proj_row = sjgl_core::entities::projects::Entity::find_by_id(proj_id)
+        .one(&app_ctx.state.db)
+        .await
+        .unwrap()
+        .expect("project row preserved as tombstone");
+    assert!(proj_row.deleted_at.is_some());
+    let logs = sjgl_core::entities::change_log::Entity::find()
+        .filter(sjgl_core::entities::change_log::Column::OrganizationId.eq(org_a.id))
+        .filter(sjgl_core::entities::change_log::Column::EntityId.eq(proj_id))
+        .all(&app_ctx.state.db)
+        .await
+        .unwrap();
+    assert!(logs.iter().any(|l| l.op == "delete"));
     let _ = bob_member;
 }

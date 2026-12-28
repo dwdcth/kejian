@@ -19,11 +19,19 @@ pub fn bearer_token(header_value: &str) -> Option<&str> {
     header_value.strip_prefix("Bearer ")
 }
 
-/// token → 用户（Passport 语义：未吊销、未过期；用户非 placeholder）。
-pub async fn user_by_token(
+/// 经 Bearer 令牌认证后的上下文（含公开 `token_id` 与解析后的 `scopes`）。
+#[derive(Clone, Debug)]
+pub struct AuthenticatedToken {
+    pub user: users::Model,
+    pub token_id: String,
+    pub scopes: Vec<String>,
+}
+
+/// token → 用户、公开 token_id 及 scopes（未吊销、未过期；用户非 placeholder）。
+pub async fn token_auth_by_token(
     db: &DatabaseConnection,
     token: &str,
-) -> SjglResult<Option<users::Model>> {
+) -> SjglResult<Option<AuthenticatedToken>> {
     if token.is_empty() {
         return Ok(None);
     }
@@ -44,10 +52,31 @@ pub async fn user_by_token(
         .await?;
     let Some(token_row) = token_row else { return Ok(None) };
     let Some(user_id) = token_row.user_id else { return Ok(None) };
-    Ok(users::Entity::find_by_id(user_id)
+    let Some(user) = users::Entity::find_by_id(user_id)
         .one(db)
         .await?
-        .filter(|u| !u.is_placeholder))
+        .filter(|u| !u.is_placeholder)
+    else {
+        return Ok(None);
+    };
+    let scopes: Vec<String> = token_row
+        .scopes
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    Ok(Some(AuthenticatedToken {
+        user,
+        token_id: token_row.id,
+        scopes,
+    }))
+}
+
+/// token → 用户（Passport 语义：未吊销、未过期；用户非 placeholder）。
+pub async fn user_by_token(
+    db: &DatabaseConnection,
+    token: &str,
+) -> SjglResult<Option<users::Model>> {
+    Ok(token_auth_by_token(db, token).await?.map(|t| t.user))
 }
 
 /// 'verified' 中间件等价物。

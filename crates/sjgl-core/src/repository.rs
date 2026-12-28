@@ -891,16 +891,29 @@ impl Repositories<'_> {
             .is_some())
     }
 
-    /// PHP destroy: 事务删除 project members 后删 project。
+    /// 事务删除 project members 后软删 project（保留墓碑供离线同步传播）。
     pub async fn project_destroy(&self, project_id: Uuid) -> SjglResult<()> {
+        let Some(proj) = projects::Entity::find_by_id(project_id)
+            .filter(projects::Column::DeletedAt.is_null())
+            .one(self.db)
+            .await?
+        else {
+            return Ok(());
+        };
+        let now = Utc::now().naive_utc();
+        let next_ver = proj.sync_version + 1;
         let txn = self.db.begin().await?;
         project_members::Entity::delete_many()
             .filter(project_members::Column::ProjectId.eq(project_id))
             .exec(&txn)
             .await?;
-        projects::Entity::delete_by_id(project_id)
-            .exec(&txn)
-            .await?;
+        let mut am: projects::ActiveModel = proj.into();
+        am = am.reset_all();
+        am.deleted_at = sea_orm::Set(Some(now));
+        am.updated_at = sea_orm::Set(Some(now));
+        am.sync_seq = sea_orm::Set(0);
+        am.sync_version = sea_orm::Set(next_ver);
+        am.update(&txn).await?;
         txn.commit().await?;
         Ok(())
     }
@@ -2294,8 +2307,14 @@ impl Repositories<'_> {
 
     /// 为用户签发个人访问令牌（Passport 个人访问语义；统一委托 `oauth::Passport` 仅存哈希）。
     pub async fn issue_token(&self, user: &users::Model, name: &str) -> SjglResult<String> {
+        let scopes = [
+            "read".to_string(),
+            "create".to_string(),
+            "update".to_string(),
+            "delete".to_string(),
+        ];
         let issued = crate::oauth::Passport { db: self.db }
-            .create_personal_access_token(user.id, name, &[])
+            .create_personal_access_token(user.id, name, &scopes)
             .await?;
         Ok(issued.access_token)
     }

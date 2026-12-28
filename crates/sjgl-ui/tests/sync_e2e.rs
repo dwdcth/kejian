@@ -1572,3 +1572,71 @@ async fn rbac_rejected_push_protects_local_edit_and_records_last_error() {
         st.last_error
     );
 }
+
+#[tokio::test]
+async fn push_applied_without_applied_seq_returns_error() {
+    use axum::{Json, Router, routing::post};
+
+    let mock_app = Router::new().route(
+        "/api/v1/sync/push",
+        post(|| async {
+            Json(serde_json::json!({
+                "outcomes": [{
+                    "applied_seq": null,
+                    "new_version": 1,
+                    "result": { "kind": "applied" }
+                }]
+            }))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = connect_desktop(&tmp, "missing-seq.sqlite", "dev-missing-seq").await;
+    let (user, org) = dev
+        .bootstrap_local_user("MockUser", "mock-seq@example.com", "pw123456")
+        .await
+        .unwrap();
+    let now = Utc::now().naive_utc();
+    projects::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set("PendingPush".into()),
+        color: Set("#2563EB".into()),
+        is_public: Set(true),
+        is_billable: Set(false),
+        spent_time: Set(0),
+        organization_id: Set(org.id),
+        created_at: Set(Some(now)),
+        updated_at: Set(Some(now)),
+        sync_seq: Set(0),
+        sync_version: Set(1),
+        ..Default::default()
+    }
+    .insert(dev.db())
+    .await
+    .unwrap();
+
+    let err = sync_once(dev.db(), dev.device_id(), org.id, user.id, &url, "mock-tok", 200)
+        .await
+        .expect_err("Applied with applied_seq=null must error");
+    assert!(
+        err.to_string().contains("applied_seq"),
+        "unexpected error: {err}"
+    );
+    let st = sync_state::Entity::find_by_id(org.id)
+        .one(dev.db())
+        .await
+        .unwrap()
+        .expect("sync_state saved");
+    assert!(
+        st.last_error.as_deref().is_some_and(|e| e.contains("applied_seq")),
+        "last_error missing applied_seq: {:?}",
+        st.last_error
+    );
+    handle.abort();
+}

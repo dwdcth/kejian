@@ -840,3 +840,35 @@ fn worker_persists_timeline_color_prefs_and_project_color_roundtrip() {
         assert!(rows.iter().all(|r| r.color.is_none()));
     });
 }
+
+#[test]
+fn focus_minute_centers_current_time_and_handles_panoramic_and_edges() {
+    let mut canvas = TimelineCanvasState::default();
+    canvas.view_start_min = 60.0;
+    canvas.view_span_min = 360.0;
+
+    // 缩放窗口内定位：保持当前跨度并居中到 19:04 (1144)
+    canvas.focus_minute(1144.0);
+    assert!((canvas.view_span_min - 360.0).abs() < 1e-3);
+    assert!((canvas.view_start_min - 964.0).abs() < 1e-3);
+
+    // 24h 全景视图定位：自动收窄到 8 小时 (480) 聚焦窗口并居中到 19:04
+    canvas.fit_full_day();
+    assert!((canvas.view_span_min - 1440.0).abs() < 1e-3);
+    canvas.focus_minute(1144.0);
+    assert!((canvas.view_span_min - 480.0).abs() < 1e-3);
+    assert!((canvas.view_start_min - 904.0).abs() < 1e-3);
+
+    // 日边界夹紧
+    canvas.focus_minute(10.0);
+    assert!((canvas.view_start_min - 0.0).abs() < 1e-3);
+    canvas.focus_minute(1430.0);
+    assert!((canvas.view_start_min + canvas.view_span_min - 1440.0).abs() < 1e-3);
+
+    // 非法浮点输入保持视口不变
+    let prev_start = canvas.view_start_min;
+    let prev_span = canvas.view_span_min;
+    canvas.focus_minute(f32::NAN);
+    assert_eq!(canvas.view_start_min, prev_start);
+    assert_eq!(canvas.view_span_min, prev_span);
+}

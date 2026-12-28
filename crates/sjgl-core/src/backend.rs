@@ -599,6 +599,228 @@ impl SjglBackend {
         Ok(updated)
     }
 
+    /// 原子批量更新多条工时条目（所有校验均在开启事务前完成，单事务落库并去重重算工时）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_time_entries_multiple_with_color(
+        &self,
+        organization_id: Uuid,
+        entry_ids: &[Uuid],
+        member_id: Option<Uuid>,
+        project_id: Option<Option<Uuid>>,
+        task_id: Option<Option<Uuid>>,
+        billable: Option<bool>,
+        type_: Option<String>,
+        description: Option<String>,
+        tags: Option<Vec<Uuid>>,
+        color: Option<Option<&str>>,
+    ) -> SjglResult<Vec<time_entries::Model>> {
+        let color_patch: Option<Option<String>> = match color {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(
+                        crate::timeline_colors::normalize_hex_color(trimmed).ok_or_else(|| {
+                            SjglError::BadRequest(
+                                "invalid color format, expected #RRGGBB".into(),
+                            )
+                        })?,
+                    ))
+                }
+            }
+        };
+
+        let resulting_type = match type_.as_deref() {
+            Some("break") => Some(crate::db_enums::TimeEntryType::Break),
+            Some("work") => Some(crate::db_enums::TimeEntryType::Work),
+            None => None,
+            Some(_) => return Err(SjglError::BadRequest("type is invalid".into())),
+        };
+
+        let repos = self.repos();
+        if resulting_type == Some(crate::db_enums::TimeEntryType::Break) {
+            let org = repos.find_organization(organization_id).await?;
+            if !org.breaks_enabled {
+                return Err(SjglError::BadRequest(
+                    "Breaks are disabled for this organization.".into(),
+                ));
+            }
+        }
+        if let Some(mid) = member_id
+            && repos.find_member_in_org(mid, organization_id).await?.is_none()
+        {
+            return Err(SjglError::BadRequest("member not found in organization".into()));
+        }
+        if let Some(Some(pid)) = project_id
+            && !repos.project_exists(pid, organization_id, None).await?
+        {
+            return Err(SjglError::BadRequest("project not found in organization".into()));
+        }
+        let target_task = match task_id {
+            Some(Some(tid)) => Some(
+                repos
+                    .task_find_in_org(tid, organization_id)
+                    .await?
+                    .ok_or_else(|| SjglError::BadRequest("task not found in organization".into()))?,
+            ),
+            _ => None,
+        };
+        if let Some(ref tags) = tags
+            && !repos.tags_exist_in_org(tags, organization_id).await?
+        {
+            return Err(SjglError::BadRequest("tags not found in organization".into()));
+        }
+        let fixed_client = if let Some(Some(pid)) = project_id {
+            Some(repos.project_client_id(pid).await?)
+        } else if matches!(project_id, Some(None)) {
+            Some(None)
+        } else {
+            None
+        };
+
+        // 事务前预加载并完成全部关联校验（防 SQLite max_connections(1) 死锁）。
+        struct PreparedEntry {
+            entry: time_entries::Model,
+            new_member: Uuid,
+            new_project: Option<Uuid>,
+            new_task: Option<Uuid>,
+            new_client: Option<Uuid>,
+            new_rate: Option<i32>,
+        }
+        let mut prepared = Vec::with_capacity(entry_ids.len());
+        let policy = if member_id.is_some() {
+            Some(self.timer_policy(organization_id).await?)
+        } else {
+            None
+        };
+        for &entry_id in entry_ids {
+            let entry = repos
+                .time_entry_find_in_org(entry_id, organization_id)
+                .await?
+                .ok_or_else(|| SjglError::NotFound("time entry".into()))?;
+            let new_member = member_id.unwrap_or(entry.member_id);
+            let new_project = match project_id {
+                Some(p) => p,
+                None => entry.project_id,
+            };
+            let new_task = match task_id {
+                Some(t) => t,
+                None => entry.task_id,
+            };
+            if let Some(ref t) = target_task
+                && let Some(pid) = new_project
+                && t.project_id != Some(pid)
+            {
+                return Err(SjglError::BadRequest(
+                    "task does not belong to the given project".into(),
+                ));
+            }
+            if let Some(ref pol) = policy {
+                let start_utc = chrono::Utc.from_utc_datetime(&entry.start);
+                let end_utc = entry.end_.map(|e| chrono::Utc.from_utc_datetime(&e));
+                let overlap = repos
+                    .overlap_exists(organization_id, new_member, start_utc, end_utc, Some(entry_id))
+                    .await?;
+                pol.check_move(overlap)?;
+            }
+            let new_billable = billable.unwrap_or(entry.billable);
+            let rate_inputs_changed =
+                billable.is_some() || project_id.is_some() || member_id.is_some();
+            let new_rate = if rate_inputs_changed {
+                if new_billable {
+                    repos
+                        .billable_rate_cascade(organization_id, new_member, new_project)
+                        .await?
+                } else {
+                    None
+                }
+            } else {
+                entry.billable_rate
+            };
+            let new_client = fixed_client.unwrap_or(entry.client_id);
+            prepared.push(PreparedEntry {
+                entry,
+                new_member,
+                new_project,
+                new_task,
+                new_client,
+                new_rate,
+            });
+        }
+
+        let now = Utc::now().naive_utc();
+        let tags_json = tags
+            .as_ref()
+            .map(|ts| serde_json::to_value(ts.clone()).unwrap_or_default());
+        let mut affected_projects = std::collections::BTreeSet::new();
+        let mut affected_tasks = std::collections::BTreeSet::new();
+        let mut updated_rows = Vec::with_capacity(prepared.len());
+
+        let txn = self.db.begin().await?;
+        for item in prepared {
+            if let Some(pid) = item.entry.project_id {
+                affected_projects.insert(pid);
+            }
+            if let Some(tid) = item.entry.task_id {
+                affected_tasks.insert(tid);
+            }
+            if let Some(pid) = item.new_project {
+                affected_projects.insert(pid);
+            }
+            if let Some(tid) = item.new_task {
+                affected_tasks.insert(tid);
+            }
+            let next_ver = item.entry.sync_version + 1;
+            let mut active: time_entries::ActiveModel = item.entry.into();
+            active = active.reset_all();
+            if member_id.is_some() {
+                active.member_id = Set(item.new_member);
+            }
+            if project_id.is_some() {
+                active.project_id = Set(item.new_project);
+                active.client_id = Set(item.new_client);
+            }
+            if task_id.is_some() {
+                active.task_id = Set(item.new_task);
+            }
+            if let Some(b) = billable {
+                active.billable = Set(b);
+                active.billable_rate = Set(item.new_rate);
+            }
+            if project_id.is_some() || member_id.is_some() {
+                active.billable_rate = Set(item.new_rate);
+            }
+            if let Some(ref t) = type_ {
+                active.type_ = Set(t.clone());
+            }
+            if let Some(ref d) = description {
+                active.description = Set(d.clone());
+            }
+            if let Some(ref tj) = tags_json {
+                active.tags = Set(tj.clone());
+            }
+            if let Some(ref c_val) = color_patch {
+                active.color = Set(c_val.clone());
+            }
+            active.updated_at = Set(Some(now));
+            active.sync_seq = Set(0);
+            active.sync_version = Set(next_ver);
+            active.apply_saving_rules();
+            updated_rows.push(active.update(&txn).await?);
+        }
+        for pid in affected_projects {
+            recalc_spent_time_on(&txn, Some(pid), None).await?;
+        }
+        for tid in affected_tasks {
+            recalc_spent_time_on(&txn, None, Some(tid)).await?;
+        }
+        txn.commit().await?;
+        Ok(updated_rows)
+    }
+
     /// 更新或清除单条工时条目的独立显示颜色（`None` 或空串清空为 `NULL`）。
     pub async fn set_time_entry_color(
         &self,
