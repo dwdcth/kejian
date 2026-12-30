@@ -15,7 +15,7 @@
 5. **SQLite 前缀查询坑（来自 pagico3 事故）**：`LIKE 'A-%'` 中 `-` 是字面字符，前缀序号匹配必须用 `GLOB prefix || '[0-9]*'`，禁止用 `_ =` 吞掉初始化/序号查询错误。
 6. **CPUI 0.4.3 桌面端红线**：
    - 默认保持 `decorations(true)` 原生标题栏，严禁在 macOS 上自绘右侧 `[−][□][×]`。
-   - `APP_ID = "io.sjgl.desktop"` 在 `Options::app_id`、`Tray`、`GlobalShortcuts`、`SingleInstance` 必须完全一致。
+   - `APP_ID = "io.kejian.desktop"` 在 `Options::app_id`、`Tray`、`GlobalShortcuts`、`SingleInstance` 必须完全一致。
    - Close-to-tray 严禁调用 `hide_window()`；走关闭 `Window::MAIN` + `reopen_main` 状态位。
    - `ui.file_dialog_result("key")` 必须在视图顶层每帧无条件轮询。
    - 循环渲染交互控件外层必须包 `ui.key(stable_id, |ui| ...)`。

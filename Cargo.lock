@@ -2470,6 +2470,197 @@ dependencies = [
 ]
 
 [[package]]
+name = "kejian-ai"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "hmac",
+ "kejian-core",
+ "kejian-notes",
+ "kejian-sched",
+ "kejian-sync",
+ "reqwest",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kejian-cli"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "kejian-ai",
+ "kejian-core",
+ "kejian-import",
+ "kejian-notes",
+ "kejian-sched",
+ "kejian-server",
+ "kejian-sync",
+ "reqwest",
+ "sea-orm",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "kejian-core"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "chrono",
+ "chrono-tz",
+ "fdl_core",
+ "hmac",
+ "lettre",
+ "md-5",
+ "object_store",
+ "rand 0.8.8",
+ "sea-orm",
+ "sea-orm-migration",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "thiserror 2.0.24",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "kejian-import"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "csv",
+ "kejian-core",
+ "kejian-notes",
+ "regex",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "kejian-notes"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "fdl_core",
+ "kejian-core",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "kejian-sched"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "kejian-core",
+ "serde",
+ "tokio",
+ "utf8proj-core",
+ "utf8proj-solver",
+ "uuid",
+]
+
+[[package]]
+name = "kejian-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "futures-util",
+ "hmac",
+ "kejian-ai",
+ "kejian-core",
+ "kejian-import",
+ "kejian-notes",
+ "kejian-sched",
+ "kejian-sync",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tower-http",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kejian-sync"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "kejian-core",
+ "kejian-notes",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "kejian-ui"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "cpui",
+ "cpui-desktop",
+ "cpui-notify",
+ "dirs 6.0.0",
+ "image",
+ "kejian-ai",
+ "kejian-core",
+ "kejian-import",
+ "kejian-notes",
+ "kejian-sched",
+ "kejian-server",
+ "kejian-sync",
+ "libc",
+ "objc2 0.6.5",
+ "reqwest",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4545,195 +4736,6 @@ name = "siphasher"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
-
-[[package]]
-name = "sjgl-ai"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "chrono",
- "hmac",
- "reqwest",
- "sea-orm",
- "serde",
- "serde_json",
- "sha1",
- "sjgl-core",
- "sjgl-notes",
- "sjgl-sched",
- "sjgl-sync",
- "tokio",
- "tower",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "sjgl-cli"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "clap",
- "reqwest",
- "sea-orm",
- "serde_json",
- "sjgl-ai",
- "sjgl-core",
- "sjgl-import",
- "sjgl-notes",
- "sjgl-sched",
- "sjgl-server",
- "sjgl-sync",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "sjgl-core"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "chrono",
- "chrono-tz",
- "fdl_core",
- "hmac",
- "lettre",
- "md-5",
- "object_store",
- "rand 0.8.8",
- "sea-orm",
- "sea-orm-migration",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "thiserror 2.0.24",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "sjgl-import"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "chrono-tz",
- "csv",
- "regex",
- "sea-orm",
- "serde",
- "serde_json",
- "sjgl-core",
- "sjgl-notes",
- "tokio",
- "uuid",
- "zip",
-]
-
-[[package]]
-name = "sjgl-notes"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "fdl_core",
- "sea-orm",
- "serde",
- "serde_json",
- "sjgl-core",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "sjgl-sched"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "sjgl-core",
- "tokio",
- "utf8proj-core",
- "utf8proj-solver",
- "uuid",
-]
-
-[[package]]
-name = "sjgl-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "chrono",
- "chrono-tz",
- "futures-util",
- "hmac",
- "sea-orm",
- "serde",
- "serde_json",
- "sha1",
- "sjgl-ai",
- "sjgl-core",
- "sjgl-import",
- "sjgl-notes",
- "sjgl-sched",
- "sjgl-sync",
- "tokio",
- "tokio-stream",
- "tower",
- "tower-http",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "sjgl-sync"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "sea-orm",
- "serde",
- "serde_json",
- "sjgl-core",
- "sjgl-notes",
- "thiserror 2.0.24",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "sjgl-ui"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "axum",
- "chrono",
- "chrono-tz",
- "cpui",
- "cpui-desktop",
- "cpui-notify",
- "dirs 6.0.0",
- "image",
- "reqwest",
- "sea-orm",
- "serde",
- "serde_json",
- "sjgl-ai",
- "sjgl-core",
- "sjgl-import",
- "sjgl-notes",
- "sjgl-sched",
- "sjgl-server",
- "sjgl-sync",
- "tempfile",
- "tokio",
- "toml",
- "tracing",
- "uuid",
-]
 
 [[package]]
 name = "skrifa"

@@ -4,7 +4,7 @@
 
 - 桌面端基于 **CPUI 0.4.3** 纯 CPU 原生渲染（零 WebKitGTK / GTK / soup 动态库依赖）
 - 服务端基于 **Axum 0.8 + SeaORM 1.1**（SQLite / PostgreSQL 可切换），内嵌零外部 CDN 的 **HTMX 离线 WebUI**
-- 所有数据默认本地优先存储，可随时配对自建 `sjgl-server` 进行多端双向同步与可视化冲突裁决
+- 所有数据默认本地优先存储，可随时配对自建 `kejian-server` 进行多端双向同步与可视化冲突裁决
 
 ---
 
@@ -32,12 +32,12 @@
 - **D13 笔记内任务/工时锚点联动**：保存时自动提取 `- [ ]` / `- [x]` 任务行与 `- @time` 工时行（支持关闭单篇开关或 `#nolink` 跳过），行尾短锚点 `^t_<8hex>` / `^e_<8hex>` 在预览区自动隐藏并渲染为 `▶` 开表 / `✓` 完成 / 工时胶囊
 
 ### 4. 两栏式桌面端与离线 HTMX WebUI
-- **桌面端（`sjgl-ui`）**：紧凑顶栏 + 100% 宽度「主工作区 + 可折叠右侧上下文面板」，原生标题栏 `decorations(true)`、托盘驻留（close-to-tray）、全局热键、单实例与桌面通知
+- **桌面端（`kejian-ui`）**：紧凑顶栏 + 100% 宽度「主工作区 + 可折叠右侧上下文面板」，原生标题栏 `decorations(true)`、托盘驻留（close-to-tray）、全局热键、单实例与桌面通知
 - **高效交互**：`⌘/Ctrl+K` 全局命令与任务/笔记跳转面板、`⌘/Ctrl+L` 顶栏快速录入并带 **Short Syntax 实时解析预览条**、任务状态分段筛选与关键词搜索、项目分组行内快捷新建、全视图右键快捷菜单
-- **Server WebUI（`sjgl-server`）**：零外部 CDN、零 Node/npm 构建，`htmx.min.js`/CSS/JS 全部 `include_str!` 静态打进二进制；`GET /` 按 `Accept` 头协商 HTML/JSON（附 `Vary: Accept`），通过 SSE `/events` 实时联动
+- **Server WebUI（`kejian-server`）**：零外部 CDN、零 Node/npm 构建，`htmx.min.js`/CSS/JS 全部 `include_str!` 静态打进二进制；`GET /` 按 `Accept` 头协商 HTML/JSON（附 `Vary: Accept`），通过 SSE `/events` 实时联动
 
 ### 5. 离线优先双向增量同步
-- 本地完整 SQLite ↔ `sjgl-server` 一键「绑定远端」（自动校验 Bearer Token 并按原始 UUID 同步账号、组织与成员，重启自动恢复绑定）
+- 本地完整 SQLite ↔ `kejian-server` 一键「绑定远端」（自动校验 Bearer Token 并按原始 UUID 同步账号、组织与成员，重启自动恢复绑定）
 - 按 `org_id` 单调递增 `sync_seq` 增量推拉、`has_more` 多页循环拉取，通过共享的 `CoreEntityApplier` **真实物化到业务表**（项目 / 任务 / 工时 / 文件夹 / DocxXML 笔记 / 墓碑软删）
 - 离线不同字段与文本不同行自动 3-way 合并；同字段双边修改按**服务端原始冲突 ID** 镜像到本地，支持「保留本地 / 采用远端 / 字段级与行级合并」，提交远端权威裁决后多端收敛
 - 私密笔记（`visibility = private`）与员工工时严格按身份与 RBAC 隔离
@@ -84,7 +84,7 @@
 | D7 | HTMX WebUI | 零外部 CDN、零 Node/npm；`include_str!` 静态内嵌；`GET /` 支持 `Accept` 内容协商 |
 | D8 | AI & MCP | 统一 23 工具 `ToolRegistry` + RBAC 校验，读直通、写确认（支持 `WriteLow` 白名单） |
 | D9 | 计时策略 | 组织级开关：默认允许多并行计时器与交叉时间块（自动分 lane、双口径聚合），可切严格互斥 |
-| D10 | 桌面集成 | `cpui 0.4.3` + `cpui-desktop`（`APP_ID = "io.sjgl.desktop"`、原生标题栏、托盘、热键、单实例、通知） |
+| D10 | 桌面集成 | `cpui 0.4.3` + `cpui-desktop`（`APP_ID = "io.kejian.desktop"`、原生标题栏、托盘、热键、单实例、通知） |
 | D11 | 导入导出 | 10 种 `solidtime` 导入器 + `pagico3` v3 SQLite + `quiet.md` + `SiYuan`（共 13 种） |
 | D12 | 工程结构 | Cargo Workspace（Rust `edition = 2024`，toolchain `1.101.0`） |
 | D13 | 笔记内录入 | `notes.auto_extract_tasks` 自动提取任务/工时行并附 `^t_<8hex>` / `^e_<8hex>` 短锚点双向联动 |
@@ -97,15 +97,15 @@
 ├── Cargo.toml                     # Workspace（resolver = "3", edition = "2024"）
 ├── rust-toolchain.toml            # 固定 Rust 1.101.0
 ├── crates/
-│   ├── sjgl-core/                 # 领域模型、SeaORM 实体与迁移、RBAC、聚合、Short Syntax、SjglBackend
-│   ├── sjgl-sync/                 # change_log、推拉协议、三方合并/冲突裁决、共享 CoreEntityApplier、SSE 总线
-│   ├── sjgl-notes/                # fdl_core 封装、DocxXML/Markdown 互转、修订/反链/拼音搜索、D13 锚点联动
-│   ├── sjgl-sched/                # utf8proj 封装、依赖 DAG、15min SlotPacker、diff 预览、.proj 导出
-│   ├── sjgl-import/               # 13 种导入器、4 种导出与 zip_safe 防护
-│   ├── sjgl-ai/                   # ToolRegistry（23 工具）、OpenAI 兼容客户端、凭据加密、MCP（stdio/HTTP）
-│   ├── sjgl-server/               # axum 0.8 REST API + /sync/* + /mcp + /events(SSE) + 离线 HTMX WebUI
-│   ├── sjgl-ui/                   # CPUI 0.4.3 原生桌面壳、sync_engine.rs、离屏 PNG 回归与 TCP 同步 E2E 测试
-│   └── sjgl-cli/                  # 无头 CLI：serve / mcp-stdio / sync / import / export / sched / db-check
+│   ├── kejian-core/                 # 领域模型、SeaORM 实体与迁移、RBAC、聚合、Short Syntax、KejianBackend
+│   ├── kejian-sync/                 # change_log、推拉协议、三方合并/冲突裁决、共享 CoreEntityApplier、SSE 总线
+│   ├── kejian-notes/                # fdl_core 封装、DocxXML/Markdown 互转、修订/反链/拼音搜索、D13 锚点联动
+│   ├── kejian-sched/                # utf8proj 封装、依赖 DAG、15min SlotPacker、diff 预览、.proj 导出
+│   ├── kejian-import/               # 13 种导入器、4 种导出与 zip_safe 防护
+│   ├── kejian-ai/                   # ToolRegistry（23 工具）、OpenAI 兼容客户端、凭据加密、MCP（stdio/HTTP）
+│   ├── kejian-server/               # axum 0.8 REST API + /sync/* + /mcp + /events(SSE) + 离线 HTMX WebUI
+│   ├── kejian-ui/                   # CPUI 0.4.3 原生桌面壳、sync_engine.rs、离屏 PNG 回归与 TCP 同步 E2E 测试
+│   └── kejian-cli/                  # 无头 CLI：serve / mcp-stdio / sync / import / export / sched / db-check
 ├── scripts/
 │   └── package-macos-dmg.sh       # Linux 宿主交叉编译 macOS ARM64 Release .dmg 脚本
 ├── upstream/quiet-md/             # 固定提交的上游快照（仅作为 path 依赖，不进入 workspace members）
@@ -134,7 +134,7 @@ unset RUSTUP_TOOLCHAIN && cargo test --workspace
 ### 1. 启动桌面端
 
 ```bash
-unset RUSTUP_TOOLCHAIN && cargo run -p sjgl-ui
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-ui
 ```
 
 首次启动会自动初始化默认本地 SQLite 组织，无需登录即可使用。
@@ -142,7 +142,7 @@ unset RUSTUP_TOOLCHAIN && cargo run -p sjgl-ui
 ### 2. 启动 Server（含离线 HTMX WebUI、同步、SSE 与 MCP）
 
 ```bash
-unset RUSTUP_TOOLCHAIN && cargo run -p sjgl-cli -- serve --addr 127.0.0.1:8787 --db ./sjgl.db
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- serve --addr 127.0.0.1:8787 --db ./sjgl.db
 ```
 
 启动后在浏览器访问 `http://127.0.0.1:8787` 即可使用离线两栏 WebUI；桌面端进入「同步与冲突」页填入 Server URL 与 Bearer Token，点击 **绑定远端** 或 **立即同步** 即可开启双向增量同步。
@@ -151,23 +151,23 @@ unset RUSTUP_TOOLCHAIN && cargo run -p sjgl-cli -- serve --addr 127.0.0.1:8787 -
 
 ```bash
 # 启动 MCP stdio 服务（stdout 保持纯净 JSON-RPC）
-unset RUSTUP_TOOLCHAIN && cargo run -p sjgl-cli -- mcp-stdio --db ./sjgl.db --org <ORG_UUID> --user <USER_UUID>
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- mcp-stdio --db ./sjgl.db --org <ORG_UUID> --user <USER_UUID>
 
 # 手动增量同步（push / pull）
-unset RUSTUP_TOOLCHAIN && cargo run -p sjgl-cli -- sync --db ./sjgl.db --org <ORG_UUID> \
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- sync --db ./sjgl.db --org <ORG_UUID> \
   --remote http://127.0.0.1:8787 --token <TOKEN> pull --limit 200
 
 # 导入（支持 --dry-run 预览；共 13 种格式）
-unset RUSTUP_TOOLCHAIN && cargo run -p sjgl-cli -- import --db ./sjgl.db --org <ORG_UUID> \
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- import --db ./sjgl.db --org <ORG_UUID> \
   --user <USER_UUID> --kind pagico3 --path ./pagico.db --dry-run
 
 # 导出（solidtime-zip / csv / md-dir / proj）
-unset RUSTUP_TOOLCHAIN && cargo run -p sjgl-cli -- export --db ./sjgl.db --org <ORG_UUID> \
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- export --db ./sjgl.db --org <ORG_UUID> \
   --format solidtime-zip --out ./export.zip
 
 # 自动排班求解（preview / apply）与数据库体检
-unset RUSTUP_TOOLCHAIN && cargo run -p sjgl-cli -- sched --db ./sjgl.db --org <ORG_UUID> preview
-unset RUSTUP_TOOLCHAIN && cargo run -p sjgl-cli -- db-check --db ./sjgl.db
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- sched --db ./sjgl.db --org <ORG_UUID> preview
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- db-check --db ./sjgl.db
 ```
 
 ### 4. 在 Linux 宿主交叉打包 macOS ARM64 `.dmg`
@@ -188,9 +188,9 @@ bash scripts/package-macos-dmg.sh
 
 - **322 项测试全部通过**（`0 failed / 0 ignored`），零编译警告：
   - 覆盖核心领域/RBAC/双口径聚合/DAG/Short Syntax、同步 3-way 合并与冲突裁决、笔记 DocxXML/D13 锚点联动、排班 `SlotPacker`、13 种导入导出、AI 工具确认流与 23 工具 MCP、Server 安全/XSS/CSRF/SSE
-  - **`crates/sjgl-ui/tests/sync_e2e.rs`**：启动真实 TCP `sjgl-server` 与两套独立桌面 SQLite 库，端到端实测配对、双向推拉、业务表物化、墓碑软删、DocxXML 同步、离线 3-way 自动合并、同字段冲突提交远端裁决收敛、多页 `has_more` 拉取、私密笔记隔离与错误态回写
-  - **`crates/sjgl-ui/tests/offscreen_shots.rs` / `rich_canvas.rs`**：无头离屏渲染全部 8 个视图（明/暗主题）、弹窗及富文本画布交互回归
-- **单一 SQLite 符号红线**：`sjgl-ui` 与 `sjgl-server` 依赖树均确认零 `rusqlite`，避免与 `sea-orm(sqlx-sqlite)` 产生 C 符号冲突
+  - **`crates/kejian-ui/tests/sync_e2e.rs`**：启动真实 TCP `kejian-server` 与两套独立桌面 SQLite 库，端到端实测配对、双向推拉、业务表物化、墓碑软删、DocxXML 同步、离线 3-way 自动合并、同字段冲突提交远端裁决收敛、多页 `has_more` 拉取、私密笔记隔离与错误态回写
+  - **`crates/kejian-ui/tests/offscreen_shots.rs` / `rich_canvas.rs`**：无头离屏渲染全部 8 个视图（明/暗主题）、弹窗及富文本画布交互回归
+- **单一 SQLite 符号红线**：`kejian-ui` 与 `kejian-server` 依赖树均确认零 `rusqlite`，避免与 `sea-orm(sqlx-sqlite)` 产生 C 符号冲突
 
 ---
 

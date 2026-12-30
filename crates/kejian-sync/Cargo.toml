@@ -1,0 +1,17 @@
+[package]
+name = "kejian-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "双向增量同步：change_log、sync_seq 游标、推拉协议、tombstone、sync_conflicts 三方快照/字段 diff/裁决器、同步客户端与服务端内核"
+
+[dependencies]
+kejian-core = { path = "../kejian-core" }
+kejian-notes = { path = "../kejian-notes" }
+sea-orm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

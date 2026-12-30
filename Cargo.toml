@@ -1,15 +1,15 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/sjgl-core",
-    "crates/sjgl-sync",
-    "crates/sjgl-notes",
-    "crates/sjgl-sched",
-    "crates/sjgl-import",
-    "crates/sjgl-ai",
-    "crates/sjgl-server",
-    "crates/sjgl-ui",
-    "crates/sjgl-cli",
+    "crates/kejian-core",
+    "crates/kejian-sync",
+    "crates/kejian-notes",
+    "crates/kejian-sched",
+    "crates/kejian-import",
+    "crates/kejian-ai",
+    "crates/kejian-server",
+    "crates/kejian-ui",
+    "crates/kejian-cli",
 ]
 # upstream/ 持有固定提交的上游快照（crates/core 是已应用 patch 的 fdl_core），
 # 只作为 path 依赖被引用，永不进入 members。
@@ -22,13 +22,13 @@ license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
 # 内部 crate 互引
-sjgl-core = { path = "crates/sjgl-core" }
-sjgl-sync = { path = "crates/sjgl-sync" }
-sjgl-notes = { path = "crates/sjgl-notes" }
-sjgl-sched = { path = "crates/sjgl-sched" }
-sjgl-import = { path = "crates/sjgl-import" }
-sjgl-ai = { path = "crates/sjgl-ai" }
-sjgl-server = { path = "crates/sjgl-server" }
+kejian-core = { path = "crates/kejian-core" }
+kejian-sync = { path = "crates/kejian-sync" }
+kejian-notes = { path = "crates/kejian-notes" }
+kejian-sched = { path = "crates/kejian-sched" }
+kejian-import = { path = "crates/kejian-import" }
+kejian-ai = { path = "crates/kejian-ai" }
+kejian-server = { path = "crates/kejian-server" }
 
 # 数据层：与 solidtime/rust 同源（axum 0.8 + sea-orm 1.1，SQLite/PostgreSQL 可切换）。
 sea-orm = { version = "1.1", features = [
@@ -46,7 +46,7 @@ sea-orm-migration = { version = "1.1", features = [
     "sqlx-postgres",
 ] }
 
-# sjgl-core 业务依赖（M1；feature 门控的重依赖见 sjgl-core/Cargo.toml）
+# kejian-core 业务依赖（M1；feature 门控的重依赖见 kejian-core/Cargo.toml）
 chrono-tz = "0.10"
 argon2 = { version = "0.5", features = ["std"] }
 rand = "0.8"
@@ -86,14 +86,14 @@ cpui-notify = "0.4.3"
 arboard = { version = "3", features = ["wayland-data-control"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
-# 序列化与基础（sjgl-core 冻结契约消费）
+# 序列化与基础（kejian-core 冻结契约消费）
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 
-# 排班求解（sjgl-sched 消费；版本决策与 0.9.1 缺口绕开记录见 docs/UPSTREAM.md §2）
+# 排班求解（kejian-sched 消费；版本决策与 0.9.1 缺口绕开记录见 docs/UPSTREAM.md §2）
 utf8proj-core = "0.9.1"
 utf8proj-solver = "0.9.1"
 

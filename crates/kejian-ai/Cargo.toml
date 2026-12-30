@@ -1,0 +1,28 @@
+[package]
+name = "kejian-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AI 与 MCP：统一 ToolRegistry（RBAC+org_id）、OpenAI-compatible 客户端、分层确认 PendingAction、MCP stdio + Streamable HTTP"
+
+[dependencies]
+kejian-core.workspace = true
+kejian-sync.workspace = true
+kejian-notes.workspace = true
+kejian-sched.workspace = true
+sea-orm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+base64.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true
+tower.workspace = true

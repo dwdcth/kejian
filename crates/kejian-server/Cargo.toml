@@ -1,0 +1,34 @@
+[package]
+name = "kejian-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "服务端：axum REST /api/v1/* + /sync/* + /mcp + /events SSE + 离线内嵌 HTMX 两栏 WebUI（Accept 协商）"
+
+[dependencies]
+kejian-core.workspace = true
+kejian-sync.workspace = true
+kejian-notes.workspace = true
+kejian-sched.workspace = true
+kejian-import.workspace = true
+kejian-ai.workspace = true
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+futures-util.workspace = true
+sea-orm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+base64.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+tokio.workspace = true
