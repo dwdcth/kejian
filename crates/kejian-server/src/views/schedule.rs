@@ -74,14 +74,14 @@ pub fn render(ctx: &ShellCtx, data: &ScheduleData) -> (Html, Html) {
         gantt_rows.push_str("<p class=\"muted\">暂无任务参与排班</p>");
     }
 
-    let toolbar = Html(format!(
+    let toolbar = Html(
         r#"<div class="inline-form">
   <a href="/web/schedule?preview=1" class="btn btn-sm">预览排班</a>
   <form method="post" action="/web/schedule/apply" class="inline-form"><button type="submit" class="btn btn-primary btn-sm">确认应用</button></form>
-  <a href="/api/v1/organizations/{}/schedule/export.proj" class="btn btn-sm">导出 .proj</a>
-</div>"#,
-        esc(&ctx.org_id().to_string()),
-    ));
+</div>"#
+            .to_string(),
+    );
+    let _ = ctx;
 
     let gantt_html = Html(format!(
         "<div class=\"pill-strip\" style=\"margin-bottom:8px\">{} {} {}</div><div class=\"gantt-wrap\">{gantt_rows}</div>",
@@ -167,12 +167,12 @@ pub fn render(ctx: &ShellCtx, data: &ScheduleData) -> (Html, Html) {
             preview_body.push_str(&u);
         }
     } else {
-        preview_body.push_str("<p class=\"muted\">点击上方「预览排班」运行 utf8proj CPM + 15min 时间块装箱器</p>");
+        preview_body.push_str("<p class=\"muted\">点击上方「预览排班」运行关键路径与 15 分钟时间块自动排期</p>");
     }
 
     let main_html = Html(format!(
         "<div class=\"stack-md\">{}{}{}</div>",
-        card("甘特时间表", Some("基于 utf8proj + 15 分钟 Slot Packer"), Some(&toolbar), &gantt_html).0,
+        card("甘特时间表", Some("关键路径与 15 分钟时间块自动排期"), Some(&toolbar), &gantt_html).0,
         card("任务依赖 DAG 视图", Some("写入依赖时自动执行环检测"), None, &dag_svg).0,
         card("排班变更预览", Some("锁定块受保护，不会出现在变更中"), None, &Html(preview_body)).0,
     ));

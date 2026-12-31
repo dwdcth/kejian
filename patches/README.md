@@ -1,9 +1,9 @@
 # patches/ — 上游裁剪 patch（最小、可重放）
 
 ## quiet-md/
-- `0001-trim-cloud-git-sqlite-mermaid-e2ee-for-sjgl.patch`
+- `0001-trim-cloud-git-sqlite-mermaid-e2ee-for-kejian.patch`
   - 基线：`https://github.com/s1dashu/quiet-md` @ `3dfcda41ac218eb246b3f60d8e014aa1f4f4d15e`
-  - 目标：让 `fdl_core`（crates/core）可在 sjgl Cargo Workspace 内与 `sea-orm(sqlx-sqlite)` 共存于同一二进制——
+  - 目标：让 `fdl_core`（crates/core）可在 kejian Cargo Workspace 内与 `sea-orm(sqlx-sqlite)` 共存于同一二进制——
     1. 删除 `rusqlite`（bundled，第二套 `libsqlite3-sys`，符号冲突根源）、`gix`、`keyring`、`ureq`、`tungstenite`、`rustls`、`ml-kem`/dalek/bip43 等 e2ee 加密系、`pele-rs`（vendor 路径不存在于快照）依赖；
     2. 删除消费这些依赖的模块：`remote/` 全部、`git_export`、`git_push`、`mirror`、`proxy`、`api/sync`、`api/feishu`、相关集成测试；
     3. 数据表 `.sqlite` 文件支持重构为非默认 feature `table-file`（`rusqlite` optional），默认桩模块 `available() == false` 降级——所有调用点上游本就以 `available()` 分支设计，零改动；

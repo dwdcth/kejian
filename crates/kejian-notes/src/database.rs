@@ -1,7 +1,7 @@
 //! Notion 风格内联多维数据库模块（零 `rusqlite` 依赖）。
 //!
 //! 复用 `fdl_core::table_model` 与 `fdl_core::table::{calc, csv, formula, ops, query}`，
-//! 以 JSON 载荷无损嵌入 Quiet DocxXML 自定义标签 `<sjgl-db>...</sjgl-db>`，
+//! 以 JSON 载荷无损嵌入 Quiet DocxXML 自定义标签 `<kejian-db>...</kejian-db>`，
 //! 支持表格/看板双视图、实时公式计算、字段排序、列统计与 Markdown 导出。
 
 use std::collections::HashSet;
@@ -12,26 +12,22 @@ pub use fdl_core::table_model::{
     SelectOption, SortBy, Stat, Table, TableId, Value, View, ViewId, ViewKind, ViewOpts,
 };
 
-/// DocxXML 中内联数据库的标签名（写入新文档使用）。
+/// DocxXML 中内联数据库的标签名。
 pub const INLINE_DB_TAG: &str = "kejian-db";
-/// 兼容旧版 `sjgl` 笔记中的内联数据库标签名。
-pub const LEGACY_INLINE_DB_TAG: &str = "sjgl-db";
 
-/// DocxXML 中实时文档目录块的标签名（写入新文档使用）。
+/// DocxXML 中实时文档目录块的标签名。
 pub const INLINE_TOC_TAG: &str = "kejian-toc";
-/// 兼容旧版 `sjgl` 笔记中的实时目录标签名。
-pub const LEGACY_INLINE_TOC_TAG: &str = "sjgl-toc";
 
-/// 判断 DocxXML 自定义标签是否为内联数据库（兼容新版与旧版标签）。
+/// 判断 DocxXML 自定义标签是否为内联数据库。
 #[inline]
 pub fn is_inline_db_tag(tag: &str) -> bool {
-    tag == INLINE_DB_TAG || tag == LEGACY_INLINE_DB_TAG
+    tag == INLINE_DB_TAG
 }
 
-/// 判断 DocxXML 自定义标签是否为实时文档目录（兼容新版与旧版标签）。
+/// 判断 DocxXML 自定义标签是否为实时文档目录。
 #[inline]
 pub fn is_inline_toc_tag(tag: &str) -> bool {
-    tag == INLINE_TOC_TAG || tag == LEGACY_INLINE_TOC_TAG
+    tag == INLINE_TOC_TAG
 }
 
 fn xml_escape(s: &str) -> String {
@@ -84,7 +80,7 @@ fn rehydrate_ids(base: &mut Base) {
     base.ids = id_gen;
 }
 
-/// 将 `Base` 序列化为可无损写入 DocxXML 的 `<sjgl-db>...</sjgl-db>` 元素。
+/// 将 `Base` 序列化为可无损写入 DocxXML 的 `<kejian-db>...</kejian-db>` 元素。
 /// 序列化失败时显式返回错误，禁止回退 `{}` 导致整表丢失。
 pub fn serialize_inline_db(base: &Base) -> kejian_core::KejianResult<String> {
     let json = serde_json::to_string(base).map_err(|e| {
@@ -96,22 +92,18 @@ pub fn serialize_inline_db(base: &Base) -> kejian_core::KejianResult<String> {
     ))
 }
 
-/// 从 `<kejian-db>...</kejian-db>`（或兼容旧版 `<sjgl-db>...</sjgl-db>`）XML 片段解析并重算所有计算列。
+/// 从 `<kejian-db>...</kejian-db>` XML 片段解析并重算所有计算列。
 pub fn parse_inline_db(xml: &str) -> Option<Base> {
-    let (tag, open) = [INLINE_DB_TAG, LEGACY_INLINE_DB_TAG]
-        .into_iter()
-        .find_map(|t| {
-            let start_tag = format!("<{t}");
-            xml.find(&start_tag).map(|pos| (t, pos))
-        })?;
-    let start_len = tag.len() + 1;
+    let start_tag = format!("<{INLINE_DB_TAG}");
+    let open = xml.find(&start_tag)?;
+    let start_len = INLINE_DB_TAG.len() + 1;
     let after_name = &xml[open + start_len..];
     let gt = after_name.find('>')?;
     if gt > 0 && after_name.as_bytes()[gt - 1] == b'/' {
         return None;
     }
     let body_start = &after_name[gt + 1..];
-    let close_tag = format!("</{tag}>");
+    let close_tag = format!("</{INLINE_DB_TAG}>");
     let end = body_start.rfind(&close_tag)?;
     let raw_inner = body_start[..end].trim();
     let json_str = if let Some(c) = raw_inner
@@ -651,12 +643,5 @@ mod tests {
         let parsed = parse_inline_db(&xml).expect("parse inline db roundtrip");
         assert_eq!(parsed.tables.len(), base.tables.len());
         assert_eq!(parsed.tables[0].name, "测试库");
-
-        // 兼容旧版 <sjgl-db> 标签解析
-        let legacy_xml = xml
-            .replace(&format!("<{INLINE_DB_TAG}>"), &format!("<{LEGACY_INLINE_DB_TAG}>"))
-            .replace(&format!("</{INLINE_DB_TAG}>"), &format!("</{LEGACY_INLINE_DB_TAG}>"));
-        let legacy_parsed = parse_inline_db(&legacy_xml).expect("parse legacy sjgl-db");
-        assert_eq!(legacy_parsed.tables[0].name, "测试库");
     }
 }

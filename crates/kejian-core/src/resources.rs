@@ -75,7 +75,7 @@ pub fn project_json(project: &projects::Model, show_billable_rate: bool) -> serd
     })
 }
 
-// ——— Task（含 sjgl 扩展字段）———
+// ——— Task（含 kejian 扩展字段）———
 
 pub fn task_json(task: &tasks::Model) -> serde_json::Value {
     serde_json::json!({
@@ -98,12 +98,14 @@ pub fn task_json(task: &tasks::Model) -> serde_json::Value {
         "assignee_id": task.assignee_id,
         "parent_id": task.parent_id,
         "order_key": task.order_key,
+        "recurrence_rule": task.recurrence_rule,
+        "difficulty": task.difficulty,
         "created_at": fmt_dt(task.created_at.as_ref()),
         "updated_at": fmt_dt(task.updated_at.as_ref()),
     })
 }
 
-// ——— Organization（含 sjgl 策略/日历字段）———
+// ——— Organization（含 kejian 策略/日历字段）———
 
 pub fn organization_json(
     organization: &organizations::Model,
@@ -254,4 +256,84 @@ pub fn detailed_report_json(report: &reports::Model, shared_report_url: &str) ->
     let mut json = report_json(report, shared_report_url);
     json["properties"] = report_properties_json(&report.properties);
     json
+}
+
+// ——— Habits / Rewards / Gamification (M0006) ———
+
+pub fn habit_json(h: &crate::entities::habits::Model) -> serde_json::Value {
+    serde_json::json!({
+        "id": h.id,
+        "organization_id": h.organization_id,
+        "user_id": h.user_id,
+        "project_id": h.project_id,
+        "title": h.title,
+        "kind": h.kind,
+        "cadence_rule": h.cadence_rule,
+        "cadence_label": crate::recurrence::format_recurrence_label(Some(&h.cadence_rule)),
+        "difficulty": h.difficulty,
+        "target_time": h.target_time,
+        "color": h.color,
+        "streak": h.streak,
+        "best_streak": h.best_streak,
+        "positive_count": h.positive_count,
+        "negative_count": h.negative_count,
+        "archived": h.archived,
+        "created_at": fmt_dt(h.created_at.as_ref()),
+        "updated_at": fmt_dt(h.updated_at.as_ref()),
+    })
+}
+
+pub fn habit_log_json(l: &crate::entities::habit_logs::Model) -> serde_json::Value {
+    serde_json::json!({
+        "id": l.id,
+        "habit_id": l.habit_id,
+        "user_id": l.user_id,
+        "log_date": l.log_date,
+        "direction": l.direction,
+        "delta_xp": l.delta_xp,
+        "delta_hp": l.delta_hp,
+        "delta_coins": l.delta_coins,
+        "note": l.note,
+        "created_at": fmt_dt(l.created_at.as_ref()),
+    })
+}
+
+pub fn reward_json(r: &crate::entities::rewards::Model) -> serde_json::Value {
+    serde_json::json!({
+        "id": r.id,
+        "organization_id": r.organization_id,
+        "user_id": r.user_id,
+        "title": r.title,
+        "description": r.description,
+        "cost_coins": r.cost_coins,
+        "redeemed_count": r.redeemed_count,
+        "color": r.color,
+        "archived": r.archived,
+        "created_at": fmt_dt(r.created_at.as_ref()),
+        "updated_at": fmt_dt(r.updated_at.as_ref()),
+    })
+}
+
+pub fn gamification_profile_json(
+    p: &crate::entities::gamification_profiles::Model,
+) -> serde_json::Value {
+    let rank = crate::gamification::rank_for_level(p.level);
+    serde_json::json!({
+        "id": p.id,
+        "organization_id": p.organization_id,
+        "user_id": p.user_id,
+        "enabled": p.enabled,
+        "forgiving_mode": p.forgiving_mode,
+        "level": p.level,
+        "rank_title": rank.title,
+        "rank_motto": rank.motto,
+        "xp": p.xp,
+        "xp_next": crate::gamification::xp_for_next_level(p.level),
+        "hp": p.hp,
+        "max_hp": p.max_hp,
+        "coins": p.coins,
+        "total_focus_xp_minutes": p.total_focus_xp_minutes,
+        "streak_freeze_count": p.streak_freeze_count,
+        "last_settled_date": p.last_settled_date,
+    })
 }

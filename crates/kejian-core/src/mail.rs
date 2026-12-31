@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn spool_queue_drain_deliver_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("sjgl-mail-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("kejian-mail-{}", uuid::Uuid::new_v4()));
         let transport = MailTransport::Spool {
             dir: dir.clone(),
         };

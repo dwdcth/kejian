@@ -109,9 +109,9 @@ fn matrix_time_range_utc_conversion() {
 
     // 全角冒号 + 全角连接号（字母数字半角）。
     let out = parse("会 @time ０９：００－１０：００", &c);
-    // 归一化覆盖冒号/连接号但数字仍全角——parse 失败回落标题（不 panic）。
+    // 全角数字冒号连接号解析失败回落标题（不 panic，且保留原文全角标点不静默改写）。
     assert!(out.time.is_none());
-    assert!(out.title.contains("０９:００"), "{}", out.title);
+    assert!(out.title.contains("０９：００"), "{}", out.title);
 
     // 显式日期前缀。
     let out = parse("会 @time 2026-12-27 22:00-23:00", &c);

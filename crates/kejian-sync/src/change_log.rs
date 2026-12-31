@@ -194,6 +194,21 @@ fn visible_to_user(
             _ => false,
         };
     }
+    if matches!(
+        rec.entity_type.as_str(),
+        "habit" | "habit_log" | "reward" | "gamification_profile"
+    ) {
+        let owner = rec
+            .payload_json
+            .get("user_id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok());
+        return match (owner, user_id) {
+            (Some(o), Some(u)) => o == u,
+            (None, _) => is_tombstone(&rec.payload_json),
+            _ => false,
+        };
+    }
     if rec.entity_type != EntityType::Note.as_str()
         && rec.entity_type != EntityType::NoteEntityRef.as_str()
     {

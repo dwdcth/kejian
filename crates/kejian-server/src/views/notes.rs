@@ -27,6 +27,7 @@ pub struct NotesData {
     pub linked_tasks: HashMap<Uuid, tasks::Model>,
     pub revisions: Vec<note_revisions::Model>,
     pub revision_diff: Option<DocDiff>,
+    pub precomputed_preview: Option<TrustedHtml>,
 }
 
 /// 剥离行尾 D13 锚点 `^t_<8hex>` / `^e_<8hex>`，供预览区安全隐藏锚点。
@@ -190,7 +191,9 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
         let is_docxml = note_fmt == kejian_core::NoteFormat::Docxml
             || kejian_notes::engine::looks_like_docxml(&note.body);
         let md_view = kejian_notes::engine::doc_to_markdown(&note.body, &note.title, note_fmt);
-        let preview = if is_docxml {
+        let preview = if let Some(pre) = &data.precomputed_preview {
+            pre.clone()
+        } else if is_docxml {
             let sess = kejian_notes::RichEditorSession::from_note_body(&note.body, &note.title, note_fmt);
             TrustedHtml::from_escaped_builder(kejian_notes::sanitize::document_to_safe_html(sess.doc()))
         } else {
@@ -301,7 +304,7 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
             String::new()
         } else {
             format!(
-                "<div class=\"d13-controls\"><div class=\"card-subtitle\">D13 已识别指令（锚点已在预览区隐藏）</div>{d13_rows}</div>"
+                "<div class=\"d13-controls\"><div class=\"card-subtitle\">已识别任务与工时指令（锚点已在预览区隐藏）</div>{d13_rows}</div>"
             )
         };
 
@@ -337,12 +340,11 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
     </form>
     {fmt_badge}
     <span class="spacer"></span>
-    <a class="btn btn-sm" href="/api/v1/organizations/{org}/notes/{nid}/export.md">导出 .md</a>
     <form method="post" action="/web/notes/{nid}/delete" class="inline-form">
       <button type="submit" class="btn btn-danger btn-sm">删除</button>
     </form>
   </div>
-  <div id="kejian-wysiwyg-root" class="wysiwyg-shell" data-mode="wysiwyg" data-org-id="{org}" data-note-id="{nid}" data-image-upload-url="/api/v1/organizations/{org}/notes/images" data-timer-url="/web/notes/{nid}/start-timer" data-task-status-url-template="/web/tasks/__ID__/status">
+  <div id="kejian-wysiwyg-root" class="wysiwyg-shell" data-mode="wysiwyg" data-org-id="{org}" data-note-id="{nid}" data-image-upload-url="/api/v1/organizations/{org}/notes/images" data-render-rich-url="/web/notes/render-rich" data-timer-url="/web/notes/{nid}/start-timer" data-task-status-url-template="/web/tasks/__ID__/status">
     <div class="wysiwyg-mode-bar">
       <button type="button" class="btn btn-sm is-active" data-editor-mode="wysiwyg" aria-pressed="true">所见即所得</button>
       <button type="button" class="btn btn-sm" data-editor-mode="source" aria-pressed="false">Markdown 源码双栏</button>
@@ -419,8 +421,8 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
     };
 
     let main_html = card(
-        "双链笔记（D13 双向任务/工时联动）",
-        Some("支持 Markdown 源码 + 安全预览 + 拼音检索 + 块锚点幂等同步"),
+        "双链笔记（任务与工时双向联动）",
+        Some("支持源码与安全预览双栏、拼音检索及块锚点幂等同步"),
         None,
         &Html(format!(
             "<div class=\"notes-layout\"><div>{sidebar}</div><div>{editor_pane}</div></div>"
@@ -435,10 +437,10 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
         if items.is_empty() {
             outline_html.push_str("<p class=\"muted\">暂无标题大纲</p>");
         } else {
-            for it in items {
+            for (idx, it) in items.into_iter().enumerate() {
                 let indent = (it.level.saturating_sub(1) as usize) * 12;
                 outline_html.push_str(&format!(
-                    "<div style=\"padding-left:{indent}px;font-size:12px\">H{} · {}</div>",
+                    "<a href=\"#outline-{idx}\" class=\"outline-jump\" data-outline-idx=\"{idx}\" style=\"display:block;padding-left:{indent}px;font-size:12px;text-decoration:none;color:inherit\">H{} · {}</a>",
                     it.level,
                     esc(&it.text)
                 ));
@@ -522,7 +524,7 @@ pub fn render(ctx: &ShellCtx, data: &NotesData) -> (Html, Html) {
             card("反向链接", None, None, &Html(format!("<div class=\"item-list\">{bl_html}</div>"))).0,
             card("关联任务 / 工时", None, None, &Html(format!("<div class=\"item-list\">{refs_html}</div>"))).0,
             card(
-                "历史版本与 Diff",
+                "历史版本与变更对比",
                 None,
                 None,
                 &Html(format!("<div class=\"item-list\">{rev_html}</div>{diff_html}")),

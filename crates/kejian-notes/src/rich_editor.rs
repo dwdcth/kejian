@@ -64,6 +64,17 @@ pub enum SlashCommand {
     Quote,
     Callout,
     Code,
+    Mermaid,
+    Graphviz,
+    PlantUml,
+    Svgbob,
+    D2,
+    Dbml,
+    WaveDrom,
+    ECharts,
+    VegaLite,
+    Chart,
+    StaffMusic,
     Equation,
     InlineEquation,
     Database,
@@ -195,6 +206,83 @@ const SLASH_ITEMS: &[SlashItem] = &[
         shortcut: "$",
         keywords: "inline math latex formula 行内公式",
         category: "公式与数据库",
+    },
+    SlashItem {
+        cmd: SlashCommand::Mermaid,
+        label: "Mermaid 图表",
+        shortcut: "mermaid",
+        keywords: "mermaid mmd flowchart sequence gantt mindmap 流程图 时序图 甘特图 思维导图 图表",
+        category: "图表与乐谱",
+    },
+    SlashItem {
+        cmd: SlashCommand::Graphviz,
+        label: "Graphviz 关系图",
+        shortcut: "dot",
+        keywords: "dot graphviz digraph 关系图 拓扑图 有向图",
+        category: "图表与乐谱",
+    },
+    SlashItem {
+        cmd: SlashCommand::PlantUml,
+        label: "PlantUML 图表",
+        shortcut: "puml",
+        keywords: "plantuml puml uml sequence activity wbs 时序图 活动图",
+        category: "图表与乐谱",
+    },
+    SlashItem {
+        cmd: SlashCommand::Svgbob,
+        label: "ASCII 矢量图",
+        shortcut: "svgbob",
+        keywords: "svgbob bob ascii 架构图 字符画 矢量图",
+        category: "图表与乐谱",
+    },
+    SlashItem {
+        cmd: SlashCommand::D2,
+        label: "D2 架构图",
+        shortcut: "d2",
+        keywords: "d2 architecture diagram 架构图",
+        category: "图表与乐谱",
+    },
+    SlashItem {
+        cmd: SlashCommand::Dbml,
+        label: "DBML 数据模型",
+        shortcut: "dbml",
+        keywords: "dbml er schema table database 数据模型 表结构",
+        category: "图表与乐谱",
+    },
+    SlashItem {
+        cmd: SlashCommand::WaveDrom,
+        label: "WaveDrom 波形图",
+        shortcut: "wavedrom",
+        keywords: "wavedrom wave timing register 波形 时序",
+        category: "图表与乐谱",
+    },
+    SlashItem {
+        cmd: SlashCommand::ECharts,
+        label: "ECharts 统计图",
+        shortcut: "echarts",
+        keywords: "echarts echart bar line pie radar 柱状图 折线图 饼图 雷达图 统计图",
+        category: "图表与乐谱",
+    },
+    SlashItem {
+        cmd: SlashCommand::VegaLite,
+        label: "Vega-Lite 图表",
+        shortcut: "vega-lite",
+        keywords: "vega vegalite vl chart 统计图 分组图 散点图",
+        category: "图表与乐谱",
+    },
+    SlashItem {
+        cmd: SlashCommand::Chart,
+        label: "通用统计图 (32种)",
+        shortcut: "chart",
+        keywords: "chart charts stats bar line pie gauge heatmap 统计图 仪表盘 热力图",
+        category: "图表与乐谱",
+    },
+    SlashItem {
+        cmd: SlashCommand::StaffMusic,
+        label: "五线谱 (ABC)",
+        shortcut: "abc",
+        keywords: "abc music score staff sheet 五线谱 乐谱 简谱 音符",
+        category: "图表与乐谱",
     },
     SlashItem {
         cmd: SlashCommand::Table,
@@ -424,6 +512,156 @@ fn looks_like_markdown_block(text: &str) -> bool {
     }
     let digits = t.bytes().take_while(u8::is_ascii_digit).count();
     digits > 0 && t[digits..].starts_with(". ")
+}
+
+fn math_boundary(c: Option<char>) -> bool {
+    c.is_none_or(|c| c.is_whitespace() || c.is_ascii_punctuation() || !c.is_ascii())
+}
+
+fn is_escaped_byte(bytes: &[u8], idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut i = idx;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        backslashes += 1;
+        i -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+/// 将非代码围栏内的 GitHub 风格行内公式 `` $`expr`$ `` 归一化为 `$expr$`。
+fn normalize_gfm_inline_math(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("$`") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for chunk in text.split_inclusive('\n') {
+        let trimmed_lead = chunk.trim_start();
+        let fence_ch = trimmed_lead.chars().next();
+        if let Some(fc) = fence_ch.filter(|c| *c == '`' || *c == '~') {
+            let run = trimmed_lead.chars().take_while(|&c| c == fc).count();
+            if run >= 3 {
+                if let Some((cur_fc, cur_n)) = in_fence {
+                    if cur_fc == fc && run >= cur_n && trimmed_lead[run..].trim().is_empty() {
+                        in_fence = None;
+                    }
+                } else {
+                    in_fence = Some((fc, run));
+                }
+                out.push_str(chunk);
+                continue;
+            }
+        }
+        if in_fence.is_some() {
+            out.push_str(chunk);
+            continue;
+        }
+        let bytes = chunk.as_bytes();
+        let mut i = 0usize;
+        while i < chunk.len() {
+            if bytes[i] == b'$'
+                && bytes.get(i + 1) == Some(&b'`')
+                && !is_escaped_byte(bytes, i)
+                && let Some(rel_end) = chunk[i + 2..].find("`$")
+            {
+                let inner = &chunk[i + 2..i + 2 + rel_end];
+                if !inner.trim().is_empty()
+                    && !inner.contains('\n')
+                    && !inner.contains('\r')
+                    && !inner.contains('`')
+                    && !inner
+                        .match_indices('$')
+                        .any(|(k, _)| !is_escaped_byte(inner.as_bytes(), k))
+                {
+                    out.push('$');
+                    out.push_str(inner);
+                    out.push('$');
+                    changed = true;
+                    i += rel_end + 4;
+                    continue;
+                }
+            }
+            let ch = chunk[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// 判断单行文本是否包含常见行内 Markdown / 行内公式语法，供粘贴时自动解析。
+fn looks_like_inline_markdown(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    // 1. GFM $`expr`$
+    if text.contains("$`") && normalize_gfm_inline_math(text) != text {
+        return true;
+    }
+    // 2. $$...$$ 或 $...$（非空、非纯金额、满足数学边界）
+    for delim in ["$$", "$"] {
+        let mut search = 0usize;
+        while let Some(rel) = text[search..].find(delim) {
+            let open = search + rel;
+            if is_escaped_byte(bytes, open)
+                || (delim == "$" && text[..open].ends_with('$'))
+                || (delim == "$" && text[open + 1..].starts_with('$'))
+            {
+                search = open + delim.len();
+                continue;
+            }
+            let prev = text[..open].chars().next_back();
+            let body_start = open + delim.len();
+            if let Some(rel_close) = text[body_start..].find(delim) {
+                let close = body_start + rel_close;
+                if !is_escaped_byte(bytes, close) {
+                    let inner = &text[body_start..close];
+                    let after = text[close + delim.len()..].chars().next();
+                    let is_money = delim == "$" && fdl_core::paste::is_money(inner);
+                    if !inner.trim().is_empty()
+                        && !inner.starts_with(' ')
+                        && !inner.starts_with('$')
+                        && !inner.ends_with('$')
+                        && !is_money
+                        && math_boundary(prev)
+                        && math_boundary(after)
+                        && after != Some('$')
+                    {
+                        return true;
+                    }
+                }
+            }
+            search = body_start;
+        }
+    }
+    // 3. 成对行内代码 `...`
+    if let Some(a) = text.find('`')
+        && let Some(rel_b) = text[a + 1..].find('`')
+        && !text[a + 1..a + 1 + rel_b].is_empty()
+    {
+        return true;
+    }
+    // 4. 粗体 **...** / 删除线 ~~...~~
+    for pair in ["**", "~~"] {
+        if let Some(a) = text.find(pair)
+            && let Some(rel_b) = text[a + pair.len()..].find(pair)
+            && !text[a + pair.len()..a + pair.len() + rel_b].trim().is_empty()
+        {
+            return true;
+        }
+    }
+    // 5. Markdown 链接 / 双链
+    if (text.contains("](") && (text.contains("(http://") || text.contains("(https://")))
+        || (text.contains("[[") && text.contains("]]"))
+    {
+        return true;
+    }
+    false
 }
 
 /// 富文本块编辑会话（封装 `fdl_core::editor::core::Core` 与 D13 锚点旁表）。
@@ -714,18 +952,179 @@ impl RichEditorSession {
         if s.is_empty() {
             return;
         }
+        let had_dollar = s.contains('$');
+        let had_md_trigger = s.chars().any(|c| matches!(c, '*' | '`' | '~' | '_' | '$' | ' '));
         self.core.insert_text(s);
         if s.contains(' ') {
             self.core.markdown_block_shortcut();
             self.core.autolink();
         }
-        if s.chars().any(|c| matches!(c, '*' | '`' | '~' | '_' | ' ')) {
-            self.core.markdown_inline_shortcut();
+        let in_unclosed_math = !had_dollar && self.is_caret_in_unclosed_math();
+        let has_emph_delim = s.chars().any(|c| matches!(c, '*' | '_' | '~'));
+        if had_md_trigger || in_unclosed_math {
+            let converted = if in_unclosed_math && has_emph_delim && !s.contains('`') {
+                // 在未闭合 `$...$` 内输入 `*`/`_`/`~` 时跳过行内格式快捷转换，防止破坏公式
+                false
+            } else {
+                self.core.markdown_inline_shortcut()
+            };
+            if had_dollar && !converted {
+                self.try_convert_inline_equation_at_caret();
+            }
         }
         self.bump();
     }
 
+    /// 判断当前光标前（同行、排除行内代码与 `\$`）是否存在未闭合的 `$` 数学定界符。
+    fn is_caret_in_unclosed_math(&self) -> bool {
+        let p = self.core.sel.head;
+        if !self.core.sel.is_collapsed() || p.block == TITLE || self.core.is_code(p.block) {
+            return false;
+        }
+        let Some(t) = self.core.text_of(p.block) else {
+            return false;
+        };
+        let end = t.text.floor_char_boundary(p.offset.min(t.len()));
+        let line_start = t.text[..end].rfind('\n').map_or(0, |i| i + 1);
+        let bytes = t.text.as_bytes();
+        let mut count = 0usize;
+        let sliced = t.slice(line_start..end);
+        for (range, marks) in sliced.spans() {
+            if marks.code || marks.inline.is_some() {
+                continue;
+            }
+            let abs_start = line_start + range.start;
+            let seg = &t.text[abs_start..line_start + range.end];
+            let mut i = 0usize;
+            while i < seg.len() {
+                if seg.as_bytes()[i] == b'$' && !is_escaped_byte(bytes, abs_start + i) {
+                    count += 1;
+                    // `$$` 视作单个定界符
+                    if seg.as_bytes().get(i + 1) == Some(&b'$') {
+                        i += 2;
+                        continue;
+                    }
+                }
+                let ch = seg[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+        }
+        count % 2 == 1
+    }
+
+    /// 补充上游 `markdown_inline_shortcut` 未覆盖的两种实时行内公式场景：
+    /// 1) GFM `` $`expr`$ ``；2) 紧贴中文/非 ASCII 字符的 `$expr$` / `$$expr$$`。
+    fn try_convert_inline_equation_at_caret(&mut self) -> bool {
+        let p = self.core.sel.head;
+        if !self.core.sel.is_collapsed() || p.block == TITLE || self.core.is_code(p.block) {
+            return false;
+        }
+        let Some(t) = self.core.text_of(p.block) else {
+            return false;
+        };
+        let end = t.text.floor_char_boundary(p.offset.min(t.len()));
+        let line_start = t.text[..end].rfind('\n').map_or(0, |i| i + 1);
+        let before = &t.text[line_start..end];
+        let after = &t.text[end..];
+        let bytes = t.text.as_bytes();
+
+        // 模式 A：GFM $`expr`$（closing `$` 前紧邻完整行内代码 run，run 前紧邻裸 `$`）
+        if before.ends_with('$') && end > line_start + 1 && !is_escaped_byte(bytes, end - 1) {
+            let inner_end = end - 1;
+            let sliced = t.slice(line_start..inner_end);
+            let mut code_start_rel: Option<usize> = None;
+            let mut has_inline = false;
+            for (range, marks) in sliced.spans().collect::<Vec<_>>().into_iter().rev() {
+                if marks.code {
+                    if marks.inline.is_some() {
+                        has_inline = true;
+                        break;
+                    }
+                    code_start_rel = Some(range.start);
+                } else {
+                    break;
+                }
+            }
+            if !has_inline
+                && let Some(cs_rel) = code_start_rel
+            {
+                let code_start = line_start + cs_rel;
+                if code_start > line_start
+                    && t.text[line_start..code_start].ends_with('$')
+                    && !is_escaped_byte(bytes, code_start - 1)
+                    && !t.text[line_start..code_start - 1].ends_with('$')
+                {
+                    let abs_open = code_start - 1;
+                    let src = t.text[code_start..inner_end].trim().to_string();
+                    if !src.is_empty() && !src.contains(fdl_core::model::EQUATION) {
+                        let clean_src = fdl_core::paste::markdown_equation_source(&src);
+                        self.core.replace_in_block(p.block, abs_open..end, "");
+                        let _ = self.core.insert_equation(&clean_src);
+                        self.core.pending_marks = None;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 模式 B：中文/任意非 ASCII 紧贴的 `$expr$` 或 `$$expr$$`
+        for delim in ["$$", "$"] {
+            if !before.ends_with(delim) {
+                continue;
+            }
+            let inner_end_rel = before.len() - delim.len();
+            let inner_end = line_start + inner_end_rel;
+            if is_escaped_byte(bytes, inner_end) {
+                continue;
+            }
+            let Some(open_rel) = before[..inner_end_rel].rfind(delim) else {
+                continue;
+            };
+            let abs_open = line_start + open_rel;
+            if is_escaped_byte(bytes, abs_open) {
+                continue;
+            }
+            if delim == "$"
+                && (before[..open_rel].ends_with('$')
+                    || (open_rel + 1 <= inner_end_rel && before[open_rel + 1..].starts_with('$')))
+            {
+                continue;
+            }
+            let inner = &before[open_rel + delim.len()..inner_end_rel];
+            if inner.trim().is_empty()
+                || inner.starts_with(' ')
+                || inner.starts_with('$')
+                || inner.ends_with('$')
+                || inner.contains(fdl_core::model::EQUATION)
+                || (delim == "$" && fdl_core::paste::is_money(inner))
+            {
+                continue;
+            }
+            let prev = before[..open_rel].chars().next_back();
+            let next = after.chars().next();
+            if !math_boundary(prev) || !math_boundary(next) || next == Some('$') {
+                continue;
+            }
+            if t.slice(abs_open..end)
+                .runs
+                .iter()
+                .any(|r| r.marks.code || r.marks.inline.is_some())
+            {
+                continue;
+            }
+            let clean_src = fdl_core::paste::markdown_equation_source(inner);
+            self.core.replace_in_block(p.block, abs_open..end, "");
+            let _ = self.core.insert_equation(&clean_src);
+            self.core.pending_marks = None;
+            return true;
+        }
+        false
+    }
+
     pub fn enter(&mut self) {
+        if self.core.equation_on_leave() {
+            self.bump();
+        }
         if self.core.markdown_display_equation().is_none()
             && !self.core.markdown_enter_shortcut()
         {
@@ -1174,6 +1573,31 @@ impl RichEditorSession {
     pub fn set_equation_at(&mut self, pos: Pos, src: &str) {
         self.core.set_equation_source(pos, src);
         self.bump();
+    }
+
+    /// 删除指定位置的行内或块级公式对象（支持撤销）。
+    pub fn delete_equation_at(&mut self, pos: Pos) -> bool {
+        if self.core.equation_source(pos).is_none() {
+            return false;
+        }
+        let end_off = pos.offset + '\u{fffc}'.len_utf8();
+        let valid = self.core.block(pos.block).is_some_and(|b| {
+            b.text.text.len() >= end_off
+                && b.text.text.is_char_boundary(pos.offset)
+                && b.text.text.is_char_boundary(end_off)
+                && &b.text.text[pos.offset..end_off] == "\u{fffc}"
+        });
+        if !valid {
+            return false;
+        }
+        self.core.sel = Selection {
+            anchor: pos,
+            head: Pos::new(pos.block, end_off),
+        };
+        self.core.backspace();
+        self.ensure_body_caret();
+        self.bump();
+        true
     }
 
     /// 插入 Notion 风格内联数据库（默认含表格与看板双视图及实时公式列）。
@@ -1711,6 +2135,9 @@ impl RichEditorSession {
 
     pub fn set_caret(&mut self, pos: Pos) {
         self.apply_head(pos, false);
+        if self.core.equation_on_leave() {
+            self.bump();
+        }
     }
 
     pub fn extend_selection_to(&mut self, pos: Pos) {
@@ -1737,6 +2164,9 @@ impl RichEditorSession {
         if !extend && !self.core.sel.is_collapsed() {
             let start = self.core.ordered().0;
             self.apply_head(start, false);
+            if self.core.equation_on_leave() {
+                self.bump();
+            }
             return;
         }
         let head = self.clamp_pos(self.core.sel.head);
@@ -1745,6 +2175,9 @@ impl RichEditorSession {
         {
             let next_off = prev_grapheme(&t.text, head.offset);
             self.apply_head(Pos::new(head.block, next_off), extend);
+            if self.core.equation_on_leave() {
+                self.bump();
+            }
             return;
         }
         let units: Vec<_> = self
@@ -1767,6 +2200,9 @@ impl RichEditorSession {
                 0
             };
             self.apply_head(Pos::new(prev.id, off), extend);
+            if self.core.equation_on_leave() {
+                self.bump();
+            }
         }
     }
 
@@ -1774,6 +2210,9 @@ impl RichEditorSession {
         if !extend && !self.core.sel.is_collapsed() {
             let end = self.core.ordered().1;
             self.apply_head(end, false);
+            if self.core.equation_on_leave() {
+                self.bump();
+            }
             return;
         }
         let head = self.clamp_pos(self.core.sel.head);
@@ -1782,6 +2221,9 @@ impl RichEditorSession {
         {
             let next_off = next_grapheme(&t.text, head.offset);
             self.apply_head(Pos::new(head.block, next_off), extend);
+            if self.core.equation_on_leave() {
+                self.bump();
+            }
             return;
         }
         let units: Vec<_> = self
@@ -1799,6 +2241,9 @@ impl RichEditorSession {
                 return;
             }
             self.apply_head(Pos::new(next.id, 0), extend);
+            if self.core.equation_on_leave() {
+                self.bump();
+            }
         }
     }
 
@@ -1809,6 +2254,9 @@ impl RichEditorSession {
         {
             let next_off = prev_word(&t.text, head.offset);
             self.apply_head(Pos::new(head.block, next_off), extend);
+            if self.core.equation_on_leave() {
+                self.bump();
+            }
             return;
         }
         self.move_caret_left(extend);
@@ -1821,6 +2269,9 @@ impl RichEditorSession {
         {
             let next_off = next_word(&t.text, head.offset);
             self.apply_head(Pos::new(head.block, next_off), extend);
+            if self.core.equation_on_leave() {
+                self.bump();
+            }
             return;
         }
         self.move_caret_right(extend);
@@ -1829,12 +2280,18 @@ impl RichEditorSession {
     pub fn move_home(&mut self, extend: bool) {
         let id = self.core.sel.head.block;
         self.apply_head(Pos::new(id, 0), extend);
+        if self.core.equation_on_leave() {
+            self.bump();
+        }
     }
 
     pub fn move_end(&mut self, extend: bool) {
         let id = self.core.sel.head.block;
         let len = self.core.len_of(id);
         self.apply_head(Pos::new(id, len), extend);
+        if self.core.equation_on_leave() {
+            self.bump();
+        }
     }
 
     pub fn select_all(&mut self) {
@@ -1886,8 +2343,11 @@ impl RichEditorSession {
         if text.is_empty() {
             return;
         }
-        if looks_like_markdown_block(text) {
-            self.core.paste_markdown(text);
+        let in_plain_slot = self.core.sel.head.block == TITLE
+            || self.core.is_code(self.core.sel.head.block);
+        if !in_plain_slot && (looks_like_markdown_block(text) || looks_like_inline_markdown(text)) {
+            let norm = normalize_gfm_inline_math(text);
+            self.core.paste_markdown(&norm);
         } else {
             self.core.insert_text(text);
         }
@@ -1982,6 +2442,83 @@ impl RichEditorSession {
             }
             SlashCommand::Code => {
                 self.turn_current_into(RichBlockKind::Code(String::new()));
+                false
+            }
+            SlashCommand::Mermaid => {
+                self.insert_code_template(
+                    "mermaid",
+                    "flowchart LR\n  A[开始] --> B{判断条件}\n  B -->|是| C[执行任务]\n  B -->|否| D[结束]",
+                );
+                false
+            }
+            SlashCommand::Graphviz => {
+                self.insert_code_template(
+                    "dot",
+                    "digraph G {\n  rankdir=LR;\n  node [shape=box];\n  A [label=\"输入\"];\n  B [label=\"处理\"];\n  C [label=\"输出\"];\n  A -> B -> C;\n}",
+                );
+                false
+            }
+            SlashCommand::PlantUml => {
+                self.insert_code_template(
+                    "plantuml",
+                    "@startuml\nAlice -> Bob: 发起请求\nBob --> Alice: 返回结果\n@enduml",
+                );
+                false
+            }
+            SlashCommand::Svgbob => {
+                self.insert_code_template(
+                    "svgbob",
+                    "+--------+     +--------+\n| Client | --> | Server |\n+--------+     +--------+",
+                );
+                false
+            }
+            SlashCommand::D2 => {
+                self.insert_code_template(
+                    "d2",
+                    "前端 -> 后端: API\n后端 -> 数据库: SQL",
+                );
+                false
+            }
+            SlashCommand::Dbml => {
+                self.insert_code_template(
+                    "dbml",
+                    "Table notes {\n  id uuid [pk]\n  title varchar\n}\nTable tasks {\n  id uuid [pk]\n  note_id uuid [ref: > notes.id]\n}",
+                );
+                false
+            }
+            SlashCommand::WaveDrom => {
+                self.insert_code_template(
+                    "wavedrom",
+                    "{\n  \"signal\": [\n    { \"name\": \"clk\", \"wave\": \"p......\" },\n    { \"name\": \"data\", \"wave\": \"x.34.5x\", \"data\": [\"A\", \"B\", \"C\"] }\n  ]\n}",
+                );
+                false
+            }
+            SlashCommand::ECharts => {
+                self.insert_code_template(
+                    "echarts",
+                    "{\n  \"title\": { \"text\": \"本周工时统计\" },\n  \"xAxis\": { \"type\": \"category\", \"data\": [\"周一\", \"周二\", \"周三\", \"周四\", \"周五\"] },\n  \"yAxis\": { \"type\": \"value\" },\n  \"series\": [{ \"name\": \"小时\", \"type\": \"bar\", \"data\": [6.5, 8.0, 7.2, 6.8, 7.5] }]\n}",
+                );
+                false
+            }
+            SlashCommand::VegaLite => {
+                self.insert_code_template(
+                    "vega-lite",
+                    "{\n  \"title\": \"模块耗时对比\",\n  \"data\": { \"values\": [\n    { \"模块\": \"笔记\", \"组\": \"本周\", \"耗时\": 4.2 },\n    { \"模块\": \"排班\", \"组\": \"本周\", \"耗时\": 3.1 },\n    { \"模块\": \"笔记\", \"组\": \"上周\", \"耗时\": 3.5 },\n    { \"模块\": \"排班\", \"组\": \"上周\", \"耗时\": 2.4 }\n  ]},\n  \"mark\": \"bar\",\n  \"encoding\": {\n    \"x\": { \"field\": \"模块\", \"type\": \"nominal\" },\n    \"y\": { \"field\": \"耗时\", \"type\": \"quantitative\" },\n    \"color\": { \"field\": \"组\", \"type\": \"nominal\" }\n  }\n}",
+                );
+                false
+            }
+            SlashCommand::Chart => {
+                self.insert_code_template(
+                    "chart",
+                    "{\n  \"type\": \"gauge\",\n  \"title_text\": \"目标达成率\",\n  \"min\": 0,\n  \"max\": 100,\n  \"series_list\": [{ \"name\": \"完成度\", \"data\": [86] }]\n}",
+                );
+                false
+            }
+            SlashCommand::StaffMusic => {
+                self.insert_code_template(
+                    "abc",
+                    "X:1\nT:小星星\nM:4/4\nL:1/4\nK:C\nC C G G | A A G2 | F F E E | D D C2 |",
+                );
                 false
             }
             SlashCommand::Equation => {
@@ -2127,6 +2664,19 @@ impl RichEditorSession {
         true
     }
 
+    /// 将当前块转换为指定语言的代码块并写入示例模板（供 `/mermaid`、`/abc` 等斜杠命令复用）。
+    pub fn insert_code_template(&mut self, lang: &str, template: &str) {
+        let cur = self.current_block_id();
+        self.turn_block_into(cur, RichBlockKind::Code(lang.to_string()));
+        let bid = self.current_block_id();
+        if let Some(blk) = self.core.block_mut(bid) {
+            blk.text = RichText::plain(template);
+            let end = blk.text.len();
+            self.core.sel = Selection::caret(Pos::new(bid, end));
+        }
+        self.bump();
+    }
+
     /// 修改提示框（Callout）类型并联动更新 Emoji 图标。
     pub fn set_callout_type(&mut self, id: BlockId, md_type: &str) -> bool {
         let Some(blk) = self.core.block_mut(id) else {
@@ -2244,14 +2794,10 @@ impl RichEditorSession {
             while let Some(rel) = lower[offset..].find(q_lower) {
                 let l_start = offset + rel;
                 let l_end = l_start + q_lower.len();
-                let o_start = map
-                    .iter()
-                    .find(|(ls, _)| *ls >= l_start)
-                    .map_or(total_orig, |(_, os)| *os);
-                let o_end = map
-                    .iter()
-                    .find(|(ls, _)| *ls >= l_end)
-                    .map_or(total_orig, |(_, os)| *os);
+                let i_start = map.partition_point(|(ls, _)| *ls < l_start);
+                let o_start = map.get(i_start).map_or(total_orig, |(_, os)| *os);
+                let i_end = map.partition_point(|(ls, _)| *ls < l_end);
+                let o_end = map.get(i_end).map_or(total_orig, |(_, os)| *os);
                 if o_start < o_end {
                     out.push((bid, o_start, o_end));
                 }
@@ -2288,4 +2834,124 @@ pub struct DocStats {
     pub todos_done: usize,
     pub todos_total: usize,
     pub wikilinks: usize,
+}
+
+#[cfg(test)]
+mod rich_media_tests {
+    use super::*;
+
+    #[test]
+    fn typing_inline_dollar_converts_to_equation() {
+        let mut sess = RichEditorSession::from_markdown("", "测试");
+        for ch in "$E = mc^2$".chars() {
+            sess.insert_text(&ch.to_string());
+        }
+        let has_eq = sess.doc().blocks.iter().any(|b| {
+            b.text
+                .spans()
+                .any(|(_, m)| m.inline.as_ref().and_then(fdl_core::model::Inline::equation) == Some("E = mc^2"))
+        });
+        assert!(has_eq, "expected inline equation run from $E = mc^2$");
+    }
+
+    #[test]
+    fn slash_commands_insert_mermaid_and_abc_code_blocks() {
+        let mut sess = RichEditorSession::from_markdown("", "测试");
+        assert!(!sess.apply_slash_command(SlashCommand::Mermaid));
+        let b0 = sess
+            .doc()
+            .blocks
+            .iter()
+            .find(|b| b.id != TITLE)
+            .expect("mermaid block");
+        assert!(matches!(&b0.kind, BlockKind::Code { lang, .. } if lang == "mermaid"));
+        assert!(b0.text.text.contains("flowchart"));
+
+        let mut sess2 = RichEditorSession::from_markdown("", "乐谱");
+        assert!(!sess2.apply_slash_command(SlashCommand::StaffMusic));
+        let b1 = sess2
+            .doc()
+            .blocks
+            .iter()
+            .find(|b| b.id != TITLE)
+            .expect("abc block");
+        assert!(matches!(&b1.kind, BlockKind::Code { lang, .. } if lang == "abc"));
+        assert!(b1.text.text.contains("K:C"));
+    }
+
+    #[test]
+    fn inline_equation_typing_paste_and_leave_work_cleanly() {
+        fn has_eq(sess: &RichEditorSession, expected: &str) -> bool {
+            sess.doc().blocks.iter().any(|b| {
+                b.text.spans().any(|(_, m)| {
+                    m.inline.as_ref().and_then(fdl_core::model::Inline::equation)
+                        == Some(expected)
+                })
+            })
+        }
+
+        // 1. 中文紧贴 `$...$`
+        let mut s1 = RichEditorSession::from_markdown("", "中文公式");
+        for ch in r"公式$\sum_{i=1}^n x_i^2$".chars() {
+            s1.insert_text(&ch.to_string());
+        }
+        assert!(has_eq(&s1, r"\sum_{i=1}^n x_i^2"), "cjk-adjacent inline equation failed");
+
+        // 2. GFM $`...`$
+        let mut s2 = RichEditorSession::from_markdown("", "GFM公式");
+        for ch in r"$`\sum_{i=1}^n x_i^2`$".chars() {
+            s2.insert_text(&ch.to_string());
+        }
+        assert!(has_eq(&s2, r"\sum_{i=1}^n x_i^2"), "gfm backtick inline equation failed");
+
+        // 3. 未闭合 `$` 内含 `*` 不得被斜体吞掉
+        let mut s3 = RichEditorSession::from_markdown("", "乘号");
+        for ch in "$2*x*y$".chars() {
+            s3.insert_text(&ch.to_string());
+        }
+        assert!(has_eq(&s3, "2*x*y"), "asterisk inside math must not italicize");
+
+        // 4. 单行粘贴行内公式、GFM 公式与行内代码
+        let mut s4 = RichEditorSession::from_markdown("", "粘贴公式");
+        s4.paste_text(r"$\sum_{i=1}^n x_i^2$");
+        assert!(has_eq(&s4, r"\sum_{i=1}^n x_i^2"), "paste single-line inline math failed");
+
+        let mut s5 = RichEditorSession::from_markdown("", "粘贴GFM");
+        s5.paste_text(r"$`\alpha+\beta`$");
+        assert!(has_eq(&s5, r"\alpha+\beta"), "paste single-line GFM math failed");
+
+        let mut s6 = RichEditorSession::from_markdown("", "粘贴代码");
+        s6.paste_text("`fn main()`");
+        let has_code_run = s6.doc().blocks.iter().any(|b| {
+            b.text
+                .spans()
+                .any(|(r, m)| m.code && &b.text.text[r.clone()] == "fn main()")
+        });
+        assert!(has_code_run, "paste single-line inline code failed");
+
+        // 5. 代码块内粘贴保持原样，不得转成公式
+        let mut s7 = RichEditorSession::from_markdown("", "代码块粘贴");
+        s7.turn_current_into(RichBlockKind::Code("rust".to_string()));
+        s7.paste_text(r"$\sum_{i=1}^n x_i^2$");
+        let code_blk = s7
+            .doc()
+            .blocks
+            .iter()
+            .find(|b| b.id != TITLE)
+            .expect("code block");
+        assert_eq!(code_blk.text.text, r"$\sum_{i=1}^n x_i^2$");
+        assert!(!has_eq(&s7, r"\sum_{i=1}^n x_i^2"));
+
+        // 6. 先输入 `$$` 再移入输入公式并离开（equation_on_leave）
+        let mut s8 = RichEditorSession::from_markdown("", "离开转换");
+        s8.insert_text("$");
+        s8.insert_text("$");
+        s8.move_caret_left(false);
+        for ch in "x^2+1".chars() {
+            s8.insert_text(&ch.to_string());
+        }
+        assert!(!has_eq(&s8, "x^2+1"), "should wait until caret leaves pair");
+        s8.move_end(false);
+        assert!(has_eq(&s8, "x^2+1"), "equation_on_leave should convert after leaving");
+    }
 }

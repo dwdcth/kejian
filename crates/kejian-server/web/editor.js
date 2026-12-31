@@ -28,6 +28,17 @@
     { id: "quote", icon: "❝", label: "引用", hint: "> ", keys: "quote blockquote yinyong" },
     { id: "callout", icon: "◈", label: "提示块", hint: "> [!NOTE]", keys: "callout note tip tishi" },
     { id: "code", icon: "</>", label: "代码块", hint: "```", keys: "code pre daima" },
+    { id: "mermaid", icon: "◇", label: "Mermaid 图表", hint: "流程图/时序/甘特", keys: "mermaid mmd flowchart sequence gantt mindmap tubiao" },
+    { id: "dot", icon: "◈", label: "Graphviz 关系图", hint: "DOT 布局", keys: "dot graphviz digraph guanxitu" },
+    { id: "plantuml", icon: "▤", label: "PlantUML 图表", hint: "时序/活动/WBS", keys: "plantuml puml uml shixutu" },
+    { id: "svgbob", icon: "▦", label: "ASCII 矢量图", hint: "svgbob 框图", keys: "svgbob bob ascii kuangtu" },
+    { id: "d2", icon: "◰", label: "D2 架构图", hint: "声明式架构", keys: "d2 architecture jiagoutu" },
+    { id: "dbml", icon: "⛁", label: "DBML 数据模型", hint: "数据库 ER", keys: "dbml er schema shujumoxing" },
+    { id: "wavedrom", icon: "∿", label: "WaveDrom 波形图", hint: "时序波形", keys: "wavedrom wave timing boxing" },
+    { id: "echarts", icon: "📊", label: "ECharts 统计图", hint: "柱/折/饼/雷达", keys: "echarts echart bar line pie tongjitu" },
+    { id: "vega-lite", icon: "📈", label: "Vega-Lite 图表", hint: "分组/散点/面积", keys: "vega vegalite vl chart tubiao" },
+    { id: "chart", icon: "◔", label: "通用统计图", hint: "32种 JSON 图表", keys: "chart charts gauge heatmap tongjitu" },
+    { id: "abc", icon: "𝄞", label: "五线谱 (ABC)", hint: "乐谱渲染", keys: "abc music score staff wuxianpu yuepu" },
     { id: "table", icon: "⊞", label: "表格 3×3", hint: "表头 + 2 行", keys: "table grid biaoge" },
     { id: "divider", icon: "—", label: "分割线", hint: "---", keys: "hr divider line fengexian" },
     { id: "time_entry", icon: "⏱", label: "@time 工时记录", hint: "记录工时", keys: "time @time log work gongshi" },
@@ -820,7 +831,8 @@
       hdr.setAttribute("contenteditable", "false");
       var langInput = el("input", "wysiwyg-code-lang");
       langInput.setAttribute("type", "text");
-      langInput.setAttribute("placeholder", "语言（如 rust / sql）");
+      langInput.setAttribute("list", "kejian-code-lang-list");
+      langInput.setAttribute("placeholder", "语言（留空自动识别，如 rust / mermaid）");
       langInput.value = data.lang || "";
       hdr.appendChild(langInput);
       var copyBtn = el("button", "wysiwyg-code-copy btn btn-sm", "复制");
@@ -829,8 +841,95 @@
       hdr.appendChild(copyBtn);
       body.appendChild(hdr);
       var pre = el("pre", "wysiwyg-code-pre");
-      pre.appendChild(makeEditableContent("code", data.text || "", true));
+      var codeEd = makeEditableContent("code", data.text || "", true);
+      pre.appendChild(codeEd);
       body.appendChild(pre);
+      var previewWrap = el("div", "wysiwyg-diagram-preview hidden");
+      previewWrap.setAttribute("contenteditable", "false");
+      body.appendChild(previewWrap);
+      var renderTimer = null;
+      var renderSeq = 0;
+      var renderCtrl = null;
+      var isAbcLang = function (lg) {
+        var k = String(lg || "").trim().toLowerCase();
+        return ["abc", "abcjs", "music", "score", "staff"].indexOf(k) !== -1;
+      };
+      var isDiagramLang = function (lg) {
+        var k = String(lg || "").trim().toLowerCase();
+        return ["mermaid", "mmd", "dot", "graphviz", "plantuml", "puml", "uml", "svgbob", "bob", "ascii", "ascii-art", "d2", "dbml", "wavedrom", "wave", "c4", "structurizr", "chart", "charts", "charts-rs", "echarts", "echart", "vega-lite", "vegalite", "vl", "abc", "abcjs", "music", "score", "staff"].indexOf(k) !== -1;
+      };
+      var refreshPreview = function () {
+        var lg = (langInput.value || "").trim();
+        var renderUrl = state.root && state.root.getAttribute("data-render-rich-url");
+        if (renderCtrl && typeof renderCtrl.abort === "function") {
+          renderCtrl.abort();
+          renderCtrl = null;
+        }
+        renderSeq += 1;
+        var mySeq = renderSeq;
+        if (!renderUrl || !isDiagramLang(lg)) {
+          previewWrap.removeAttribute("data-diagram");
+          previewWrap.classList.add("hidden");
+          clearNode(previewWrap);
+          return;
+        }
+        var src = (codeEd.textContent || "").replace(/\u00a0/g, " ").trim();
+        if (!src) {
+          previewWrap.removeAttribute("data-diagram");
+          previewWrap.classList.add("hidden");
+          clearNode(previewWrap);
+          return;
+        }
+        var isDark = document.documentElement.getAttribute("data-theme") === "dark";
+        var fetchOpts = {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({ kind: "diagram", lang: lg, source: src, dark: isDark })
+        };
+        if (typeof AbortController === "function") {
+          renderCtrl = new AbortController();
+          fetchOpts.signal = renderCtrl.signal;
+        }
+        fetch(renderUrl, fetchOpts)
+          .then(function (r) { return r.json(); })
+          .then(function (res) {
+            if (mySeq !== renderSeq) return;
+            clearNode(previewWrap);
+            previewWrap.classList.remove("hidden");
+            if (res && res.ok && typeof res.data_uri === "string" && res.data_uri.indexOf("data:image/svg+xml;base64,") === 0) {
+              if (res.prefer_light_paper || isAbcLang(lg)) {
+                previewWrap.setAttribute("data-diagram", "abc");
+              } else {
+                previewWrap.setAttribute("data-diagram", lg.toLowerCase());
+              }
+              var dimg = el("img", "kejian-diagram-img");
+              dimg.setAttribute("src", res.data_uri);
+              dimg.setAttribute("alt", lg + " 图表预览");
+              previewWrap.appendChild(dimg);
+            } else {
+              previewWrap.removeAttribute("data-diagram");
+              previewWrap.appendChild(el("p", "kejian-diagram-err", (res && res.error) ? res.error : "渲染失败"));
+            }
+          })
+          .catch(function (err) {
+            if (err && err.name === "AbortError") return;
+            if (mySeq !== renderSeq) return;
+            clearNode(previewWrap);
+            previewWrap.removeAttribute("data-diagram");
+            previewWrap.classList.remove("hidden");
+            previewWrap.appendChild(el("p", "kejian-diagram-err", "离线或渲染请求失败，已保留源码"));
+          });
+      };
+      var schedulePreview = function () {
+        if (renderTimer) window.clearTimeout(renderTimer);
+        renderTimer = window.setTimeout(refreshPreview, 260);
+      };
+      langInput.addEventListener("input", schedulePreview);
+      codeEd.addEventListener("input", schedulePreview);
+      if (isDiagramLang(data.lang || "")) {
+        window.setTimeout(refreshPreview, 40);
+      }
     } else if (type === "divider") {
       var hr = el("hr", "wysiwyg-divider-line");
       hr.setAttribute("contenteditable", "false");
@@ -1323,6 +1422,7 @@
   }
 
   function scheduleSync(state) {
+    if (!state.isRestoring) state.dirty = true;
     if (state.syncTimer) window.clearTimeout(state.syncTimer);
     state.syncTimer = window.setTimeout(function () {
       state.syncTimer = null;
@@ -1350,7 +1450,8 @@
   }
 
   function pushUndo(state, immediate) {
-    if (state.isRestoring) return;
+    if (state.isRestoring || state.suppressUndo) return;
+    state.dirty = true;
     if (!immediate) {
       if (state.undoTimer) window.clearTimeout(state.undoTimer);
       state.undoTimer = window.setTimeout(function () {
@@ -2129,6 +2230,23 @@
       convertBlockType(state, block, "time_entry", { spanToken: defaultTimeSpanToken() });
       return;
     }
+    var templates = {
+      mermaid: "flowchart LR\n  A[开始] --> B{判断}\n  B -->|是| C[执行]\n  B -->|否| D[结束]",
+      dot: "digraph G {\n  rankdir=LR;\n  A [label=\"输入\"];\n  B [label=\"输出\"];\n  A -> B;\n}",
+      plantuml: "@startuml\nAlice -> Bob: 你好\nBob --> Alice: 收到\n@enduml",
+      svgbob: "+--------+     +--------+\n| Client | --> | Server |\n+--------+     +--------+",
+      d2: "前端 -> 后端: API\n后端 -> 数据库: SQL",
+      dbml: "Table notes {\n  id uuid [pk]\n  title varchar\n}\nTable tasks {\n  id uuid [pk]\n  note_id uuid [ref: > notes.id]\n}",
+      wavedrom: "{\n  \"signal\": [\n    { \"name\": \"clk\", \"wave\": \"p......\" },\n    { \"name\": \"data\", \"wave\": \"x.34.5x\", \"data\": [\"A\", \"B\", \"C\"] }\n  ]\n}",
+      echarts: "{\n  \"title\": { \"text\": \"本周工时统计\" },\n  \"xAxis\": { \"type\": \"category\", \"data\": [\"周一\", \"周二\", \"周三\"] },\n  \"yAxis\": { \"type\": \"value\" },\n  \"series\": [{ \"name\": \"小时\", \"type\": \"bar\", \"data\": [6.5, 8.0, 7.2] }]\n}",
+      "vega-lite": "{\n  \"title\": \"模块耗时对比\",\n  \"data\": { \"values\": [\n    { \"模块\": \"笔记\", \"耗时\": 4.2 },\n    { \"模块\": \"排班\", \"耗时\": 3.1 }\n  ]},\n  \"mark\": \"bar\",\n  \"encoding\": {\n    \"x\": { \"field\": \"模块\", \"type\": \"nominal\" },\n    \"y\": { \"field\": \"耗时\", \"type\": \"quantitative\" }\n  }\n}",
+      chart: "{\n  \"type\": \"gauge\",\n  \"title_text\": \"目标达成率\",\n  \"min\": 0,\n  \"max\": 100,\n  \"series_list\": [{ \"name\": \"完成度\", \"data\": [86] }]\n}",
+      abc: "X:1\nT:小星星\nM:4/4\nL:1/4\nK:C\nC C G G | A A G2 |"
+    };
+    if (templates[cmdId]) {
+      convertBlockType(state, block, "code", { lang: cmdId, text: templates[cmdId] });
+      return;
+    }
     convertBlockType(state, block, cmdId);
   }
 
@@ -2662,7 +2780,32 @@
 
   /* ---------------- 事件绑定 ---------------- */
 
+  function ensureCodeLangDatalist() {
+    if (document.getElementById("kejian-code-lang-list")) return;
+    var dl = document.createElement("datalist");
+    dl.id = "kejian-code-lang-list";
+    var langs = [
+      "none", "rust", "python", "typescript", "tsx", "javascript", "jsx",
+      "go", "c", "cpp", "csharp", "java", "kotlin", "swift", "zig",
+      "ruby", "php", "lua", "dart", "scala", "haskell", "erlang", "r",
+      "objective-c", "glsl", "sql", "bash", "powershell", "json", "toml",
+      "yaml", "ini", "xml", "html", "css", "scss", "markdown", "latex",
+      "dockerfile", "makefile", "cmake", "nginx", "diff", "graphql", "protobuf",
+      "mermaid", "dot", "plantuml", "svgbob", "d2", "dbml", "wavedrom",
+      "echarts", "vega-lite", "chart", "abc"
+    ];
+    for (var i = 0; i < langs.length; i++) {
+      var opt = document.createElement("option");
+      opt.value = langs[i];
+      dl.appendChild(opt);
+    }
+    if (document.body) {
+      document.body.appendChild(dl);
+    }
+  }
+
   function bindGlobalListeners() {
+    ensureCodeLangDatalist();
     if (docListenersBound) return;
     docListenersBound = true;
 
@@ -2689,6 +2832,14 @@
         activeState.blockMenu.classList.add("hidden");
         activeState.menuBlock = null;
       }
+      if (
+        activeState.wikilink &&
+        !activeState.wikilink.classList.contains("hidden") &&
+        !activeState.wikilink.contains(t)
+      ) {
+        activeState.wikilink.classList.add("hidden");
+        activeState.wikiState = null;
+      }
     });
   }
 
@@ -2711,6 +2862,8 @@
       root: root,
       canvas: canvas,
       textarea: textarea,
+      dirty: false,
+      suppressUndo: false,
       form: root.querySelector("#kejian-note-save-form") || document.getElementById("kejian-note-save-form"),
       toolbar: root.querySelector("#kejian-wysiwyg-toolbar") || document.getElementById("kejian-wysiwyg-toolbar"),
       bubble: root.querySelector("#kejian-wysiwyg-bubble") || document.getElementById("kejian-wysiwyg-bubble"),
@@ -2763,7 +2916,7 @@
       var blocks = getBlocks(state);
       var txt = (state.canvas.textContent || "").replace(/\s+/g, "");
       var todos = state.canvas.querySelectorAll("[data-block-type='todo']");
-      var done = state.canvas.querySelectorAll("[data-block-type='todo'][data-done='true']");
+      var done = state.canvas.querySelectorAll("[data-block-type='todo'][data-checked='true']");
       state.statusBar.textContent =
         "字数 " + txt.length + " · 块 " + blocks.length + " · 待办 " + done.length + "/" + todos.length +
         " · 快捷：/ 命令 · [[ 双链 · Ctrl+1/2/3/0";
@@ -2882,11 +3035,6 @@
       pushUndo(state, true);
       scheduleSync(state);
     });
-    document.addEventListener("mousedown", function (ev) {
-      if (state.wikilink && !state.wikilink.classList.contains("hidden") && !state.wikilink.contains(ev.target)) {
-        hideWikiMenu();
-      }
-    });
 
     /* 模式切换按钮 */
     root.addEventListener("click", function (ev) {
@@ -3000,7 +3148,7 @@
       });
     }
 
-    /* 表单提交前强制同步 Markdown */
+    /* 表单提交前强制同步 Markdown 并清除未保存脏标记 */
     if (state.form) {
       state.form.addEventListener(
         "submit",
@@ -3008,10 +3156,20 @@
           if (state.root.getAttribute("data-mode") === "wysiwyg") {
             syncToTextarea(state);
           }
+          state.dirty = false;
         },
         true
       );
+      state.form.addEventListener("htmx:afterRequest", function (ev) {
+        if (ev.detail && ev.detail.successful) {
+          state.dirty = false;
+        }
+      });
     }
+    textarea.addEventListener("input", function () {
+      activeState = state;
+      state.dirty = true;
+    });
 
     /* 画布事件 */
     canvas.addEventListener("focusin", function (ev) {
@@ -3218,7 +3376,7 @@
           if (targetBlk) {
             ev.preventDefault();
             var nextTy = key === "0" ? "p" : "h" + key;
-            turnBlockInto(state, targetBlk, nextTy);
+            convertBlockType(state, targetBlk, nextTy);
             return;
           }
         }
@@ -3356,14 +3514,22 @@
       if (block.dataset.blockType !== "code" && block.dataset.blockType !== "table" && plain.indexOf("\n") !== -1) {
         var parsed = parseMarkdownToBlocks(plain);
         if (parsed.length > 1) {
-          var ref = block;
-          for (var j = 0; j < parsed.length; j++) {
-            if (j === 0 && !(ed.textContent || "").trim() && (block.dataset.blockType || "p") === "p") {
-              ref = convertBlockType(state, block, parsed[j].type, parsed[j]);
-            } else {
-              ref = insertBlockAfter(state, ref, parsed[j], j === parsed.length - 1);
+          pushUndo(state, true);
+          state.suppressUndo = true;
+          try {
+            var ref = block;
+            for (var j = 0; j < parsed.length; j++) {
+              if (j === 0 && !(ed.textContent || "").trim() && (block.dataset.blockType || "p") === "p") {
+                ref = convertBlockType(state, block, parsed[j].type, parsed[j]);
+              } else {
+                ref = insertBlockAfter(state, ref, parsed[j], j === parsed.length - 1);
+              }
             }
+          } finally {
+            state.suppressUndo = false;
           }
+          pushUndo(state, true);
+          scheduleSync(state);
           return;
         }
       }
@@ -3440,7 +3606,79 @@
     });
   }
 
+  var navGuardsBound = false;
+
+  function hasDirtyEditor() {
+    return Boolean(activeState && activeState.dirty && document.body.contains(activeState.root));
+  }
+
+  function bindGlobalNavAndOutlineGuards() {
+    if (navGuardsBound) return;
+    navGuardsBound = true;
+
+    window.addEventListener("beforeunload", function (ev) {
+      if (!hasDirtyEditor()) return;
+      ev.preventDefault();
+      ev.returnValue = "";
+    });
+
+    document.addEventListener("click", function (ev) {
+      var target = ev.target;
+      if (!target || !target.closest) return;
+
+      var outlineLink = target.closest("a.outline-jump[data-outline-idx]");
+      if (outlineLink) {
+        ev.preventDefault();
+        var idx = parseInt(outlineLink.getAttribute("data-outline-idx") || "-1", 10);
+        if (idx < 0) return;
+        var root = document.getElementById("kejian-wysiwyg-root");
+        var mode = root ? root.getAttribute("data-mode") : "source";
+        var candidates = [];
+        if (mode === "wysiwyg" && root) {
+          var wysiwygCanvas = root.querySelector("#kejian-wysiwyg-canvas");
+          if (wysiwygCanvas) {
+            candidates = wysiwygCanvas.querySelectorAll('.wysiwyg-block[data-block-type^="h"]');
+          }
+        }
+        if (!candidates.length) {
+          var preview = document.querySelector(".note-preview, #note-preview, article");
+          if (preview) {
+            candidates = preview.querySelectorAll("h1, h2, h3, h4, h5, h6");
+          }
+        }
+        var headingEl = candidates[idx];
+        if (headingEl && headingEl.scrollIntoView) {
+          headingEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+        return;
+      }
+
+      if (!hasDirtyEditor()) return;
+      var link = target.closest("a[href]");
+      if (!link) return;
+      if (activeState && activeState.root.contains(link)) return;
+      var href = link.getAttribute("href") || "";
+      if (!href || href.charAt(0) === "#") return;
+      if (!window.confirm("当前笔记有未保存修改，确定离开吗？")) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+    });
+
+    document.addEventListener("htmx:beforeRequest", function (ev) {
+      if (!hasDirtyEditor()) return;
+      var elt = ev.detail && ev.detail.elt;
+      if (activeState && elt && (elt === activeState.form || activeState.root.contains(elt))) {
+        return;
+      }
+      if (!window.confirm("当前笔记有未保存修改，确定离开吗？")) {
+        ev.preventDefault();
+      }
+    });
+  }
+
   function boot() {
+    bindGlobalNavAndOutlineGuards();
     var root = document.getElementById("kejian-wysiwyg-root");
     if (root) initRoot(root);
   }

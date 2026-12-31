@@ -54,10 +54,18 @@ pub fn render(ctx: &ShellCtx, data: &SettingsData) -> (Html, Html) {
         .members
         .iter()
         .map(|(m, u)| {
+            let role_zh = match m.role.as_deref().unwrap_or("") {
+                "owner" => "所有者",
+                "admin" => "管理员",
+                "manager" => "经理",
+                "employee" => "成员",
+                "placeholder" => "占位成员",
+                _ => "—",
+            };
             vec![
                 Html::text(u.as_ref().map(|x| x.name.as_str()).unwrap_or("—")),
                 Html::text(u.as_ref().map(|x| x.email.as_str()).unwrap_or("—")),
-                badge(m.role.as_deref().unwrap_or("—"), "default"),
+                badge(role_zh, "default"),
             ]
         })
         .collect();
@@ -65,9 +73,15 @@ pub fn render(ctx: &ShellCtx, data: &SettingsData) -> (Html, Html) {
         .invitations
         .iter()
         .map(|i| {
+            let role_zh = match i.role.as_deref().unwrap_or("employee") {
+                "owner" => "所有者",
+                "admin" => "管理员",
+                "manager" => "经理",
+                _ => "成员",
+            };
             vec![
                 Html::text(&i.email),
-                badge(i.role.as_deref().unwrap_or("employee"), "info"),
+                badge(role_zh, "info"),
             ]
         })
         .collect();
@@ -76,7 +90,7 @@ pub fn render(ctx: &ShellCtx, data: &SettingsData) -> (Html, Html) {
         None,
         None,
         &Html(format!(
-            "<div class=\"stack-sm\">{}{} <form method=\"post\" action=\"/web/invitations\" class=\"form-row\"><input type=\"email\" name=\"email\" placeholder=\"邀请邮箱…\" required style=\"flex:1\"><select name=\"role\" style=\"width:120px\"><option value=\"employee\">employee</option><option value=\"manager\">manager</option><option value=\"admin\">admin</option></select><button type=\"submit\" class=\"btn btn-sm\">发送邀请</button></form></div>",
+            "<div class=\"stack-sm\">{}{} <form method=\"post\" action=\"/web/invitations\" class=\"form-row\"><input type=\"email\" name=\"email\" placeholder=\"邀请邮箱…\" required style=\"flex:1\"><select name=\"role\" style=\"width:120px\"><option value=\"employee\">成员</option><option value=\"manager\">经理</option><option value=\"admin\">管理员</option></select><button type=\"submit\" class=\"btn btn-sm\">发送邀请</button></form></div>",
             data_table(&["成员", "邮箱", "角色"], &member_rows).0,
             if inv_rows.is_empty() {
                 String::new()
@@ -142,7 +156,7 @@ pub fn render(ctx: &ShellCtx, data: &SettingsData) -> (Html, Html) {
     }
     let import_card = card(
         "数据导入与导出（13 种格式）",
-        Some("支持 Solidtime/Toggl/Clockify/Harvest/CSV + Pagico3/Quiet.md/SiYuan，单次上限 64 MiB"),
+        Some("支持多款常见工时与笔记软件数据导入，单次上限 64 MiB；全部导出统一收口于此"),
         None,
         &Html(format!(
             r#"<div class="stack-sm">
@@ -150,14 +164,15 @@ pub fn render(ctx: &ShellCtx, data: &SettingsData) -> (Html, Html) {
     <div class="field"><label>导入格式</label><select name="kind">{importer_opts}</select></div>
     <div class="form-row">
       <input type="file" name="file" required style="flex:1">
-      <label class="inline-form" style="font-size:12px"><input type="checkbox" name="dry_run" value="true" checked> dry-run 预览</label>
+      <label class="inline-form" style="font-size:12px"><input type="checkbox" name="dry_run" value="true" checked> 模拟预览（不写库）</label>
       <button type="submit" class="btn btn-primary btn-sm">上传导入</button>
     </div>
   </form>
   <div id="kejian-import-result" class="alert hidden"></div>
   <div class="form-row">
-    <a class="btn btn-sm" href="/api/v1/export/solidtime.zip?organization_id={org}">导出 Solidtime ZIP</a>
-    <a class="btn btn-sm" href="/api/v1/export/detailed.csv?organization_id={org}">导出工时 CSV</a>
+    <a class="btn btn-sm" href="/api/v1/export/backup.zip?organization_id={org}">导出完整备份 ZIP</a>
+    <a class="btn btn-sm" href="/api/v1/export/detailed.csv?organization_id={org}">导出工时明细 CSV</a>
+    <a class="btn btn-sm" href="/api/v1/organizations/{org}/schedule/export.proj">导出排班计划 (.proj)</a>
   </div>
 </div>"#,
             org = esc(&ctx.org_id().to_string()),
@@ -181,7 +196,7 @@ pub fn render(ctx: &ShellCtx, data: &SettingsData) -> (Html, Html) {
         ""
     };
     let policy_card = card(
-        "组织计时与排班策略（D9）",
+        "组织计时与排班策略",
         Some("默认允许并行计时与交叉时间块；关闭则回退严格互斥模式"),
         None,
         &Html(format!(
@@ -211,18 +226,18 @@ pub fn render(ctx: &ShellCtx, data: &SettingsData) -> (Html, Html) {
         ]);
     }
     let prov_card = card(
-        "AI 提供商（OpenAI-compatible）",
-        Some("密钥仅以脱敏 hint 回显，绝不返回明文"),
+        "AI 模型提供商（兼容 OpenAI 接口）",
+        Some("密钥仅以脱敏片段显示，绝不返回明文"),
         None,
         &Html(format!(
             r#"<div class="stack-sm">{}<form method="post" action="/web/settings/ai-provider" class="stack-sm">
-  <input type="text" name="name" placeholder="名称（如 Ollama / OpenAI）" required>
-  <input type="text" name="base_url" placeholder="OpenAI-compatible Base URL（如本机 11434/v1）" required>
+  <input type="text" name="name" placeholder="名称（如本地离线模型或云端接口）" required>
+  <input type="text" name="base_url" placeholder="接口地址（如 http://127.0.0.1:11434/v1）" required>
   <input type="text" name="model" placeholder="模型名" required>
-  <input type="password" name="api_key" placeholder="API Key（留空则无/保留旧密钥）">
+  <input type="password" name="api_key" placeholder="API 密钥（留空则无或保留旧密钥）">
   <button type="submit" class="btn btn-sm">保存提供商</button>
 </form></div>"#,
-            data_table(&["名称", "模型", "密钥 hint", "状态"], &prov_rows).0,
+            data_table(&["名称", "模型", "密钥片段", "状态"], &prov_rows).0,
         )),
     );
 
@@ -242,8 +257,8 @@ pub fn render(ctx: &ShellCtx, data: &SettingsData) -> (Html, Html) {
         }
     }
     let allow_card = card(
-        "AI WriteLow 免确认白名单",
-        Some("WriteHigh 工具恒需人工确认卡片"),
+        "AI 低风险写入免确认白名单",
+        Some("高风险写入工具恒需人工确认卡片"),
         None,
         &Html(format!(
             "<form method=\"post\" action=\"/web/settings/allowlist\" class=\"stack-sm\">{allow_checks}<button type=\"submit\" class=\"btn btn-sm\">保存白名单</button></form>"
@@ -252,7 +267,7 @@ pub fn render(ctx: &ShellCtx, data: &SettingsData) -> (Html, Html) {
 
     let theme_card = card(
         "外观主题",
-        Some("自动跟随系统 prefers-color-scheme，支持本地手动切换"),
+        Some("自动跟随系统深浅色偏好，支持本地手动切换"),
         None,
         &Html("<button type=\"button\" class=\"btn btn-sm\" data-action=\"toggle-theme\">切换浅色 / 深色主题</button>".to_string()),
     );

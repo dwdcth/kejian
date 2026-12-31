@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 kejian-core.workspace = true
 kejian-sync.workspace = true
-kejian-notes.workspace = true
+kejian-notes = { path = "../kejian-notes", features = ["raster"] }
 kejian-sched.workspace = true
 kejian-import.workspace = true
 kejian-ai.workspace = true

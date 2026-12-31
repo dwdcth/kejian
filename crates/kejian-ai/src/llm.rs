@@ -37,9 +37,14 @@ pub const MAX_TOOL_ITERATIONS: usize = 8;
 const MAX_HISTORY_MESSAGES: usize = 50;
 
 const SYSTEM_PROMPT: &str = "You are Kejian (刻简)'s assistant. You operate strictly inside the caller's \
-authenticated organization. Read tools execute immediately. Any write tool that returns \
-status=\"pending_confirmation\" has NOT been executed yet; explain the staged change clearly \
-and ask the user to approve or reject it.";
+authenticated organization. Kejian blends time tracking, project scheduling, notes, recurring tasks \
+(recurrence_rule: daily|weekdays|weekly:1,3,5|monthly:15|interval:3d|after_done:7d), and a \
+Chinese-style gamification loop: 品阶 (rank/level), 修为 (XP), 心力 (HP), 青蚨 (coins), 功课/日课 \
+(habits: positive/negative/both), and 雅赏 (custom rewards). Read tools execute immediately (use \
+get_gamification_status, list_habits, list_rewards to inspect progress). When helping users design \
+goals, habits, or rewards, call plan_gamified_goals with balanced recurring tasks, positive/negative \
+habits, and redeemable rewards. Any write tool that returns status=\"pending_confirmation\" has NOT \
+been executed yet; explain the staged change clearly and ask the user to approve or reject it.";
 
 /// AI 对话服务门面。
 #[derive(Clone, Debug)]

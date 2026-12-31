@@ -41,9 +41,67 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
 fn render_team(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let border = t.border;
-    let mut copy_tok: Option<String> = None;
+    let mut copy_secret: Option<String> = None;
+    let mut copy_mcp_stdio: Option<String> = None;
+    let mut copy_mcp_http: Option<String> = None;
+    let mut create_token = false;
+    let mut revoke_token_id: Option<String> = None;
+    let mut dismiss_issued = false;
+    let mut change_currency: Option<Option<String>> = None;
+
+    let (active_org_name, active_currency, active_currency_customized) = app
+        .active_org()
+        .map(|o| (o.name.clone(), o.currency.clone(), o.currency_customized))
+        .unwrap_or_else(|| ("个人空间".into(), "CNY".into(), false));
+    let sys_cur = crate::platform::default_currency_for_system();
+    let mut cur_opts: Vec<(String, String)> = Vec::with_capacity(
+        kejian_core::permissions::SUPPORTED_CURRENCIES.len() + 2,
+    );
+    cur_opts.push((
+        "__auto__".into(),
+        format!(
+            "跟随系统语言（当前：{}）",
+            kejian_core::permissions::currency_label_zh(sys_cur)
+        ),
+    ));
+    for (code, zh) in kejian_core::permissions::SUPPORTED_CURRENCIES {
+        cur_opts.push(((*code).to_string(), format!("{zh} ({code})")));
+    }
+    if !cur_opts.iter().any(|(k, _)| k == &active_currency) {
+        let zh = kejian_core::permissions::currency_label_zh(&active_currency);
+        cur_opts.push((active_currency.clone(), format!("{zh} ({active_currency})")));
+    }
+    let mut cur_sel = if active_currency_customized {
+        active_currency.clone()
+    } else {
+        "__auto__".to_string()
+    };
 
     ui.column().w_fill().gap(12).children(|ui| {
+        // 工作空间与默认币种
+        ui.container(card_style(&t)).children(|ui| {
+            ui.row().w_fill().items_center().justify_between().children(|ui| {
+                ui.text("工作空间与币种").text_size(15).font_semibold();
+                ui.badge(&active_org_name).primary();
+            });
+            divider_h(ui, border);
+            ui.row().w_fill().items_center().justify_between().gap(10).children(|ui| {
+                ui.column().gap(2).children(|ui| {
+                    ui.text("金额币种").text_sm().font_semibold();
+                    ui.text("默认随系统语言自动匹配（如简体中文为人民币），也可手动指定。")
+                        .text_sm()
+                        .muted();
+                });
+                if ui.select(&mut cur_sel, &cur_opts).small().w(220).changed() {
+                    if cur_sel == "__auto__" {
+                        change_currency = Some(None);
+                    } else {
+                        change_currency = Some(Some(cur_sel.clone()));
+                    }
+                }
+            });
+        });
+
         // 成员列表
         ui.container(card_style(&t)).children(|ui| {
             ui.row().w_fill().items_center().justify_between().children(|ui| {
@@ -68,12 +126,15 @@ fn render_team(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             });
                             ui.row().gap(8).items_center().children(|ui| {
                                 if let Some(rate) = m.rate_cents {
-                                    ui.text(format!("¥{:.0}/h", rate as f64 / 100.0))
-                                        .text_sm()
-                                        .muted()
-                                        .mono();
+                                    ui.text(format!(
+                                        "{}/小时",
+                                        crate::theme::fmt_cents(i64::from(rate), &active_currency)
+                                    ))
+                                    .text_sm()
+                                    .muted()
+                                    .mono();
                                 }
-                                ui.badge(&m.role).primary();
+                                ui.badge(crate::theme::role_label_zh(&m.role)).primary();
                             });
                         });
                 });
@@ -82,40 +143,246 @@ fn render_team(app: &mut KejianApp, ui: &mut Ui<'_>) {
 
         // API Token（MCP / 同步 CLI 使用）
         ui.container(card_style(&t)).children(|ui| {
+            let tok_count = app.snap.api_tokens.len();
             ui.row().w_fill().items_center().justify_between().children(|ui| {
-                ui.text("API 访问令牌 (MCP / Sync)").text_size(15).font_semibold();
-                ui.badge("Bearer Token");
+                ui.text("API 访问令牌（MCP / 同步）").text_size(15).font_semibold();
+                ui.badge(if tok_count == 0 {
+                    "令牌鉴权".to_string()
+                } else {
+                    format!("{tok_count} 个有效令牌")
+                });
             });
+            ui.text("供 MCP 客户端、CLI 或多端双向同步鉴权使用；明文仅在创建时展示一次，本地库仅存 SHA-256 哈希。")
+                .text_sm()
+                .muted();
             divider_h(ui, border);
-            for tok in &app.snap.api_tokens {
-                ui.key(tok.id.as_str(), |ui| {
-                    ui.row()
-                        .w_fill()
-                        .px(10)
-                        .py(8)
-                        .items_center()
-                        .justify_between()
-                        .bg(t.muted)
-                        .rounded(t.radius_sm)
-                        .children(|ui| {
-                            ui.column().gap(2).children(|ui| {
-                                ui.text(&tok.name).text_sm().font_semibold();
-                                ui.text(format!("{} · 创建于 {} · 最近使用 {}", tok.id, tok.created_at, tok.last_used))
+
+            // 创建新令牌输入条
+            let can_create = !app.api_token_name_draft.trim().is_empty();
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                let inp = ui
+                    .text_input(&mut app.api_token_name_draft)
+                    .placeholder("令牌名称，如：MacBook MCP / 同步设备")
+                    .small()
+                    .w_fill();
+                if inp.submitted() && can_create {
+                    create_token = true;
+                }
+                ui.segmented(&mut app.api_token_scope_write)
+                    .small()
+                    .children(|g| {
+                        g.item(false, "仅只读");
+                        g.item(true, "读写同步");
+                    });
+                let btn = ui
+                    .button("生成令牌")
+                    .primary()
+                    .small()
+                    .icon(IconName::Plus)
+                    .disabled(!can_create);
+                let btn = if can_create {
+                    btn
+                } else {
+                    btn.tooltip("请先输入令牌名称")
+                };
+                if btn.clicked() && can_create {
+                    create_token = true;
+                }
+            });
+
+            // 一次性明文展示横幅
+            if let Some((ref tname, ref secret, ref exp)) = app.last_issued_api_token {
+                let secret_copy = secret.clone();
+                ui.container(
+                    inner_card_style(&t)
+                        .p(10)
+                        .gap(6)
+                        .border(1, t.warning.alpha(0.65))
+                        .bg(t.warning.alpha(0.08)),
+                )
+                .children(|ui| {
+                    ui.row().w_fill().items_center().justify_between().gap(8).children(|ui| {
+                        ui.text(format!(
+                            "新令牌「{tname}」已生成（明文仅展示一次 · 有效期至 {exp}）"
+                        ))
+                        .text_sm()
+                        .font_semibold();
+                        ui.row().gap(6).items_center().children(|ui| {
+                            if ui
+                                .button("复制完整令牌")
+                                .primary()
+                                .small()
+                                .icon(IconName::Copy)
+                                .clicked()
+                            {
+                                copy_secret = Some(secret_copy);
+                            }
+                            if ui.button("已保存，收起").ghost().small().clicked() {
+                                dismiss_issued = true;
+                            }
+                        });
+                    });
+                    ui.text(secret).text_sm().mono();
+                });
+            }
+
+            if app.snap.api_tokens.is_empty() {
+                ui.container(inner_card_style(&t).p(12)).children(|ui| {
+                    ui.text("尚未创建 API 访问令牌。在上方输入名称并点击「生成令牌」即可签发用于 MCP 或双向同步的 Bearer 令牌。")
+                        .text_sm()
+                        .muted();
+                });
+            } else {
+                for tok in &app.snap.api_tokens {
+                    let is_write = tok
+                        .scopes
+                        .iter()
+                        .any(|s| matches!(s.as_str(), "create" | "update" | "delete"));
+                    ui.key(tok.id.as_str(), |ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(10)
+                            .py(8)
+                            .items_center()
+                            .justify_between()
+                            .gap(8)
+                            .bg(t.muted)
+                            .rounded(t.radius_sm)
+                            .children(|ui| {
+                                ui.column().gap(2).children(|ui| {
+                                    ui.row().gap(6).items_center().children(|ui| {
+                                        ui.text(&tok.name).text_sm().font_semibold();
+                                        ui.badge(if is_write { "读写" } else { "只读" }).tone(
+                                            if is_write {
+                                                Tone::Accent
+                                            } else {
+                                                Tone::Neutral
+                                            },
+                                        );
+                                    });
+                                    ui.text(format!(
+                                        "前缀 {} · 创建于 {} · 有效期至 {}",
+                                        tok.hint, tok.created_at, tok.expires_at
+                                    ))
                                     .text_sm()
                                     .muted()
                                     .mono();
+                                });
+                                if ui
+                                    .button("吊销")
+                                    .outline()
+                                    .small()
+                                    .tooltip("立即吊销该令牌，已配置的客户端将无法继续访问")
+                                    .clicked()
+                                {
+                                    revoke_token_id = Some(tok.id.clone());
+                                }
                             });
-                            if ui.button("复制").outline().small().icon(IconName::Copy).clicked() {
-                                copy_tok = Some(tok.id.clone());
-                            }
-                        });
-                });
+                    });
+                }
             }
+
+            // 外部 AI 工具一键接入配置（Claude Code / Cursor / Claude Desktop）
+            let cli_bin_path = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|dir| dir.join(if cfg!(windows) { "kejian-cli.exe" } else { "kejian-cli" })))
+                .filter(|p| p.exists())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "kejian-cli".to_string());
+            let db_path_display = app.settings.resolved_db_path().display().to_string();
+            let custom_db = app.settings.database_path.trim().to_string();
+            let token_placeholder = app
+                .last_issued_api_token
+                .as_ref()
+                .map(|(_, secret, _)| secret.as_str())
+                .unwrap_or("<你的API令牌>");
+            let stdio_args: Vec<String> = if custom_db.is_empty() {
+                vec!["mcp-stdio".into()]
+            } else {
+                vec!["mcp-stdio".into(), "--db".into(), custom_db.clone()]
+            };
+            let stdio_json = serde_json::json!({
+                "mcpServers": {
+                    "kejian": {
+                        "command": cli_bin_path,
+                        "args": stdio_args,
+                    }
+                }
+            });
+            let http_json = serde_json::json!({
+                "mcpServers": {
+                    "kejian": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:8787/mcp",
+                        "headers": {
+                            "Authorization": format!("Bearer {token_placeholder}")
+                        }
+                    }
+                }
+            });
+            divider_h(ui, border);
+            ui.container(inner_card_style(&t).p(10).gap(6)).children(|ui| {
+                ui.text("外部 AI 工具接入（Claude Code / Cursor / Claude Desktop）")
+                    .text_sm()
+                    .font_semibold();
+                ui.text(format!("CLI：{cli_bin_path}"))
+                    .text_sm()
+                    .muted()
+                    .mono()
+                    .truncate();
+                ui.text(format!("数据库：{db_path_display}"))
+                    .text_sm()
+                    .muted()
+                    .mono()
+                    .truncate();
+                ui.flow().w_fill().gap(6).items_center().children(|ui| {
+                    if ui
+                        .button("复制 Stdio 配置（推荐，免启服务）")
+                        .primary()
+                        .small()
+                        .icon(IconName::Copy)
+                        .clicked()
+                    {
+                        copy_mcp_stdio = serde_json::to_string_pretty(&stdio_json).ok();
+                    }
+                    if ui
+                        .button("复制 HTTP 配置（Bearer 令牌）")
+                        .outline()
+                        .small()
+                        .icon(IconName::Copy)
+                        .clicked()
+                    {
+                        copy_mcp_http = serde_json::to_string_pretty(&http_json).ok();
+                    }
+                });
+                ui.text("HTTP 模式需先运行：kejian-cli serve --addr 127.0.0.1:8787")
+                    .text_sm()
+                    .muted()
+                    .mono();
+            });
         });
     });
 
-    if let Some(tok) = copy_tok {
-        app.copy_to_clipboard(&tok, "令牌标识已复制到剪贴板");
+    if let Some(cur) = change_currency {
+        app.update_org_currency(cur);
+    }
+    if create_token {
+        app.create_api_token();
+    }
+    if let Some(secret) = copy_secret {
+        app.copy_to_clipboard(&secret, "完整 API 令牌已复制到剪贴板");
+    }
+    if let Some(cfg) = copy_mcp_stdio {
+        app.copy_to_clipboard(&cfg, "已复制 Stdio MCP 配置 JSON");
+    }
+    if let Some(cfg) = copy_mcp_http {
+        app.copy_to_clipboard(&cfg, "已复制 HTTP MCP 配置 JSON");
+    }
+    if dismiss_issued {
+        app.last_issued_api_token = None;
+    }
+    if let Some(tid) = revoke_token_id {
+        app.revoke_api_token(&tid);
     }
 }
 
@@ -139,18 +406,19 @@ fn render_import_export(app: &mut KejianApp, ui: &mut Ui<'_>) {
         ui.container(card_style(&t)).children(|ui| {
             ui.row().w_fill().items_center().justify_between().children(|ui| {
                 ui.text("数据导入器（全部 13 种格式）").text_size(15).font_semibold();
-                ui.badge("幂等去重 + Dry-Run").success();
+                ui.badge("幂等去重 · 模拟预览").success();
             });
             divider_h(ui, border);
 
-            // 导入格式下拉选择行（与下方来源路径对齐）
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
+            // 导入格式下拉选择行（窄屏自动换行，与下方来源路径对齐）
+            ui.flow().w_fill().gap(8).items_center().children(|ui| {
                 ui.row().w(Sizing::Fixed(164.0)).gap(6).items_center().children(|ui| {
                     ui.text("导入格式").text_sm();
-                    ui.badge(active_desc.input_mode).tone(Tone::Accent);
+                    ui.badge(crate::theme::input_mode_zh(active_desc.input_mode))
+                        .tone(Tone::Accent);
                 });
-                ui.select(&mut app.import_kind_key, &options).small().w(260);
-                ui.text(active_desc.description).text_sm().muted();
+                ui.select(&mut app.import_kind_key, &options).small().w(240);
+                ui.text(active_desc.description).text_sm().muted().truncate();
             });
 
             ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -169,7 +437,11 @@ fn render_import_export(app: &mut KejianApp, ui: &mut Ui<'_>) {
                 });
                 if ui
                     .text_input(&mut app.settings.import_source_path)
-                    .placeholder(format!("{}（输入模式：{}）", active_desc.description, active_desc.input_mode))
+                    .placeholder(format!(
+                        "{}（输入方式：{}）",
+                        active_desc.description,
+                        crate::theme::input_mode_zh(active_desc.input_mode)
+                    ))
                     .w_fill()
                     .submitted()
                 {
@@ -184,10 +456,26 @@ fn render_import_export(app: &mut KejianApp, ui: &mut Ui<'_>) {
             });
 
             ui.row().w_fill().items_center().justify_between().children(|ui| {
-                ui.switch(&mut app.import_dry_run, "Dry-Run 预览（不写库）");
-                if ui.button("执行导入").primary().icon(IconName::Upload).clicked() {
-                    run_import = true;
-                }
+                ui.switch(&mut app.import_dry_run, "模拟预览（不写入数据库）");
+                ui.row().gap(8).items_center().children(|ui| {
+                    if app.import_running {
+                        ui.spinner().size(14);
+                        ui.text("导入中…").text_sm().muted();
+                    }
+                    let btn = ui
+                        .button("执行导入")
+                        .primary()
+                        .icon(IconName::Upload)
+                        .disabled(app.import_running);
+                    let btn = if app.import_running {
+                        btn.tooltip("正在导入中，请稍候…")
+                    } else {
+                        btn
+                    };
+                    if btn.clicked() {
+                        run_import = true;
+                    }
+                });
             });
 
             if let Some(ref summary) = app.last_import_summary {
@@ -217,18 +505,21 @@ fn render_import_export(app: &mut KejianApp, ui: &mut Ui<'_>) {
 
         ui.container(card_style(&t)).children(|ui| {
             ui.text("数据导出").text_size(15).font_semibold();
+            ui.text("全部数据导出已统一收口于此，可随时备份完整数据、工时明细、笔记或排班计划。")
+                .text_sm()
+                .muted();
             divider_h(ui, border);
             ui.flow().w_fill().gap(8).children(|ui| {
-                if ui.button("导出 Solidtime ZIP").outline().icon(IconName::Archive).clicked() {
+                if ui.button("导出完整备份 ZIP").outline().icon(IconName::Archive).clicked() {
                     export_kind = Some(ExportKind::SolidtimeZip);
                 }
-                if ui.button("导出明细 CSV").outline().icon(IconName::Table).clicked() {
+                if ui.button("导出工时明细 CSV").outline().icon(IconName::Table).clicked() {
                     export_kind = Some(ExportKind::Csv);
                 }
-                if ui.button("导出 Markdown 目录").outline().icon(IconName::FolderOpen).clicked() {
+                if ui.button("导出 Markdown 笔记目录").outline().icon(IconName::FolderOpen).clicked() {
                     export_kind = Some(ExportKind::MdDir);
                 }
-                if ui.button("导出排班 .proj").outline().icon(IconName::GitBranch).clicked() {
+                if ui.button("导出排班计划 (.proj)").outline().icon(IconName::GitBranch).clicked() {
                     export_kind = Some(ExportKind::Proj);
                 }
             });
@@ -256,18 +547,21 @@ fn render_policy_ai(app: &mut KejianApp, ui: &mut Ui<'_>) {
         .unwrap_or((true, true));
 
     ui.column().w_fill().gap(12).children(|ui| {
-        // 组织计时策略（D9）
+        // 组织计时策略
         ui.container(card_style(&t)).children(|ui| {
-            ui.text("组织级计时策略 (D9)").text_size(15).font_semibold();
+            ui.text("计时与并发策略").text_size(15).font_semibold();
             divider_h(ui, border);
             if ui
-                .switch(&mut allow_multi, "允许多并行计时器（关闭则启用 solidtime 严格互斥）")
+                .switch(
+                    &mut allow_multi,
+                    "允许多并行计时器（关闭则同一时刻仅允许一个计时器）",
+                )
                 .changed()
             {
                 save_policy = true;
             }
             if ui
-                .switch(&mut allow_overlap, "允许时间块重叠（时间轴自动分 lane 展示）")
+                .switch(&mut allow_overlap, "允许时间块重叠（时间轴自动分泳道展示）")
                 .changed()
             {
                 save_policy = true;
@@ -277,8 +571,8 @@ fn render_policy_ai(app: &mut KejianApp, ui: &mut Ui<'_>) {
         // AI 提供商（脱敏回显，严禁明文）
         ui.container(card_style(&t)).children(|ui| {
             ui.row().w_fill().items_center().justify_between().children(|ui| {
-                ui.text("AI 提供商 (OpenAI 兼容)").text_size(15).font_semibold();
-                ui.badge("API Key 仅脱敏回显").success();
+                ui.text("AI 模型提供商（兼容 OpenAI 接口）").text_size(15).font_semibold();
+                ui.badge("密钥仅脱敏显示").success();
             });
             divider_h(ui, border);
             for p in &app.snap.providers {
@@ -326,7 +620,7 @@ fn render_policy_ai(app: &mut KejianApp, ui: &mut Ui<'_>) {
                 }
                 if ui
                     .text_input(&mut app.provider_url_draft)
-                    .placeholder("Base URL (http://.../v1)")
+                    .placeholder("接口地址（如 http://127.0.0.1:11434/v1）")
                     .w_fill()
                     .submitted()
                 {
@@ -344,7 +638,7 @@ fn render_policy_ai(app: &mut KejianApp, ui: &mut Ui<'_>) {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 if ui
                     .text_input(&mut app.provider_key_draft)
-                    .placeholder("API Key（本地模型可留空，保存后脱敏）")
+                    .placeholder("API 密钥（本地模型可留空，保存后脱敏）")
                     .password()
                     .revealable()
                     .w_fill()
@@ -365,6 +659,7 @@ fn render_policy_ai(app: &mut KejianApp, ui: &mut Ui<'_>) {
             for tool in &mut app.snap.tool_allows {
                 let (tone, rlabel) = risk_tone(tool.risk);
                 let is_high = tool.risk == RiskLevel::WriteHigh;
+                let (zh_title, zh_desc) = crate::theme::tool_label_zh(&tool.name);
                 ui.key(tool.name.clone(), |ui| {
                     ui.row()
                         .w_fill()
@@ -377,12 +672,12 @@ fn render_policy_ai(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         .children(|ui| {
                             ui.row().gap(8).items_center().children(|ui| {
                                 let prev = tool.auto_allowed;
-                                ui.checkbox(&mut tool.auto_allowed, &tool.name)
+                                ui.checkbox(&mut tool.auto_allowed, zh_title)
                                     .disabled(is_high);
                                 if tool.auto_allowed != prev {
                                     save_allowlist = true;
                                 }
-                                ui.text(&tool.description).text_sm().muted();
+                                ui.text(zh_desc).text_sm().muted();
                             });
                             ui.badge(if is_high { "恒需确认" } else { rlabel }).tone(tone);
                         });
@@ -459,6 +754,50 @@ fn render_appearance_desktop(app: &mut KejianApp, ui: &mut Ui<'_>) {
             if ui.switch(&mut app.settings.compact, "紧凑密度模式").changed() {
                 save_settings = true;
             }
+            if ui
+                .switch(
+                    &mut app.settings.show_tab_badges,
+                    "显示顶栏页签红点角标（工作台今日待办数、AI 待审批数）",
+                )
+                .changed()
+            {
+                save_settings = true;
+            }
+        });
+
+        ui.container(card_style(&t)).children(|ui| {
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .children(|ui| {
+                    ui.text("国风激励与功课（品阶 / 修为 / 心力 / 青蚨）")
+                        .text_size(15)
+                        .font_semibold();
+                    ui.badge(format!(
+                        "{}级 {}",
+                        app.snap.gamification.level, app.snap.gamification.rank_title
+                    ))
+                    .primary();
+                });
+            divider_h(ui, border);
+            let mut gam_enabled = app.snap.gamification.enabled;
+            let mut gam_forgiving = app.snap.gamification.forgiving_mode;
+            if ui
+                .switch(&mut gam_enabled, "开启国风激励系统（隐藏/显示修为卡、功课与雅赏阁）")
+                .changed()
+            {
+                app.update_gamification_settings(Some(gam_enabled), None);
+            }
+            if ui
+                .switch(
+                    &mut gam_forgiving,
+                    "休沐护栏模式（休假/疲惫期漏打卡不扣心力、不重置连击）",
+                )
+                .changed()
+            {
+                app.update_gamification_settings(None, Some(gam_forgiving));
+            }
         });
 
         ui.container(card_style(&t)).children(|ui| {
@@ -514,7 +853,7 @@ fn render_appearance_desktop(app: &mut KejianApp, ui: &mut Ui<'_>) {
             if ui
                 .switch(
                     &mut app.settings.launch_minimized,
-                    "静默启动到托盘（非首次运行生效，可用 --show 强制显窗）",
+                    "静默启动到托盘（非首次运行生效，命令行加 --show 可强制显窗）",
                 )
                 .changed()
             {
@@ -532,7 +871,7 @@ fn render_appearance_desktop(app: &mut KejianApp, ui: &mut Ui<'_>) {
                     ui.badge(crate::platform::app_display_name()).primary();
                 });
                 ui.row().gap(4).items_center().children(|ui| {
-                    ui.text("APP_ID:").text_sm().muted();
+                    ui.text("应用标识：").text_sm().muted();
                     ui.badge(crate::APP_ID);
                 });
             });
@@ -562,11 +901,11 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
             .text_sm()
             .font_semibold();
         ui.container(inner_card_style(&t)).children(|ui| {
-            ui.text("纯 CPU 原生渲染 (CPUI 0.4.3)").text_sm().font_semibold();
-            ui.text("• 零 WebKitGTK / GTK / soup 动态库\n• 原生标题栏 decorations(true)\n• SQLite 本地优先 + 可选 Server 同步\n• 许可证：AGPL-3.0-or-later")
+            ui.text("原生高性能渲染引擎").text_sm().font_semibold();
+            ui.text("• 零浏览器内核依赖，低内存驻留\n• 系统原生窗口标题栏\n• 本地 SQLite 优先，支持可选远端同步\n• 开源协议：AGPL-3.0-or-later")
                 .text_sm()
                 .muted();
-            ui.badge(format!("db: {db_file}"));
+            ui.badge(format!("数据库：{db_file}"));
             if ui
                 .button("复制数据库路径")
                 .outline()

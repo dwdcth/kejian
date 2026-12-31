@@ -36,23 +36,31 @@ impl Tab {
         Self::Settings,
     ];
 
+    pub const PRIMARY: [Tab; 5] = [
+        Self::Tasks,
+        Self::Schedule,
+        Self::Notes,
+        Self::Reports,
+        Self::Ai,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Timeline => "时间轴",
-            Self::Tasks => "任务与收件箱",
-            Self::Schedule => "项目排班",
+            Self::Tasks => "工作台",
+            Self::Schedule => "排班",
             Self::Notes => "笔记",
             Self::Reports => "报表",
             Self::Ai => "AI 助手",
             Self::SyncConflicts => "同步与冲突",
-            Self::Settings => "团队与设置",
+            Self::Settings => "设置",
         }
     }
 
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Timeline => "时间轴",
-            Self::Tasks => "任务",
+            Self::Tasks => "工作台",
             Self::Schedule => "排班",
             Self::Notes => "笔记",
             Self::Reports => "报表",
@@ -98,6 +106,214 @@ pub enum TaskFilter {
     Overdue,
 }
 
+/// 响应式窗口宽度断点档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutTier {
+    /// ≥ 1360px：宽松三栏，右栏可自由拉宽展开双日时间轴
+    Wide,
+    /// 1040..1360px：标准三栏
+    Standard,
+    /// 820..1040px：紧凑双栏（左栏自动收为左侧抽屉）
+    Compact,
+    /// < 820px：窄屏单栏（左右栏均收为抽屉）
+    Narrow,
+}
+
+/// 工作台任务组织方式（参考 Lunatask 宽容看板 / MSW + 保留按项目）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskWorkflowMode {
+    #[default]
+    Kanban,
+    MustShouldWant,
+    ByProject,
+}
+
+/// 工作台左侧栏筛选域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkbenchScope {
+    #[default]
+    Today,
+    Inbox,
+    AllOpen,
+    Done,
+    Project(Id),
+}
+
+/// 工作台右侧时间轴列模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkbenchTimelineMode {
+    #[default]
+    Auto,
+    SingleDay,
+    DualDay,
+}
+
+/// 宽容看板分组桶。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KanbanBucket {
+    InProgress,
+    Next,
+    Waiting,
+    Later,
+}
+
+/// Must / Should / Want 分组桶。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MswBucket {
+    Must,
+    Should,
+    Want,
+    Later,
+}
+
+/// 任务行拖拽到右侧时间轴时的载荷。
+#[derive(Debug, Clone)]
+pub struct DraggedTask {
+    pub task_id: Id,
+    pub title: String,
+    pub estimate_minutes: i32,
+    pub project_id: Option<Id>,
+    pub project_name: String,
+}
+
+/// 由窗口尺寸与用户偏好计算出的纯自适应布局参数（无 UI 副作用，便于单测）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdaptiveLayout {
+    pub tier: LayoutTier,
+    pub win_w: f32,
+    pub win_h: f32,
+    pub show_left_inline: bool,
+    pub show_right_inline: bool,
+    pub left_w: f32,
+    pub right_w: f32,
+    pub workbench_dual_day: bool,
+    pub show_org_in_topbar: bool,
+    pub show_brand_text: bool,
+    pub compact_topbar_tabs: bool,
+    pub compact_timer_pill: bool,
+    pub kpi_cols: usize,
+    pub main_padding: f32,
+}
+
+impl AdaptiveLayout {
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        win_w: f32,
+        win_h: f32,
+        left_pref_open: bool,
+        right_pref_open: bool,
+        saved_left_w: f32,
+        saved_right_w: f32,
+        tl_mode: WorkbenchTimelineMode,
+        has_left_pane: bool,
+        has_right_pane: bool,
+    ) -> Self {
+        let tier = if win_w >= 1360.0 {
+            LayoutTier::Wide
+        } else if win_w >= 1040.0 {
+            LayoutTier::Standard
+        } else if win_w >= 820.0 {
+            LayoutTier::Compact
+        } else {
+            LayoutTier::Narrow
+        };
+
+        let show_left_inline =
+            has_left_pane && left_pref_open && matches!(tier, LayoutTier::Wide | LayoutTier::Standard);
+        let show_right_inline = has_right_pane && right_pref_open && tier != LayoutTier::Narrow;
+
+        const MIN_CENTER: f32 = 320.0;
+        const DIVIDER_PX: f32 = 6.0;
+        let mut left_w = saved_left_w.clamp(176.0, 300.0);
+        let mut right_w = saved_right_w.clamp(280.0, 660.0);
+
+        if show_left_inline && show_right_inline {
+            let max_sides = (win_w - MIN_CENTER - DIVIDER_PX * 2.0).max(456.0);
+            if left_w + right_w > max_sides {
+                let overflow = left_w + right_w - max_sides;
+                let shrink_r = overflow.min((right_w - 280.0).max(0.0));
+                right_w -= shrink_r;
+                let remain = overflow - shrink_r;
+                let shrink_l = remain.min((left_w - 176.0).max(0.0));
+                left_w -= shrink_l;
+            }
+        } else if show_right_inline {
+            let max_r = (win_w - MIN_CENTER - DIVIDER_PX).max(280.0);
+            right_w = right_w.min(max_r);
+        } else if show_left_inline {
+            let max_l = (win_w - MIN_CENTER - DIVIDER_PX).max(176.0);
+            left_w = left_w.min(max_l);
+        }
+
+        let workbench_dual_day = match tl_mode {
+            WorkbenchTimelineMode::SingleDay => false,
+            WorkbenchTimelineMode::DualDay => show_right_inline && right_w >= 410.0,
+            WorkbenchTimelineMode::Auto => show_right_inline && right_w >= 470.0,
+        };
+
+        Self {
+            tier,
+            win_w,
+            win_h,
+            show_left_inline,
+            show_right_inline,
+            left_w,
+            right_w,
+            workbench_dual_day,
+            show_org_in_topbar: win_w >= 1180.0,
+            show_brand_text: win_w >= 840.0,
+            compact_topbar_tabs: win_w < 1060.0,
+            compact_timer_pill: win_w < 960.0,
+            kpi_cols: if win_w >= 1040.0 { 4 } else { 2 },
+            main_padding: match tier {
+                LayoutTier::Wide | LayoutTier::Standard => 14.0,
+                LayoutTier::Compact => 12.0,
+                LayoutTier::Narrow => 10.0,
+            },
+        }
+    }
+}
+
+/// 纯函数：将任务归入宽容看板分组桶。
+pub fn classify_task_kanban(tk: &TaskVm) -> KanbanBucket {
+    if tk.status == TaskStatus::Doing {
+        KanbanBucket::InProgress
+    } else if tk.today || tk.overdue || tk.priority >= 700 || tk.scheduled_label.is_some() {
+        KanbanBucket::Next
+    } else if !tk.deps.is_empty() {
+        KanbanBucket::Waiting
+    } else {
+        KanbanBucket::Later
+    }
+}
+
+/// 纯函数：将任务归入 Must / Should / Want 分组桶。
+pub fn classify_task_msw(tk: &TaskVm) -> MswBucket {
+    if tk.overdue || tk.priority >= 800 || tk.status == TaskStatus::Doing {
+        MswBucket::Must
+    } else if !tk.deps.is_empty() {
+        MswBucket::Later
+    } else if tk.today || tk.priority >= 500 || tk.scheduled_label.is_some() {
+        MswBucket::Should
+    } else if tk.priority >= 300 {
+        MswBucket::Want
+    } else {
+        MswBucket::Later
+    }
+}
+
+/// 纯函数：判断任务是否命中工作台左侧筛选域。
+pub fn matches_workbench_scope(tk: &TaskVm, scope: WorkbenchScope) -> bool {
+    let is_closed = matches!(tk.status, TaskStatus::Done | TaskStatus::Dropped);
+    match scope {
+        WorkbenchScope::Done => tk.status == TaskStatus::Done,
+        WorkbenchScope::Today => !is_closed && (tk.today || tk.overdue || tk.status == TaskStatus::Doing),
+        WorkbenchScope::Inbox => !is_closed && tk.project_id.is_none(),
+        WorkbenchScope::AllOpen => !is_closed,
+        WorkbenchScope::Project(pid) => !is_closed && tk.project_id == Some(pid),
+    }
+}
+
 /// 纯函数：按状态筛选与关键词匹配任务（匹配标题、项目名或标签）。
 pub fn matches_task_filter(tk: &TaskVm, filter: TaskFilter, query: &str) -> bool {
     let status_ok = match filter {
@@ -119,6 +335,51 @@ pub fn matches_task_filter(tk: &TaskVm, filter: TaskFilter, query: &str) -> bool
     tk.title.to_lowercase().contains(&q)
         || tk.project_name.to_lowercase().contains(&q)
         || tk.tags.iter().any(|tg| tg.to_lowercase().contains(&q))
+}
+
+/// 快速添加任务栏弹出的内联选项面板类型（对齐 Super Productivity）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickAddPopover {
+    Project,
+    Schedule,
+    Deadline,
+    Priority,
+    Estimate,
+    Recurrence,
+}
+
+/// 工作台快速添加任务栏的临时工具栏状态（输入语法优先级高于此处默认值）。
+#[derive(Debug, Clone, Default)]
+pub struct QuickAddState {
+    pub show_note: bool,
+    pub note_draft: String,
+    pub add_to_top: bool,
+    pub project_override: Option<Option<Id>>,
+    pub schedule_date: Option<chrono::NaiveDate>,
+    pub schedule_time: Option<chrono::NaiveTime>,
+    pub schedule_cleared: bool,
+    pub deadline: Option<chrono::NaiveDate>,
+    pub priority: Option<i32>,
+    pub estimate_minutes: Option<i32>,
+    pub recurrence_rule: Option<String>,
+    pub open_popover: Option<QuickAddPopover>,
+}
+
+impl QuickAddState {
+    pub fn clear_after_submit(&mut self) {
+        self.note_draft.clear();
+        self.show_note = false;
+        self.add_to_top = false;
+        self.project_override = None;
+        self.schedule_date = None;
+        self.schedule_time = None;
+        self.schedule_cleared = false;
+        self.deadline = None;
+        self.priority = None;
+        self.estimate_minutes = None;
+        self.recurrence_rule = None;
+        self.open_popover = None;
+    }
 }
 
 /// 中文星期简称（`"一"` .. `"日"`）。
@@ -327,6 +588,7 @@ pub struct OrgVm {
     pub id: Id,
     pub name: String,
     pub currency: String,
+    pub currency_customized: bool,
     pub allow_multiple_running_timers: bool,
     pub allow_overlapping_entries: bool,
     pub default_daily_capacity_minutes: i32,
@@ -361,6 +623,111 @@ pub struct TaskVm {
     pub tags: Vec<String>,
     pub deps: Vec<String>,
     pub linked_notes: Vec<String>,
+    pub recurrence_rule: Option<String>,
+    pub recurrence_label: Option<String>,
+    pub difficulty: String,
+}
+
+/// 工作台中栏子视图（任务清单 / 功课与雅赏）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkbenchCenterView {
+    #[default]
+    Tasks,
+    HabitsRewards,
+}
+
+#[derive(Debug, Clone)]
+pub struct SealBadgeVm {
+    pub code: String,
+    pub name: String,
+    pub glyph: String,
+    pub condition: String,
+    pub unlocked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GamificationProfileVm {
+    pub enabled: bool,
+    pub forgiving_mode: bool,
+    pub level: i32,
+    pub rank_title: String,
+    pub rank_motto: String,
+    pub rank_color: u32,
+    pub xp: i32,
+    pub xp_next: i32,
+    pub hp: i32,
+    pub max_hp: i32,
+    pub coins: i32,
+    pub total_focus_xp_minutes: i32,
+    pub streak_freeze_count: i32,
+    pub seals: Vec<SealBadgeVm>,
+}
+
+impl Default for GamificationProfileVm {
+    fn default() -> Self {
+        let rank = kejian_core::gamification::rank_for_level(1);
+        let seals = kejian_core::gamification::evaluate_seals(1, 0, 0, 0, 0)
+            .into_iter()
+            .map(|s| SealBadgeVm {
+                code: s.code.into(),
+                name: s.name.into(),
+                glyph: s.glyph.into(),
+                condition: s.condition.into(),
+                unlocked: s.unlocked,
+            })
+            .collect();
+        Self {
+            enabled: true,
+            forgiving_mode: false,
+            level: 1,
+            rank_title: rank.title.into(),
+            rank_motto: rank.motto.into(),
+            rank_color: rank.color_hex,
+            xp: 0,
+            xp_next: kejian_core::gamification::xp_for_next_level(1),
+            hp: 50,
+            max_hp: 50,
+            coins: 0,
+            total_focus_xp_minutes: 0,
+            streak_freeze_count: 1,
+            seals,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HabitVm {
+    pub id: Id,
+    pub title: String,
+    pub kind: String,
+    pub cadence_rule: String,
+    pub cadence_label: String,
+    pub difficulty: String,
+    pub target_time: Option<String>,
+    pub streak: i32,
+    pub best_streak: i32,
+    pub positive_count: i32,
+    pub negative_count: i32,
+    pub due_today: bool,
+    pub done_today: bool,
+    /// 最近 7 日打卡矩阵（索引 6 = 今日）：0=未记, 1=pos, 2=neg, 3=skip。
+    pub week_dots: [u8; 7],
+}
+
+#[derive(Debug, Clone)]
+pub struct RewardVm {
+    pub id: Id,
+    pub title: String,
+    pub description: String,
+    pub cost_coins: i32,
+    pub redeemed_count: i32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AiGoalPlannerState {
+    pub goal_draft: String,
+    pub project_id: Option<Id>,
+    pub draft: Option<kejian_core::gamification::GamifiedPlanDraft>,
 }
 
 #[derive(Debug, Clone)]
@@ -1027,8 +1394,10 @@ pub struct MemberVm {
 pub struct ApiTokenVm {
     pub id: String,
     pub name: String,
+    pub hint: String,
+    pub scopes: Vec<String>,
     pub created_at: String,
-    pub last_used: String,
+    pub expires_at: String,
 }
 
 /// `Esc` 守卫纯函数：任一弹窗打开（或刚在本帧由弹窗消费）时严禁顺带隐藏/关闭主窗。
@@ -1079,9 +1448,61 @@ pub struct WorkspaceSnapshot {
     pub today_estimate_mins: i32,
     pub daily_capacity_mins: i32,
     pub note_ref_counts: BTreeMap<Id, usize>,
+    pub gamification: GamificationProfileVm,
+    pub habits: Vec<HabitVm>,
+    pub rewards: Vec<RewardVm>,
 }
 
 impl WorkspaceSnapshot {
+    /// 生产启动初始空白加载态（严禁在连接真实库前显示假演示数据）。
+    pub fn empty() -> Self {
+        Self {
+            orgs: Vec::new(),
+            active_org_id: Uuid::nil(),
+            user_name: String::new(),
+            projects: Vec::new(),
+            timeline_blocks: Vec::new(),
+            timeline_color_prefs: TimelineColorPrefs::default(),
+            running_timers: Vec::new(),
+            tasks: Vec::new(),
+            notes: Vec::new(),
+            schedule: ScheduleVm {
+                horizon_days: 14,
+                bars: Vec::new(),
+                diagnostics: Vec::new(),
+                preview_changes: Vec::new(),
+                unscheduled: Vec::new(),
+                member_loads: Vec::new(),
+            },
+            report_rows: Vec::new(),
+            report_group_by: "project".into(),
+            ai_messages: Vec::new(),
+            ai_pending: Vec::new(),
+            providers: Vec::new(),
+            tool_allows: Vec::new(),
+            conflicts: Vec::new(),
+            sync_status: SyncStatusVm {
+                connected: false,
+                remote_url: String::new(),
+                device_id: String::new(),
+                last_sync_at: "正在连接本地库…".into(),
+                last_pulled_seq: 0,
+                last_pushed_seq: 0,
+                last_error: None,
+            },
+            members: Vec::new(),
+            api_tokens: Vec::new(),
+            today_cumulative_secs: 0,
+            today_wall_clock_secs: 0,
+            today_estimate_mins: 0,
+            daily_capacity_mins: 480,
+            note_ref_counts: BTreeMap::new(),
+            gamification: GamificationProfileVm::default(),
+            habits: Vec::new(),
+            rewards: Vec::new(),
+        }
+    }
+
     /// 构造逼真的中英文混排演示快照（零外部 IO，纯内存确定性 UUID）。
     pub fn demo() -> Self {
         let org1 = Uuid::from_u128(0x1001);
@@ -1134,7 +1555,7 @@ impl WorkspaceSnapshot {
             },
             ProjectVm {
                 id: p_docs,
-                name: "Quiet.md 迁移文档".into(),
+                name: "知识库与文档".into(),
                 color: 0x7C3AED,
                 is_billable: false,
                 task_count: 1,
@@ -1151,7 +1572,7 @@ impl WorkspaceSnapshot {
             let mut blocks = vec![
                 TimelineBlock {
                     id: Uuid::from_u128(0x6001),
-                    title: "晨会 · Sprint 14 同步 #会议".into(),
+                    title: "晨会 · 迭代十四同步 #会议".into(),
                     project: "固定日程".into(),
                     project_id: None,
                     task_id: None,
@@ -1170,7 +1591,7 @@ impl WorkspaceSnapshot {
                 },
                 TimelineBlock {
                     id: Uuid::from_u128(0x6002),
-                    title: "实现 SlotPacker 15min 装箱 #开发".into(),
+                    title: "实现排班时间块自动装箱 #开发".into(),
                     project: "刻简工作台".into(),
                     project_id: Some(p_core),
                     task_id: Some(t3),
@@ -1189,7 +1610,7 @@ impl WorkspaceSnapshot {
                 },
                 TimelineBlock {
                     id: Uuid::from_u128(0x6003),
-                    title: "Code Review · PR #42 3-way merge #评审 #同步".into(),
+                    title: "代码评审 · 合并请求 #42 三方合并 #评审 #同步".into(),
                     project: "双向同步引擎 v1".into(),
                     project_id: Some(p_sync),
                     task_id: Some(t4),
@@ -1227,8 +1648,8 @@ impl WorkspaceSnapshot {
                 },
                 TimelineBlock {
                     id: Uuid::from_u128(0x6005),
-                    title: "撰写 D13 锚点设计笔记 #文档".into(),
-                    project: "Quiet.md 迁移文档".into(),
+                    title: "撰写锚点设计笔记 #文档".into(),
+                    project: "知识库与文档".into(),
                     project_id: Some(p_docs),
                     task_id: Some(t6),
                     tags: vec!["文档".into()],
@@ -1265,7 +1686,7 @@ impl WorkspaceSnapshot {
                 },
                 TimelineBlock {
                     id: Uuid::from_u128(0x6007),
-                    title: "客户验收周会 (UTC+8) #会议".into(),
+                    title: "客户验收周会 #会议".into(),
                     project: "固定日程".into(),
                     project_id: None,
                     task_id: None,
@@ -1284,8 +1705,8 @@ impl WorkspaceSnapshot {
                 },
                 TimelineBlock {
                     id: Uuid::from_u128(0x6008),
-                    title: "SiYuan .sy 资源包验证 #文档".into(),
-                    project: "Quiet.md 迁移文档".into(),
+                    title: "笔记资源包校验 #文档".into(),
+                    project: "知识库与文档".into(),
                     project_id: Some(p_docs),
                     task_id: Some(t6),
                     tags: vec!["文档".into()],
@@ -1373,8 +1794,8 @@ impl WorkspaceSnapshot {
             },
             RunningTimerVm {
                 id: Uuid::from_u128(0x6005),
-                title: "撰写 D13 锚点设计笔记".into(),
-                project: "Quiet.md 迁移文档".into(),
+                title: "撰写锚点设计笔记".into(),
+                project: "知识库与文档".into(),
                 elapsed_secs: 4215,
                 started_hhmm: "14:00".into(),
                 color: timer_color(Uuid::from_u128(0x6005), 0x7C3AED),
@@ -1385,8 +1806,9 @@ impl WorkspaceSnapshot {
             orgs: vec![
                 OrgVm {
                     id: org1,
-                    name: "星桥研发团队 (Personal)".into(),
+                    name: "星桥研发团队".into(),
                     currency: "CNY".into(),
+                    currency_customized: false,
                     allow_multiple_running_timers: true,
                     allow_overlapping_entries: true,
                     default_daily_capacity_minutes: 480,
@@ -1395,8 +1817,9 @@ impl WorkspaceSnapshot {
                 },
                 OrgVm {
                     id: org2,
-                    name: "Acme Client Delivery".into(),
+                    name: "客户交付团队".into(),
                     currency: "USD".into(),
+                    currency_customized: true,
                     allow_multiple_running_timers: false,
                     allow_overlapping_entries: false,
                     default_daily_capacity_minutes: 420,
@@ -1413,7 +1836,7 @@ impl WorkspaceSnapshot {
             tasks: vec![
                 TaskVm {
                     id: t1,
-                    title: "整理 Pagico3 旧库导入映射表".into(),
+                    title: "整理旧库导入映射表".into(),
                     project_id: None, // 收件箱
                     project_name: "收件箱".into(),
                     status: TaskStatus::Todo,
@@ -1428,6 +1851,9 @@ impl WorkspaceSnapshot {
                     tags: vec!["import".into(), "inbox".into()],
                     deps: vec![],
                     linked_notes: vec!["M6 发布与验收清单".into()],
+                    recurrence_rule: Some("weekdays".into()),
+                    recurrence_label: Some("工作日".into()),
+                    difficulty: "normal".into(),
                 },
                 TaskVm {
                     id: t2,
@@ -1446,6 +1872,9 @@ impl WorkspaceSnapshot {
                     tags: vec!["wayland".into()],
                     deps: vec![],
                     linked_notes: vec![],
+                    recurrence_rule: None,
+                    recurrence_label: None,
+                    difficulty: "easy".into(),
                 },
                 TaskVm {
                     id: t3,
@@ -1462,12 +1891,15 @@ impl WorkspaceSnapshot {
                     overdue: false,
                     today: true,
                     tags: vec!["cpui".into(), "ui".into()],
-                    deps: vec!["SlotPacker 15min 装箱".into()],
+                    deps: vec!["排班时间块自动装箱".into()],
                     linked_notes: vec!["M6 发布与验收清单".into()],
+                    recurrence_rule: None,
+                    recurrence_label: None,
+                    difficulty: "hard".into(),
                 },
                 TaskVm {
                     id: t4,
-                    title: "补齐 utf8proj L001–L004 诊断透传".into(),
+                    title: "补齐排班诊断提示透传".into(),
                     project_id: Some(p_core),
                     project_name: "刻简工作台".into(),
                     status: TaskStatus::Todo,
@@ -1482,10 +1914,13 @@ impl WorkspaceSnapshot {
                     tags: vec!["sched".into()],
                     deps: vec!["完成 CPUI 两栏工作台与 8 视图打磨".into()],
                     linked_notes: vec![],
+                    recurrence_rule: None,
+                    recurrence_label: None,
+                    difficulty: "normal".into(),
                 },
                 TaskVm {
                     id: t5,
-                    title: "压测离线双端同步 conflict 裁决链路".into(),
+                    title: "压测离线双端同步冲突裁决链路".into(),
                     project_id: Some(p_sync),
                     project_name: "双向同步引擎 v1".into(),
                     status: TaskStatus::Todo,
@@ -1500,12 +1935,15 @@ impl WorkspaceSnapshot {
                     tags: vec!["sync".into(), "test".into()],
                     deps: vec![],
                     linked_notes: vec!["同步协议 3-way 合并记录".into()],
+                    recurrence_rule: Some("weekly:1,3,5".into()),
+                    recurrence_label: Some("每周一·三·五".into()),
+                    difficulty: "hard".into(),
                 },
                 TaskVm {
                     id: t6,
-                    title: "校验 SiYuan 导出 ZIP 图片路径重写".into(),
+                    title: "校验导出包图片路径重写".into(),
                     project_id: Some(p_docs),
-                    project_name: "Quiet.md 迁移文档".into(),
+                    project_name: "知识库与文档".into(),
                     status: TaskStatus::Done,
                     priority: 500,
                     estimate_minutes: 60,
@@ -1517,7 +1955,10 @@ impl WorkspaceSnapshot {
                     today: false,
                     tags: vec!["notes".into()],
                     deps: vec![],
-                    linked_notes: vec!["Quiet.md patch 维护指南".into()],
+                    linked_notes: vec!["知识库补丁维护指南".into()],
+                    recurrence_rule: None,
+                    recurrence_label: None,
+                    difficulty: "normal".into(),
                 },
             ],
             notes: vec![
@@ -1567,7 +2008,7 @@ impl WorkspaceSnapshot {
                     visibility: "private".into(),
                     body: String::new(),
                     project_id: Some(p_docs),
-                    project_name: Some("Quiet.md 迁移文档".into()),
+                    project_name: Some("知识库与文档".into()),
                     task_id: None,
                     parent_note_id: None,
                     format: NoteFormat::Folder,
@@ -1636,11 +2077,11 @@ impl WorkspaceSnapshot {
                 },
                 NoteVm {
                     id: n3,
-                    title: "Quiet.md patch 维护指南".into(),
+                    title: "知识库补丁维护指南".into(),
                     visibility: "private".into(),
-                    body: kejian_notes::engine::markdown_to_docxml("# 上游快照与零冲突红线\n\n严禁在同一二进制同时链接两套 `libsqlite3-sys`。\n所有补丁统一保留在 `patches/quiet-md/`。", "Quiet.md patch 维护指南"),
+                    body: kejian_notes::engine::markdown_to_docxml("# 上游快照与零冲突红线\n\n严禁在同一二进制内同时链接冲突的数据库库文件。\n所有补丁统一保留在补丁目录中。", "知识库补丁维护指南"),
                     project_id: Some(p_docs),
-                    project_name: Some("Quiet.md 迁移文档".into()),
+                    project_name: Some("知识库与文档".into()),
                     task_id: None,
                     parent_note_id: Some(f_handbook),
                     format: NoteFormat::Docxml,
@@ -1684,7 +2125,7 @@ impl WorkspaceSnapshot {
                     },
                     GanttBarVm {
                         task_id: t5,
-                        title: "双端同步 conflict 压测".into(),
+                        title: "双端同步冲突压测".into(),
                         assignee: "陈启明".into(),
                         start_day: 1.0,
                         duration_days: 2.4,
@@ -1696,7 +2137,7 @@ impl WorkspaceSnapshot {
                     },
                     GanttBarVm {
                         task_id: t1,
-                        title: "Pagico3 导入映射校验".into(),
+                        title: "旧库导入映射校验".into(),
                         assignee: "周安琪".into(),
                         start_day: 4.3,
                         duration_days: 1.5,
@@ -1716,7 +2157,7 @@ impl WorkspaceSnapshot {
                     SchedDiagVm {
                         code: "L002".into(),
                         severity: DiagnosticSeverity::Info,
-                        message: "已自动保护锁定任务「CPUI 两栏工作台」（schedule_pinned=true）".into(),
+                        message: "已自动保护锁定任务「CPUI 两栏工作台」".into(),
                     },
                     SchedDiagVm {
                         code: "L003".into(),
@@ -1726,7 +2167,7 @@ impl WorkspaceSnapshot {
                     SchedDiagVm {
                         code: "L004".into(),
                         severity: DiagnosticSeverity::Error,
-                        message: "任务「双端同步 conflict 压测」当前预计晚于原截止日期 1 天".into(),
+                        message: "任务「双端同步冲突压测」当前预计晚于原截止日期 1 天".into(),
                     },
                 ],
                 preview_changes: vec![
@@ -1738,7 +2179,7 @@ impl WorkspaceSnapshot {
                     },
                     SchedChangeVm {
                         task_id: t5,
-                        title: "双端同步 conflict 压测".into(),
+                        title: "双端同步冲突压测".into(),
                         old_span: "12/26 15:30–17:00".into(),
                         new_span: "12/27 09:00–11:30".into(),
                     },
@@ -1766,7 +2207,7 @@ impl WorkspaceSnapshot {
                     entries: 12,
                 },
                 ReportRowVm {
-                    key: "Quiet.md 迁移文档".into(),
+                    key: "知识库与文档".into(),
                     cumulative_secs: 21_600,
                     wall_clock_secs: 19_800,
                     cost_cents: 0,
@@ -1791,7 +2232,7 @@ impl WorkspaceSnapshot {
                 AiMessageVm {
                     id: Uuid::from_u128(0x7002),
                     role: "tool".into(),
-                    content: "已调用只读工具：list_tasks(org=星桥研发) · preview_schedule(horizon=14d)".into(),
+                    content: "已调用只读工具：查询任务列表 · 预览 14 天排班".into(),
                     timestamp: "14:32".into(),
                 },
                 AiMessageVm {
@@ -1821,7 +2262,7 @@ impl WorkspaceSnapshot {
                     tool_name: "apply_schedule".into(),
                     risk: RiskLevel::WriteHigh,
                     summary: "应用排班预览（移动 2 个未锁定任务，保护 1 个锁定块）".into(),
-                    diff_preview: "~ L001–L004 诊断透传: 12/27 09:30 -> 12/28 13:00\n~ 双端同步 conflict 压测: 12/26 15:30 -> 12/27 09:00".into(),
+                    diff_preview: "~ L001–L004 诊断透传: 12/27 09:30 -> 12/28 13:00\n~ 双端同步冲突压测: 12/26 15:30 -> 12/27 09:00".into(),
                     args_json: serde_json::json!({
                         "changes_count": 2,
                         "keep_pinned": true
@@ -1833,7 +2274,7 @@ impl WorkspaceSnapshot {
             providers: vec![
                 ProviderVm {
                     id: Uuid::from_u128(0x8001),
-                    name: "DeepSeek / OpenAI 兼容网关".into(),
+                    name: "云端兼容模型网关".into(),
                     base_url: "https://api.deepseek.com/v1".into(),
                     model: "deepseek-chat".into(),
                     api_key_hint: Some("sk-••••9f2a".into()),
@@ -1841,7 +2282,7 @@ impl WorkspaceSnapshot {
                 },
                 ProviderVm {
                     id: Uuid::from_u128(0x8002),
-                    name: "本地 Ollama (离线)".into(),
+                    name: "本地离线模型".into(),
                     base_url: "http://127.0.0.1:11434/v1".into(),
                     model: "qwen2.5-coder:14b".into(),
                     api_key_hint: None,
@@ -1919,7 +2360,7 @@ impl WorkspaceSnapshot {
                     id: c2,
                     entity_type: "task".into(),
                     entity_id: t5,
-                    title: "任务：压测离线双端同步 conflict 裁决链路".into(),
+                    title: "任务：压测离线双端同步冲突裁决链路".into(),
                     status: "open".into(),
                     is_note: false,
                     merged_note_body: String::new(),
@@ -1980,15 +2421,19 @@ impl WorkspaceSnapshot {
             api_tokens: vec![
                 ApiTokenVm {
                     id: "tok_mcp_8f12".into(),
-                    name: "MCP Claude Desktop (stdio/http)".into(),
-                    created_at: "2026-12-20".into(),
-                    last_used: "5 分钟前".into(),
+                    name: "桌面端智能助手令牌".into(),
+                    hint: "kj_demo_…8f12".into(),
+                    scopes: vec!["read".into(), "create".into(), "update".into(), "delete".into()],
+                    created_at: "2026-12-20 09:30".into(),
+                    expires_at: "2027-12-20".into(),
                 },
                 ApiTokenVm {
                     id: "tok_cli_3d09".into(),
-                    name: "CI Sync Token".into(),
-                    created_at: "2026-12-12".into(),
-                    last_used: "昨天".into(),
+                    name: "自动化同步令牌".into(),
+                    hint: "kj_demo_…3d09".into(),
+                    scopes: vec!["read".into()],
+                    created_at: "2026-12-12 14:15".into(),
+                    expires_at: "2027-12-12".into(),
                 },
             ],
             today_cumulative_secs: 21_480, // 5h 58m
@@ -1996,6 +2441,125 @@ impl WorkspaceSnapshot {
             today_estimate_mins: 540,      // 超出 480m 容量 -> 触发超载告警！
             daily_capacity_mins: 480,
             note_ref_counts,
+            gamification: {
+                let lv = 4;
+                let rank = kejian_core::gamification::rank_for_level(lv);
+                let seals = kejian_core::gamification::evaluate_seals(lv, 9, 625, 2, 18)
+                    .into_iter()
+                    .map(|s| SealBadgeVm {
+                        code: s.code.into(),
+                        name: s.name.into(),
+                        glyph: s.glyph.into(),
+                        condition: s.condition.into(),
+                        unlocked: s.unlocked,
+                    })
+                    .collect();
+                GamificationProfileVm {
+                    enabled: true,
+                    forgiving_mode: false,
+                    level: lv,
+                    rank_title: rank.title.into(),
+                    rank_motto: rank.motto.into(),
+                    rank_color: rank.color_hex,
+                    xp: 92,
+                    xp_next: kejian_core::gamification::xp_for_next_level(lv),
+                    hp: 46,
+                    max_hp: 50,
+                    coins: 68,
+                    total_focus_xp_minutes: 625,
+                    streak_freeze_count: 1,
+                    seals,
+                }
+            },
+            habits: vec![
+                HabitVm {
+                    id: Uuid::from_u128(0xA001),
+                    title: "晨读经史 20 分钟".into(),
+                    kind: "positive".into(),
+                    cadence_rule: "daily".into(),
+                    cadence_label: "每日".into(),
+                    difficulty: "normal".into(),
+                    target_time: Some("07:30".into()),
+                    streak: 9,
+                    best_streak: 9,
+                    positive_count: 14,
+                    negative_count: 0,
+                    due_today: true,
+                    done_today: false,
+                    week_dots: [1, 1, 1, 1, 1, 1, 0],
+                },
+                HabitVm {
+                    id: Uuid::from_u128(0xA002),
+                    title: "番茄深学 25 分钟".into(),
+                    kind: "positive".into(),
+                    cadence_rule: "weekdays".into(),
+                    cadence_label: "工作日".into(),
+                    difficulty: "hard".into(),
+                    target_time: Some("09:30".into()),
+                    streak: 5,
+                    best_streak: 7,
+                    positive_count: 11,
+                    negative_count: 0,
+                    due_today: true,
+                    done_today: true,
+                    week_dots: [1, 3, 1, 1, 1, 1, 1],
+                },
+                HabitVm {
+                    id: Uuid::from_u128(0xA003),
+                    title: "有氧 / 拉伸 20 分钟".into(),
+                    kind: "both".into(),
+                    cadence_rule: "daily".into(),
+                    cadence_label: "每日".into(),
+                    difficulty: "normal".into(),
+                    target_time: Some("18:30".into()),
+                    streak: 3,
+                    best_streak: 5,
+                    positive_count: 6,
+                    negative_count: 1,
+                    due_today: true,
+                    done_today: false,
+                    week_dots: [1, 1, 2, 1, 1, 1, 0],
+                },
+                HabitVm {
+                    id: Uuid::from_u128(0xA004),
+                    title: "熬夜刷屏过 23:30".into(),
+                    kind: "negative".into(),
+                    cadence_rule: "daily".into(),
+                    cadence_label: "每日".into(),
+                    difficulty: "easy".into(),
+                    target_time: None,
+                    streak: 0,
+                    best_streak: 0,
+                    positive_count: 0,
+                    negative_count: 1,
+                    due_today: false,
+                    done_today: false,
+                    week_dots: [0, 0, 2, 0, 0, 0, 0],
+                },
+            ],
+            rewards: vec![
+                RewardVm {
+                    id: Uuid::from_u128(0xB001),
+                    title: "茗茶小憩半时辰".into(),
+                    description: "泡一壶好茶，安心放空或听曲 30 分钟".into(),
+                    cost_coins: 20,
+                    redeemed_count: 2,
+                },
+                RewardVm {
+                    id: Uuid::from_u128(0xB002),
+                    title: "周末影游一小时".into(),
+                    description: "完成周课后的沉浸放松时光".into(),
+                    cost_coins: 45,
+                    redeemed_count: 0,
+                },
+                RewardVm {
+                    id: Uuid::from_u128(0xB003),
+                    title: "心仪好书 / 文房基金".into(),
+                    description: "为持续精进添置一件趁手好物".into(),
+                    cost_coins: 65,
+                    redeemed_count: 0,
+                },
+            ],
         }
     }
 }
@@ -2008,7 +2572,7 @@ mod tests {
     fn d13_preview_hides_anchors_and_skips_fences() {
         let md = "\
 # 标题
-- [ ] 完成文档 +sjgl 30m ^t_0123abcd
+- [ ] 完成文档 +kejian 30m ^t_0123abcd
 - [x] 已完成 ^t_deadbeef
 - @time 09:00-10:30 评审会 ^e_aabbccdd
 - [ ] 正文foo^t_0123abcd
@@ -2032,7 +2596,7 @@ mod tests {
                 assert_eq!(text, "完成文档");
                 assert_eq!(anchor.as_ref().map(|a| a.0.as_str()), Some("^t_0123abcd"));
                 assert_eq!(estimate.as_deref(), Some("30m"));
-                assert_eq!(project.as_deref(), Some("sjgl"));
+                assert_eq!(project.as_deref(), Some("kejian"));
             }
             other => panic!("expected task line, got {other:?}"),
         }
@@ -2100,7 +2664,7 @@ mod tests {
         let mut collapsed = all_folders.clone();
         collapsed.remove(&f_product);
         let c_rows = build_note_tree_rows(&snap.notes, &collapsed, "");
-        assert_eq!(c_rows.len(), 3); // 产品与发布, 工程手册, Quiet.md patch 维护指南
+        assert_eq!(c_rows.len(), 3); // 产品与发布, 工程手册, 知识库补丁维护指南
 
         // 搜索强制展开祖先链
         let s_rows = build_note_tree_rows(&snap.notes, &HashSet::new(), "3-way");
@@ -2192,5 +2756,80 @@ mod tests {
         assert!(md.contains("1.50h"));
         assert!(md.contains("¥120.00"));
         assert!(md.contains("**合计**"));
+    }
+
+    #[test]
+    fn adaptive_layout_handles_all_four_tiers_and_dual_day_threshold() {
+        let wide = AdaptiveLayout::compute(
+            1440.0, 900.0, true, true, 212.0, 500.0, WorkbenchTimelineMode::Auto, true, true,
+        );
+        assert_eq!(wide.tier, LayoutTier::Wide);
+        assert!(wide.show_left_inline && wide.show_right_inline);
+        assert!(wide.workbench_dual_day);
+        assert!(wide.show_org_in_topbar);
+        assert_eq!(wide.kpi_cols, 4);
+
+        let std_l = AdaptiveLayout::compute(
+            1280.0, 800.0, true, true, 212.0, 368.0, WorkbenchTimelineMode::Auto, true, true,
+        );
+        assert_eq!(std_l.tier, LayoutTier::Standard);
+        assert!(std_l.show_left_inline && std_l.show_right_inline);
+        assert!(!std_l.workbench_dual_day);
+
+        let compact = AdaptiveLayout::compute(
+            960.0, 720.0, true, true, 212.0, 368.0, WorkbenchTimelineMode::DualDay, true, true,
+        );
+        assert_eq!(compact.tier, LayoutTier::Compact);
+        assert!(!compact.show_left_inline && compact.show_right_inline);
+        assert!(compact.compact_topbar_tabs);
+        assert_eq!(compact.kpi_cols, 2);
+
+        let narrow = AdaptiveLayout::compute(
+            780.0, 620.0, true, true, 212.0, 368.0, WorkbenchTimelineMode::DualDay, true, true,
+        );
+        assert_eq!(narrow.tier, LayoutTier::Narrow);
+        assert!(!narrow.show_left_inline && !narrow.show_right_inline);
+        assert!(!narrow.show_brand_text);
+        assert!(narrow.compact_timer_pill);
+        assert_eq!(narrow.main_padding, 10.0);
+
+        let forced_single = AdaptiveLayout::compute(
+            1440.0, 900.0, true, true, 212.0, 520.0, WorkbenchTimelineMode::SingleDay, true, true,
+        );
+        assert!(!forced_single.workbench_dual_day);
+
+        let clamped = AdaptiveLayout::compute(
+            1040.0, 700.0, true, true, 300.0, 620.0, WorkbenchTimelineMode::Auto, true, true,
+        );
+        assert!(1040.0 - clamped.left_w - clamped.right_w >= 300.0);
+    }
+
+    #[test]
+    fn workbench_classification_and_scope_filters() {
+        let snap = WorkspaceSnapshot::demo();
+        let doing = snap.tasks.iter().find(|t| t.status == TaskStatus::Doing).unwrap();
+        assert_eq!(classify_task_kanban(doing), KanbanBucket::InProgress);
+        assert_eq!(classify_task_msw(doing), MswBucket::Must);
+        assert!(matches_workbench_scope(doing, WorkbenchScope::Today));
+
+        let done = snap.tasks.iter().find(|t| t.status == TaskStatus::Done).unwrap();
+        assert!(matches_workbench_scope(done, WorkbenchScope::Done));
+        assert!(!matches_workbench_scope(done, WorkbenchScope::AllOpen));
+
+        let inbox_cnt = snap
+            .tasks
+            .iter()
+            .filter(|t| matches_workbench_scope(t, WorkbenchScope::Inbox))
+            .count();
+        assert!(inbox_cnt >= 1);
+
+        // 有前置依赖且非逾期/进行中的任务在 MSW 模式下归入 Later（与看板 Waiting 一致）
+        let mut blocked = done.clone();
+        blocked.status = TaskStatus::Todo;
+        blocked.overdue = false;
+        blocked.priority = 400;
+        blocked.deps = vec!["前置任务".into()];
+        assert_eq!(classify_task_msw(&blocked), MswBucket::Later);
+        assert_eq!(classify_task_kanban(&blocked), KanbanBucket::Waiting);
     }
 }

@@ -34,6 +34,14 @@
   --aside-w: 360px;
   --font-sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+  --hl-cmt: #6A737D;
+  --hl-kw: #D73A49;
+  --hl-str: #032F62;
+  --hl-num: #005CC5;
+  --hl-fn: #6F42C1;
+  --hl-ty: #005CC5;
+  --hl-attr: #E36209;
+  --hl-op: #24292E;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -65,10 +73,26 @@
     --fixed-border: #4A5568;
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
     --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.45);
+    --hl-cmt: #7F848E;
+    --hl-kw: #C678DD;
+    --hl-str: #98C379;
+    --hl-num: #D19A66;
+    --hl-fn: #61AFEF;
+    --hl-ty: #E5C07B;
+    --hl-attr: #E06C75;
+    --hl-op: #56B6C2;
   }
 }
 
 :root[data-theme="dark"] {
+  --hl-cmt: #7F848E;
+  --hl-kw: #C678DD;
+  --hl-str: #98C379;
+  --hl-num: #D19A66;
+  --hl-fn: #61AFEF;
+  --hl-ty: #E5C07B;
+  --hl-attr: #E06C75;
+  --hl-op: #56B6C2;
   --bg-canvas: #0E1117;
   --bg-surface: #161B24;
   --bg-subtle: #1E2532;
@@ -1347,6 +1371,87 @@ table.data-table tr:hover td {
   line-height: 1.55;
   white-space: pre;
   tab-size: 2;
+}
+
+/* 语义语法高亮（零内联 style= 属性） */
+.hl-cmt { color: var(--hl-cmt); font-style: italic; }
+.hl-kw { color: var(--hl-kw); font-weight: 600; }
+.hl-str { color: var(--hl-str); }
+.hl-num { color: var(--hl-num); }
+.hl-fn { color: var(--hl-fn); }
+.hl-ty { color: var(--hl-ty); }
+.hl-attr { color: var(--hl-attr); }
+.hl-op { color: var(--hl-op); }
+
+/* 数学公式与图表/五线谱矢量卡片 */
+.kejian-math-display {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  margin: 12px 0;
+  padding: 12px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(99, 102, 241, 0.25);
+  background: rgba(99, 102, 241, 0.06);
+  overflow-x: auto;
+}
+
+.kejian-math-inline {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  padding: 1px 4px;
+  margin: 0 2px;
+  border-radius: 4px;
+  background: rgba(99, 102, 241, 0.09);
+}
+
+.kejian-math-img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .kejian-math-img {
+    filter: invert(0.9) hue-rotate(180deg);
+  }
+}
+
+:root[data-theme="dark"] .kejian-math-img {
+  filter: invert(0.9) hue-rotate(180deg);
+}
+
+.kejian-diagram,
+.wysiwyg-diagram-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 10px 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  overflow-x: auto;
+}
+
+.kejian-diagram[data-diagram="abc"],
+.wysiwyg-diagram-preview[data-diagram="abc"] {
+  background: #FFFDF8;
+}
+
+.kejian-diagram-img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+
+.kejian-diagram-err {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--danger);
 }
 
 /* 分割线 */

@@ -1,6 +1,6 @@
-# sjgl — AI 协作与工程红线
+# 刻简（kejian）— AI 协作与工程红线
 
-`sjgl` 是融合 **时间追踪（solidtime）+ 项目自动排班（utf8proj）+ 笔记（quiet-md）+ 两栏式工作台（pagico3 参考）+ AI/MCP + 本地桌面/Server 双向同步（含冲突可视化解决）** 的 Rust 原生全栈应用（许可证：`AGPL-3.0-or-later`）。
+刻简（`kejian`）是融合 **时间追踪（solidtime）+ 项目自动排班（utf8proj）+ 笔记（quiet-md）+ 两栏式工作台（pagico3 参考）+ AI/MCP + 本地桌面/Server 双向同步（含冲突可视化解决）** 的 Rust 原生全栈应用（许可证：`AGPL-3.0-or-later`）。
 
 接手必读：[docs/SPEC.md](docs/SPEC.md) —— 全部已拍板设计决策（D1–D12）、Workspace 结构、Schema/同步/冲突裁决、Upstream Patch 规范、M0–M6 里程碑与验收门禁。
 

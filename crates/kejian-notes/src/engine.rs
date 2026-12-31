@@ -1,7 +1,7 @@
 //! `fdl_core` 封装层：Markdown / DocxXML 互转、diff 摘要、大纲、wiki 链接
 //! 提取、纯文本生成，以及二期 `editor::Core` 适配器预留（D3）。
 //!
-//! sjgl 其余 crate 一律经 `kejian_notes::engine`（或 `kejian_notes::fdl_core`
+//! kejian 其余 crate 一律经 `kejian_notes::engine`（或 `kejian_notes::fdl_core`
 //! 再导出）使用上游文档引擎，不直接依赖 upstream 快照——单一上游边界。
 
 use fdl_core::model::{Block, BlockKind, Document};

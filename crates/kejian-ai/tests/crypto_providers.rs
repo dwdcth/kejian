@@ -351,7 +351,7 @@ async fn recover_stale_executing_resets_only_old_rows() {
 
 #[test]
 fn corrupt_master_key_file_rejected_without_overwrite() {
-    let dir = std::env::temp_dir().join(format!("sjgl-key-test-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("kejian-key-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let key_path = dir.join("master.key");
     std::fs::write(&key_path, b"short").unwrap();

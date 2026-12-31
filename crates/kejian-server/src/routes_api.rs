@@ -302,9 +302,43 @@ pub fn router() -> Router<ServerState> {
             "/api/v1/organizations/{org_id}/schedule/export.proj",
             get(schedule_export_proj),
         )
+        // Habits, Rewards & Gamification (M0006)
+        .route(
+            "/api/v1/organizations/{org_id}/habits",
+            get(habits_list).post(habits_create),
+        )
+        .route(
+            "/api/v1/organizations/{org_id}/habits/{id}",
+            put(habits_update).delete(habits_delete),
+        )
+        .route(
+            "/api/v1/organizations/{org_id}/habits/{id}/checkin",
+            post(habits_checkin),
+        )
+        .route(
+            "/api/v1/organizations/{org_id}/rewards",
+            get(rewards_list).post(rewards_create),
+        )
+        .route(
+            "/api/v1/organizations/{org_id}/rewards/{id}",
+            delete(rewards_delete),
+        )
+        .route(
+            "/api/v1/organizations/{org_id}/rewards/{id}/redeem",
+            post(rewards_redeem),
+        )
+        .route(
+            "/api/v1/organizations/{org_id}/gamification/profile",
+            get(gamification_profile_get).put(gamification_profile_update),
+        )
+        .route(
+            "/api/v1/organizations/{org_id}/gamification/plan",
+            post(gamification_plan_apply),
+        )
         // Import / Export
         .route("/api/v1/import", post(import_data))
         .route("/api/v1/export/solidtime.zip", get(export_solidtime))
+        .route("/api/v1/export/backup.zip", get(export_solidtime))
         .route("/api/v1/export/detailed.csv", get(export_csv))
         // AI
         .route(
@@ -1477,7 +1511,7 @@ async fn tasks_create(
         .and_then(TaskStatus::parse)
         .unwrap_or(TaskStatus::Todo);
     let created = KejianBackend::new(state.db.clone(), &state.device_id)
-        .create_task(
+        .create_task_with_gamification(
             org_id,
             body.name.trim(),
             body.project_id.flatten(),
@@ -1487,6 +1521,8 @@ async fn tasks_create(
             body.priority.unwrap_or(0),
             body.assignee_id,
             body.parent_id,
+            body.recurrence_rule.as_deref(),
+            body.difficulty.as_deref(),
         )
         .await?;
     if let Some(due) = parse_optional_due(body.due_at.as_deref()) {
@@ -1580,13 +1616,14 @@ async fn tasks_update(
         .await?
         .ok_or_else(|| ApiError::not_found("task"))?;
     let old_done = task.status_enum() == TaskStatus::Done;
+    let mut requested_status: Option<TaskStatus> = None;
     let mut am: tasks::ActiveModel = task.into();
     am = am.reset_all();
     if let Some(n) = body.name {
         am.name = Set(n.trim().to_string());
     }
     if let Some(is_done) = body.is_done {
-        am.set_status(if is_done {
+        requested_status = Some(if is_done {
             TaskStatus::Done
         } else {
             TaskStatus::Todo
@@ -1594,6 +1631,12 @@ async fn tasks_update(
     }
     if let Some(st_s) = body.status.as_deref()
         && let Some(st) = TaskStatus::parse(st_s)
+    {
+        requested_status = Some(st);
+    }
+    let transitioning_to_done = !old_done && requested_status == Some(TaskStatus::Done);
+    if !transitioning_to_done
+        && let Some(st) = requested_status
     {
         am.set_status(st);
     }
@@ -1648,9 +1691,34 @@ async fn tasks_update(
     if let Some(k) = body.order_key {
         am.order_key = Set(Some(k));
     }
+    if let Some(rr) = body.recurrence_rule {
+        let norm = kejian_core::recurrence::normalize_recurrence_rule(rr.as_deref())?;
+        am.recurrence_rule = Set(norm);
+    }
+    if let Some(diff) = body.difficulty {
+        let norm = kejian_core::gamification::TaskDifficulty::normalize(Some(&diff))?;
+        am.difficulty = Set(norm);
+    }
     am.updated_at = Set(Some(Utc::now().naive_utc()));
     am.sync_seq = Set(0);
-    let updated = am.update(&state.db).await?;
+    let mut updated = am.update(&state.db).await?;
+    let mut spawned_json: Option<Value> = None;
+    let mut gam_json: Option<Value> = None;
+    if transitioning_to_done {
+        let outcome = KejianBackend::new(state.db.clone(), &state.device_id)
+            .complete_task_with_gamification(org_id, auth.user.id, id, TaskStatus::Done)
+            .await?;
+        updated = outcome.task;
+        spawned_json = outcome.spawned_task.as_ref().map(resources::task_json);
+        if outcome.delta_xp > 0 || outcome.delta_coins > 0 {
+            gam_json = Some(json!({
+                "delta_xp": outcome.delta_xp,
+                "delta_coins": outcome.delta_coins,
+                "leveled_up": outcome.leveled_up,
+                "new_level": outcome.new_level,
+            }));
+        }
+    }
     let new_done = updated.status_enum() == TaskStatus::Done;
     if new_done != old_done {
         let _ = sync_entity_back_to_notes_with_sync(
@@ -1666,7 +1734,14 @@ async fn tasks_update(
         .await;
     }
     publish_org_dirty(&state, org_id).await;
-    Ok(Json(json!({ "data": resources::task_json(&updated) })))
+    let mut resp = json!({ "data": resources::task_json(&updated) });
+    if let Some(st) = spawned_json {
+        resp["spawned_task"] = st;
+    }
+    if let Some(gj) = gam_json {
+        resp["gamification"] = gj;
+    }
+    Ok(Json(resp))
 }
 
 #[derive(Deserialize)]
@@ -1878,6 +1953,9 @@ async fn time_entries_stop(
         .await?;
     if let Some(end_n) = stopped.end_ {
         let secs = (end_n - stopped.start).num_seconds().max(0);
+        let _ = KejianBackend::new(state.db.clone(), &state.device_id)
+            .award_focus_for_entry(org_id, auth.user.id, stopped.start, end_n)
+            .await;
         let _ = sync_entity_back_to_notes_with_sync(
             &state.db,
             Some(&state.bus),
@@ -3708,4 +3786,274 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+// ——— Habits, Rewards & Gamification Handlers (M0006) ———
+
+#[derive(Deserialize)]
+struct HabitCreateBody {
+    title: String,
+    project_id: Option<Uuid>,
+    kind: Option<String>,
+    cadence_rule: Option<String>,
+    difficulty: Option<String>,
+    target_time: Option<String>,
+    color: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HabitUpdateBody {
+    title: Option<String>,
+    kind: Option<String>,
+    cadence_rule: Option<String>,
+    difficulty: Option<String>,
+    target_time: Option<Option<String>>,
+    color: Option<Option<String>>,
+    archived: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct HabitCheckinBody {
+    direction: String,
+    log_date: Option<String>,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RewardCreateBody {
+    title: String,
+    description: Option<String>,
+    cost_coins: Option<i32>,
+    color: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GamificationSettingsBody {
+    enabled: Option<bool>,
+    forgiving_mode: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct GamificationPlanBody {
+    project_id: Option<Uuid>,
+    plan: kejian_core::gamification::GamifiedPlanDraft,
+}
+
+async fn habits_list(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path(org_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    let backend = KejianBackend::new(state.db.clone(), &state.device_id);
+    let rows = backend.list_habits(org_id, auth.user.id, false).await?;
+    let data: Vec<Value> = rows.iter().map(resources::habit_json).collect();
+    Ok(Json(json!({ "data": data })))
+}
+
+async fn habits_create(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path(org_id): Path<Uuid>,
+    Json(body): Json<HabitCreateBody>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    let backend = KejianBackend::new(state.db.clone(), &state.device_id);
+    let created = backend
+        .create_habit(
+            org_id,
+            auth.user.id,
+            body.project_id,
+            &body.title,
+            body.kind.as_deref(),
+            body.cadence_rule.as_deref(),
+            body.difficulty.as_deref(),
+            body.target_time.as_deref(),
+            body.color.as_deref(),
+        )
+        .await?;
+    publish_org_dirty(&state, org_id).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "data": resources::habit_json(&created) })),
+    ))
+}
+
+async fn habits_update(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path((org_id, id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<HabitUpdateBody>,
+) -> ApiResult<Json<Value>> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    let backend = KejianBackend::new(state.db.clone(), &state.device_id);
+    let updated = backend
+        .update_habit(
+            org_id,
+            auth.user.id,
+            id,
+            body.title.as_deref(),
+            body.kind.as_deref(),
+            body.cadence_rule.as_deref(),
+            body.difficulty.as_deref(),
+            body.target_time.as_ref().map(|o| o.as_deref()),
+            body.color.as_ref().map(|o| o.as_deref()),
+            body.archived,
+        )
+        .await?;
+    publish_org_dirty(&state, org_id).await;
+    Ok(Json(json!({ "data": resources::habit_json(&updated) })))
+}
+
+async fn habits_delete(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path((org_id, id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<Value>> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    KejianBackend::new(state.db.clone(), &state.device_id)
+        .delete_habit(org_id, auth.user.id, id)
+        .await?;
+    publish_org_dirty(&state, org_id).await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn habits_checkin(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path((org_id, id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<HabitCheckinBody>,
+) -> ApiResult<Json<Value>> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    let parsed_date = match body.log_date.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(
+            NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                .map_err(|_| ApiError::bad_request("invalid log_date, expected YYYY-MM-DD"))?,
+        ),
+        _ => None,
+    };
+    let out = KejianBackend::new(state.db.clone(), &state.device_id)
+        .checkin_habit(
+            org_id,
+            auth.user.id,
+            id,
+            &body.direction,
+            parsed_date,
+            body.note.as_deref(),
+        )
+        .await?;
+    publish_org_dirty(&state, org_id).await;
+    Ok(Json(json!({
+        "habit": resources::habit_json(&out.habit),
+        "log": resources::habit_log_json(&out.log),
+        "profile": resources::gamification_profile_json(&out.profile),
+        "leveled_up": out.leveled_up,
+        "hp_reset": out.hp_reset,
+    })))
+}
+
+async fn rewards_list(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path(org_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    let rows = KejianBackend::new(state.db.clone(), &state.device_id)
+        .list_rewards(org_id, auth.user.id, false)
+        .await?;
+    let data: Vec<Value> = rows.iter().map(resources::reward_json).collect();
+    Ok(Json(json!({ "data": data })))
+}
+
+async fn rewards_create(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path(org_id): Path<Uuid>,
+    Json(body): Json<RewardCreateBody>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    let created = KejianBackend::new(state.db.clone(), &state.device_id)
+        .create_reward(
+            org_id,
+            auth.user.id,
+            &body.title,
+            body.description.as_deref(),
+            body.cost_coins.unwrap_or(20),
+            body.color.as_deref(),
+        )
+        .await?;
+    publish_org_dirty(&state, org_id).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "data": resources::reward_json(&created) })),
+    ))
+}
+
+async fn rewards_delete(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path((org_id, id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<Value>> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    KejianBackend::new(state.db.clone(), &state.device_id)
+        .delete_reward(org_id, auth.user.id, id)
+        .await?;
+    publish_org_dirty(&state, org_id).await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn rewards_redeem(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path((org_id, id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<Value>> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    let (rw, prof) = KejianBackend::new(state.db.clone(), &state.device_id)
+        .redeem_reward(org_id, auth.user.id, id)
+        .await?;
+    publish_org_dirty(&state, org_id).await;
+    Ok(Json(json!({
+        "reward": resources::reward_json(&rw),
+        "profile": resources::gamification_profile_json(&prof),
+    })))
+}
+
+async fn gamification_profile_get(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path(org_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    let prof = KejianBackend::new(state.db.clone(), &state.device_id)
+        .get_or_create_gamification_profile(org_id, auth.user.id)
+        .await?;
+    Ok(Json(json!({ "data": resources::gamification_profile_json(&prof) })))
+}
+
+async fn gamification_profile_update(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path(org_id): Path<Uuid>,
+    Json(body): Json<GamificationSettingsBody>,
+) -> ApiResult<Json<Value>> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    let prof = KejianBackend::new(state.db.clone(), &state.device_id)
+        .update_gamification_settings(org_id, auth.user.id, body.enabled, body.forgiving_mode)
+        .await?;
+    publish_org_dirty(&state, org_id).await;
+    Ok(Json(json!({ "data": resources::gamification_profile_json(&prof) })))
+}
+
+async fn gamification_plan_apply(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path(org_id): Path<Uuid>,
+    Json(body): Json<GamificationPlanBody>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    require_org_perm(&state.db, auth.user.id, org_id, "tasks:create").await?;
+    let applied = KejianBackend::new(state.db.clone(), &state.device_id)
+        .apply_gamified_plan(org_id, auth.user.id, body.project_id, &body.plan)
+        .await?;
+    publish_org_dirty(&state, org_id).await;
+    Ok((StatusCode::CREATED, Json(json!({ "data": applied }))))
 }

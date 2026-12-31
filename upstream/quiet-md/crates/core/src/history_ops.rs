@@ -4,7 +4,7 @@
 //! with §5). The callers parse, print, sync; nothing here prints.
 
 use crate::file_diff::{FileDiff, file_diff};
-// The history types `git_export` owned upstream (trimmed in the sjgl patch):
+// The history types `git_export` owned upstream (trimmed in the kejian patch):
 // the engine is source-agnostic, so they live here with it now.
 use crate::history_types::{Commit, Source};
 use crate::object_model::FileVersion;

@@ -3,7 +3,7 @@ name = "kejian-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "sjgl 领域核心：SeaORM 实体与迁移、RBAC、solidtime 业务服务、并行计时策略、双口径聚合、QuickCapture Short Syntax、KejianBackend 门面"
+description = "刻简 (kejian) 领域核心：SeaORM 实体与迁移、RBAC、solidtime 业务服务、并行计时策略、双口径聚合、QuickCapture Short Syntax、KejianBackend 门面"
 
 [features]
 default = []
@@ -20,6 +20,8 @@ serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
+regex.workspace = true
+whichtime-sys.workspace = true
 thiserror.workspace = true
 argon2.workspace = true
 rand.workspace = true

@@ -138,7 +138,7 @@ impl TimelineColorPrefs {
 /// 基于组织 ID 与键名生成确定性 UUIDv5，使双端离线新建同一条组织级 `synced` 设置时
 /// 命中相同的 `entity_id`，避免触碰 `(key, scope, organization_id)` 唯一索引冲突。
 pub fn synced_setting_id(org_id: Id, key: &str) -> Id {
-    let name = format!("sjgl:setting:synced:{key}");
+    let name = format!("kejian:setting:synced:{key}");
     Uuid::new_v5(&org_id, name.as_bytes())
 }
 

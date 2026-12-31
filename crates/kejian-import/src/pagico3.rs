@@ -40,7 +40,7 @@ pub async fn import_bytes(
     if bytes.is_empty() {
         return Err(KejianError::BadRequest("Pagico3 SQLite 数据为空".into()));
     }
-    let tmp = TempFileGuard::write_unique("sjgl-pagico3-import", "sqlite", bytes)?;
+    let tmp = TempFileGuard::write_unique("kejian-pagico3-import", "sqlite", bytes)?;
     import_path(db, tmp.path(), opts).await
 }
 

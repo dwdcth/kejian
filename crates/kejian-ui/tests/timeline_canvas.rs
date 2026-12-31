@@ -341,7 +341,6 @@ fn offscreen_day_view_drag_create_resize_move_and_double_click() {
 #[test]
 fn offscreen_renders_week_and_time_record_modal_light_and_dark() {
     let out_dir = std::env::var_os("KEJIAN_SHOTS_DIR")
-        .or_else(|| std::env::var_os("SJGL_SHOTS_DIR"))
         .map(std::path::PathBuf::from);
     if let Some(ref d) = out_dir {
         let _ = std::fs::create_dir_all(d);
@@ -507,6 +506,7 @@ fn worker_time_entry_crud_split_and_soft_delete_roundtrip() {
             start,
             end: Some(end),
             color_override: None,
+            project_name_hint: None,
         })
         .expect("create");
     let snap1 = wait_snapshot(&rx_msg);
@@ -528,6 +528,7 @@ fn worker_time_entry_crud_split_and_soft_delete_roundtrip() {
             start: Some(start),
             end: Some(Some(new_end)),
             color_override: None,
+            project_name_hint: None,
         })
         .expect("update");
     let snap2 = wait_snapshot(&rx_msg);
@@ -701,6 +702,7 @@ fn worker_persists_timeline_color_prefs_and_project_color_roundtrip() {
             start,
             end: Some(end),
             color_override: Some(0xE11D48),
+            project_name_hint: None,
         })
         .expect("create colored entry");
     let s3 = wait_snapshot(&rx_msg);
@@ -873,4 +875,338 @@ fn focus_minute_centers_current_time_and_handles_panoramic_and_edges() {
     canvas.focus_minute(f32::NAN);
     assert_eq!(canvas.view_start_min, prev_start);
     assert_eq!(canvas.view_span_min, prev_span);
+}
+
+#[test]
+fn worker_links_note_todos_and_task_notes_into_task_vm() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("note_task_links.sqlite");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let (tx_msg, rx_msg) = std::sync::mpsc::channel();
+    let bus = UiBus::new(tx_msg, cpui::Waker::new(|| {}));
+    let (worker_tx, handle) = spawn_worker(bus);
+    worker_tx
+        .send(WorkerCmd::ConnectAndLoad {
+            database_url: db_url,
+            active_org_id: None,
+        })
+        .expect("connect");
+
+    let wait_snapshot = |rx: &std::sync::mpsc::Receiver<AppMsg>| {
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < dl {
+            if let Ok(AppMsg::SnapshotLoaded(snap)) = rx.recv_timeout(Duration::from_millis(200)) {
+                return snap;
+            }
+        }
+        panic!("timed out waiting for SnapshotLoaded");
+    };
+    let wait_note_created = |rx: &std::sync::mpsc::Receiver<AppMsg>| {
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        let mut created_id = None;
+        while std::time::Instant::now() < dl {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(AppMsg::NoteCreated { note_id, .. }) => created_id = Some(note_id),
+                Ok(AppMsg::SnapshotLoaded(snap)) => {
+                    if let Some(nid) = created_id {
+                        return (nid, snap);
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("timed out waiting for NoteCreated + SnapshotLoaded");
+    };
+
+    let _ = wait_snapshot(&rx_msg);
+
+    // 1. 创建笔记并写入带 +项目 / 估时 / 截止 的待办
+    worker_tx
+        .send(WorkerCmd::CreateNote {
+            title: "周会纪要".into(),
+            project_id: None,
+            parent_note_id: None,
+            is_folder: false,
+        })
+        .expect("create note");
+    let (note_id, _) = wait_note_created(&rx_msg);
+
+    worker_tx
+        .send(WorkerCmd::SaveNote {
+            note_id,
+            body: "# 周会纪要\n\n- [ ] 跟进接口联调 +重构 30m !2026-12-31\n".into(),
+            auto_extract: true,
+            save_token: 1,
+            silent: false,
+        })
+        .expect("save note");
+    let snap1 = wait_snapshot(&rx_msg);
+    let todo = snap1
+        .tasks
+        .iter()
+        .find(|t| t.title == "跟进接口联调")
+        .expect("extracted task from note");
+    assert_eq!(todo.linked_notes, vec!["周会纪要"]);
+    assert_eq!(todo.project_name, "重构");
+    assert_eq!(todo.estimate_minutes, 30);
+    assert_eq!(todo.due_label.as_deref(), Some("2026-12-31"));
+
+    // 2. Super Productivity 快速添加（置顶 + 关联备注）
+    worker_tx
+        .send(WorkerCmd::CreateTaskQuick(kejian_ui::bus::QuickTaskInput {
+            title: "压测同步".into(),
+            project_id: None,
+            project_name_hint: None,
+            scheduled_date: None,
+            scheduled_at: None,
+            deadline: None,
+            priority: None,
+            estimate_minutes: Some(45),
+            spent_minutes: None,
+            recurrence_rule: None,
+            note_body: Some("压测细节记录".into()),
+            add_to_top: true,
+            time_range: None,
+            tags: vec![],
+        }))
+        .expect("quick task");
+    let snap2 = wait_snapshot(&rx_msg);
+    assert_eq!(snap2.tasks[0].title, "压测同步", "add_to_top must place task first");
+    assert_eq!(snap2.tasks[0].linked_notes, vec!["压测同步"]);
+
+    // 3. 普通任务点击「新建关联笔记」写入 notes.task_id
+    worker_tx
+        .send(WorkerCmd::CreateTask {
+            title: "普通任务".into(),
+            project_id: None,
+            estimate_minutes: None,
+        })
+        .expect("create task");
+    let snap3 = wait_snapshot(&rx_msg);
+    let normal_id = snap3
+        .tasks
+        .iter()
+        .find(|t| t.title == "普通任务")
+        .expect("normal task")
+        .id;
+    worker_tx
+        .send(WorkerCmd::CreateLinkedTaskNote {
+            task_id: normal_id,
+            title: "普通任务".into(),
+            project_id: None,
+            parent_note_id: None,
+        })
+        .expect("create linked task note");
+    let (_, snap4) = wait_note_created(&rx_msg);
+    let normal_after = snap4
+        .tasks
+        .iter()
+        .find(|t| t.id == normal_id)
+        .expect("normal task reloaded");
+    assert_eq!(normal_after.linked_notes, vec!["普通任务"]);
+
+    // 4. P1-8 & P1-9: 笔记行改标题/估时同步到任务；任务标完成回写笔记 `[x]`，再编辑笔记正文不得翻回 Todo
+    let note_after_create = snap1
+        .notes
+        .iter()
+        .find(|n| n.id == note_id)
+        .expect("saved note")
+        .body
+        .clone();
+    assert!(note_after_create.contains("^t_"), "anchor missing: {note_after_create}");
+    let edited_body = note_after_create
+        .replace("跟进接口联调", "联调已完成待验收")
+        .replace("30m", "45m");
+    worker_tx
+        .send(WorkerCmd::SaveNote {
+            note_id,
+            body: edited_body,
+            auto_extract: true,
+            save_token: 2,
+            silent: false,
+        })
+        .expect("update note task title");
+    let snap5 = wait_snapshot(&rx_msg);
+    let todo_updated = snap5
+        .tasks
+        .iter()
+        .find(|t| t.id == todo.id)
+        .expect("updated task");
+    assert_eq!(todo_updated.title, "联调已完成待验收");
+    assert_eq!(todo_updated.estimate_minutes, 45);
+
+    worker_tx
+        .send(WorkerCmd::SetTaskStatus {
+            task_id: todo.id,
+            status: kejian_core::TaskStatus::Done,
+        })
+        .expect("complete linked task");
+    let snap6 = wait_snapshot(&rx_msg);
+    let note_after_done = snap6
+        .notes
+        .iter()
+        .find(|n| n.id == note_id)
+        .expect("note after done")
+        .body
+        .clone();
+    assert!(
+        note_after_done.contains("[x]") || note_after_done.contains("done=\"true\"") || note_after_done.contains("checked=\"true\""),
+        "expected task completion writeback in note body: {note_after_done}"
+    );
+    worker_tx
+        .send(WorkerCmd::SaveNote {
+            note_id,
+            body: note_after_done.replace("联调已完成待验收", "联调已彻底归档"),
+            auto_extract: true,
+            save_token: 3,
+            silent: false,
+        })
+        .expect("resave note after task done");
+    let snap7 = wait_snapshot(&rx_msg);
+    let todo_final = snap7
+        .tasks
+        .iter()
+        .find(|t| t.id == todo.id)
+        .expect("final task");
+    assert_eq!(todo_final.title, "联调已彻底归档");
+    assert_eq!(todo_final.status, kejian_core::TaskStatus::Done, "resave must not flip Done back to Todo");
+
+    // 5. API 访问令牌：创建 → 一次性明文回传 + 安全前缀入快照 → 吊销后移除
+    worker_tx
+        .send(WorkerCmd::CreateApiToken {
+            name: "MacBook MCP".into(),
+            scopes: vec!["read".into(), "create".into()],
+        })
+        .expect("create api token");
+    let mut issued_secret: Option<String> = None;
+    let mut snap_with_tok = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        match rx_msg.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(AppMsg::ApiTokenIssued {
+                name,
+                access_token,
+                expires_at,
+            }) => {
+                assert_eq!(name, "MacBook MCP");
+                assert!(!access_token.is_empty());
+                assert!(!expires_at.is_empty());
+                issued_secret = Some(access_token);
+            }
+            Ok(AppMsg::SnapshotLoaded(s)) => {
+                snap_with_tok = Some(*s);
+                if issued_secret.is_some() {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let secret = issued_secret.expect("ApiTokenIssued event");
+    let snap8 = snap_with_tok.expect("snapshot with token");
+    let tok_vm = snap8
+        .api_tokens
+        .iter()
+        .find(|t| t.name == "MacBook MCP")
+        .expect("created token in snapshot");
+    assert_ne!(tok_vm.hint, secret, "snapshot must never expose plaintext token");
+    assert_eq!(tok_vm.scopes, vec!["read", "create"]);
+
+    let created_id = tok_vm.id.clone();
+    worker_tx
+        .send(WorkerCmd::RevokeApiToken {
+            token_id: created_id.clone(),
+        })
+        .expect("revoke api token");
+    let snap9 = wait_snapshot(&rx_msg);
+    assert!(
+        snap9.api_tokens.iter().all(|t| t.id != created_id),
+        "revoked token must disappear from snapshot"
+    );
+
+    worker_tx.send(WorkerCmd::Shutdown).expect("shutdown");
+    drop(worker_tx);
+    handle.join().expect("join");
+}
+
+#[test]
+fn empty_single_click_does_not_open_create_dialog_while_drag_does() {
+    struct SingleCanvasApp {
+        canvas: TimelineCanvasState,
+        date: NaiveDate,
+        actions: Vec<TimelineCanvasAction>,
+    }
+    impl cpui::App for SingleCanvasApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            let resp = ui
+                .custom_area(TIMELINE_CANVAS_TAG, cpui::Sizing::FILL, cpui::Sizing::FILL)
+                .focusable()
+                .track_pointer()
+                .opaque()
+                .response();
+            self.actions.extend(self.canvas.handle_ui(
+                ui,
+                &resp,
+                &[],
+                &[self.date],
+                self.date,
+                600,
+                true,
+            ));
+        }
+        fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+            if tag == TIMELINE_CANVAS_TAG {
+                let theme = build_theme(false, 0x3B63D6, false);
+                self.canvas.paint(frame, rect, &theme, false);
+            }
+        }
+    }
+
+    let date = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let mut app = SingleCanvasApp {
+        canvas: TimelineCanvasState::default(),
+        date,
+        actions: Vec::new(),
+    };
+    let mut target = Offscreen::new(760.0, 520.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(build_theme(false, 0x3B63D6, false));
+    ctx.frame(&mut target, &mut app);
+
+    // 1. 纯单击空白处（位移 0px）不得弹出新建时间记录弹窗
+    app.actions.clear();
+    ctx.input.pointer = Some((260.0, 220.0));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        !app.actions
+            .iter()
+            .any(|a| matches!(a, TimelineCanvasAction::OpenCreateDialog { .. })),
+        "single click on empty timeline must not open create dialog: {:?}",
+        app.actions
+    );
+
+    // 2. 拖拽超过 4px 阈值后释放，应正常发出 OpenCreateDialog
+    app.actions.clear();
+    ctx.input.pointer = Some((260.0, 220.0));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.pointer = Some((260.0, 300.0));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.actions
+            .iter()
+            .any(|a| matches!(a, TimelineCanvasAction::OpenCreateDialog { .. })),
+        "dragging >4px on empty timeline must open create dialog: {:?}",
+        app.actions
+    );
 }

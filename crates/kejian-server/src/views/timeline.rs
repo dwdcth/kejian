@@ -565,6 +565,8 @@ mod tests {
             assignee_id: None,
             parent_id: None,
             order_key: None,
+            recurrence_rule: None,
+            difficulty: "normal".into(),
             created_at: None,
             updated_at: None,
             sync_seq: 1,

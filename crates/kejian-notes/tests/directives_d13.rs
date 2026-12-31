@@ -256,9 +256,9 @@ fn time_entry_duration_writeback_replaces_payload_keeps_anchor() {
 #[test]
 fn time_entry_three_forms_and_project_inheritance() {
     let md = "\
-- @time 09:00-10:30 +sjgl #会议 晨会
-- @time 2026-12-27 22:00-23:30 +sjgl 夜班
-- @time @1h30m +sjgl #深度 写方案";
+- @time 09:00-10:30 +kejian #会议 晨会
+- @time 2026-12-27 22:00-23:30 +kejian 夜班
+- @time @1h30m +kejian #深度 写方案";
     let d = parse_note_directives(md, &test_syntax());
     assert_eq!(d.len(), 3);
 
@@ -267,7 +267,7 @@ fn time_entry_three_forms_and_project_inheritance() {
     assert_eq!(r0.start, "2026-12-26T09:00:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap());
     assert_eq!(r0.end, "2026-12-26T10:30:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap());
     assert_eq!(d[0].text.title, "晨会");
-    assert_eq!(d[0].text.project.as_deref(), Some("sjgl"));
+    assert_eq!(d[0].text.project.as_deref(), Some("kejian"));
     assert_eq!(d[0].text.tags, vec!["会议"]);
 
     // 形态 2：YYYY-MM-DD HH:MM-HH:MM
@@ -275,7 +275,7 @@ fn time_entry_three_forms_and_project_inheritance() {
     assert_eq!(r1.start, "2026-12-27T22:00:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap());
     assert_eq!(r1.end, "2026-12-27T23:30:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap());
     assert_eq!(d[1].text.date, Some(NaiveDate::from_ymd_opt(2026, 12, 27).unwrap()));
-    assert_eq!(d[1].text.project.as_deref(), Some("sjgl"));
+    assert_eq!(d[1].text.project.as_deref(), Some("kejian"));
 
     // 形态 3：@1h30m → 相对区间 now..now+90m（与 kejian-core short_syntax 对齐）
     let r2 = d[2].text.time.unwrap();
@@ -294,7 +294,7 @@ fn time_entry_three_forms_and_project_inheritance() {
     let mut sink = MemSink::new();
     let out = sync_note_directives(note_id(), md, &[], &test_syntax(), &mut sink).unwrap();
     assert_eq!(out.created_time_entries, 3);
-    assert_eq!(sink.entries_created[0].1.text.project.as_deref(), Some("sjgl"));
+    assert_eq!(sink.entries_created[0].1.text.project.as_deref(), Some("kejian"));
     let entry3 = sink.entries_created[2].1.text.time.unwrap();
     assert_eq!(entry3.end, "2026-12-26T09:30:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap());
 }
@@ -313,7 +313,7 @@ fn bridge_with_kejian_core_short_syntax() {
     let adapter = CoreSyntaxAdapter::new(&ctx);
     let syntax = adapter.syntax();
     let md = "\
-- [ ] 写周报 +sjgl #工作 1h30m @明天 !2026-12-30
+- [ ] 写周报 +kejian #工作 1h30m @明天 !2026-12-30
 - @time 09:00-10:30 #会议 晨会
 - @time @45m 深度工作";
     let d = parse_note_directives(md, &syntax);
@@ -321,7 +321,7 @@ fn bridge_with_kejian_core_short_syntax() {
 
     // 任务行：Short Syntax（kejian-core）全字段
     let t = &d[0].text;
-    assert_eq!(t.project.as_deref(), Some("sjgl"));
+    assert_eq!(t.project.as_deref(), Some("kejian"));
     assert_eq!(t.tags, vec!["工作"]);
     assert_eq!(t.estimate_minutes, Some(90));
     assert_eq!(t.date, Some(NaiveDate::from_ymd_opt(2026, 12, 27).unwrap()));

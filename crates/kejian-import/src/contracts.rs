@@ -72,19 +72,19 @@ impl ImportKind {
 
     pub const fn all() -> &'static [ImportDescriptor] {
         &[
-            ImportDescriptor { kind: Self::Solidtime, key: "solidtime", name: "Solidtime ZIP", input_mode: "file", description: "Solidtime 完整导出 ZIP（9 个实体 CSV + meta.json）" },
-            ImportDescriptor { kind: Self::TogglTimeEntries, key: "toggl_time_entries", name: "Toggl Time Entries CSV", input_mode: "file", description: "Toggl 工时明细 CSV" },
-            ImportDescriptor { kind: Self::TogglDataImporter, key: "toggl_data_importer", name: "Toggl Data ZIP", input_mode: "file", description: "Toggl Data Export JSON ZIP（客户/项目/任务/标签/成员）" },
-            ImportDescriptor { kind: Self::ClockifyTimeEntries, key: "clockify_time_entries", name: "Clockify Time Entries CSV", input_mode: "file", description: "Clockify 工时明细 CSV（AM/PM 解析）" },
-            ImportDescriptor { kind: Self::ClockifyProjects, key: "clockify_projects", name: "Clockify Projects CSV", input_mode: "file", description: "Clockify 项目导出 CSV" },
-            ImportDescriptor { kind: Self::HarvestProjects, key: "harvest_projects", name: "Harvest Projects CSV", input_mode: "file", description: "Harvest 项目导出 CSV" },
-            ImportDescriptor { kind: Self::HarvestTimeEntries, key: "harvest_time_entries", name: "Harvest Time Entries CSV", input_mode: "file", description: "Harvest 工时明细 CSV" },
-            ImportDescriptor { kind: Self::HarvestClients, key: "harvest_clients", name: "Harvest Clients CSV", input_mode: "file", description: "Harvest 客户导出 CSV" },
-            ImportDescriptor { kind: Self::GenericProjects, key: "generic_projects", name: "Generic Projects CSV", input_mode: "file", description: "通用项目 CSV" },
-            ImportDescriptor { kind: Self::GenericTimeEntries, key: "generic_time_entries", name: "Generic Time Entries CSV", input_mode: "file", description: "通用工时 CSV" },
-            ImportDescriptor { kind: Self::Pagico3, key: "pagico3", name: "Pagico3 v3 SQLite", input_mode: "file", description: "Pagico3 v3 SQLite（只读打开，含项目/收件箱任务/工时/依赖）" },
-            ImportDescriptor { kind: Self::QuietMd, key: "quiet_md", name: "Quiet.md Library", input_mode: "dir", description: "Quiet.md 本地笔记目录库（复用 fdl_core）" },
-            ImportDescriptor { kind: Self::Siyuan, key: "siyuan", name: "SiYuan Notebook", input_mode: "file_or_dir", description: "思源笔记 .sy 目录或导出 ZIP" },
+            ImportDescriptor { kind: Self::Solidtime, key: "solidtime", name: "Solidtime 归档包 (ZIP)", input_mode: "file", description: "Solidtime 完整导出 ZIP（9 个实体 CSV + 元数据）" },
+            ImportDescriptor { kind: Self::TogglTimeEntries, key: "toggl_time_entries", name: "Toggl 工时明细 (CSV)", input_mode: "file", description: "Toggl 工时明细 CSV" },
+            ImportDescriptor { kind: Self::TogglDataImporter, key: "toggl_data_importer", name: "Toggl 完整数据 (ZIP)", input_mode: "file", description: "Toggl 完整导出 JSON ZIP（客户/项目/任务/标签/成员）" },
+            ImportDescriptor { kind: Self::ClockifyTimeEntries, key: "clockify_time_entries", name: "Clockify 工时明细 (CSV)", input_mode: "file", description: "Clockify 工时明细 CSV（自动解析 12 小时制）" },
+            ImportDescriptor { kind: Self::ClockifyProjects, key: "clockify_projects", name: "Clockify 项目列表 (CSV)", input_mode: "file", description: "Clockify 项目导出 CSV" },
+            ImportDescriptor { kind: Self::HarvestProjects, key: "harvest_projects", name: "Harvest 项目列表 (CSV)", input_mode: "file", description: "Harvest 项目导出 CSV" },
+            ImportDescriptor { kind: Self::HarvestTimeEntries, key: "harvest_time_entries", name: "Harvest 工时明细 (CSV)", input_mode: "file", description: "Harvest 工时明细 CSV" },
+            ImportDescriptor { kind: Self::HarvestClients, key: "harvest_clients", name: "Harvest 客户列表 (CSV)", input_mode: "file", description: "Harvest 客户导出 CSV" },
+            ImportDescriptor { kind: Self::GenericProjects, key: "generic_projects", name: "通用项目列表 (CSV)", input_mode: "file", description: "通用项目 CSV" },
+            ImportDescriptor { kind: Self::GenericTimeEntries, key: "generic_time_entries", name: "通用工时明细 (CSV)", input_mode: "file", description: "通用工时 CSV" },
+            ImportDescriptor { kind: Self::Pagico3, key: "pagico3", name: "Pagico3 数据库 (SQLite)", input_mode: "file", description: "Pagico3 v3 SQLite（只读打开，含项目/收件箱任务/工时/依赖）" },
+            ImportDescriptor { kind: Self::QuietMd, key: "quiet_md", name: "Quiet.md 本地笔记库", input_mode: "dir", description: "Quiet.md 本地笔记目录库" },
+            ImportDescriptor { kind: Self::Siyuan, key: "siyuan", name: "思源笔记数据包", input_mode: "file_or_dir", description: "思源笔记 .sy 目录或导出 ZIP" },
         ]
     }
 }

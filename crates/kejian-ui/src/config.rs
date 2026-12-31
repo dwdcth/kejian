@@ -1,6 +1,4 @@
 //! 桌面端本地配置（`dirs::config_dir()/kejian/desktop.toml`，仅本地保存，不参与同步）。
-//!
-//! 首次启动若新版配置不存在且旧版 `sjgl/desktop.toml` 存在，将自动无损复制迁移（保留原文件作备份）。
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +13,7 @@ pub struct UiSettings {
     pub dark_mode: bool,
     pub accent_seed: u32,
     pub compact: bool,
+    pub show_tab_badges: bool,
     pub hotkey: String,
     pub close_to_tray: bool,
     pub launch_minimized: bool,
@@ -29,6 +28,10 @@ pub struct UiSettings {
     pub auto_sync_secs: u64,
     pub import_source_path: String,
     pub import_source_autofilled: bool,
+    pub workbench_left_w: f32,
+    pub workbench_right_w: f32,
+    pub notes_left_w: f32,
+    pub context_right_w: f32,
 }
 
 impl std::fmt::Debug for UiSettings {
@@ -42,6 +45,7 @@ impl std::fmt::Debug for UiSettings {
             .field("dark_mode", &self.dark_mode)
             .field("accent_seed", &self.accent_seed)
             .field("compact", &self.compact)
+            .field("show_tab_badges", &self.show_tab_badges)
             .field("hotkey", &self.hotkey)
             .field("close_to_tray", &self.close_to_tray)
             .field("launch_minimized", &self.launch_minimized)
@@ -56,6 +60,10 @@ impl std::fmt::Debug for UiSettings {
             .field("auto_sync_secs", &self.auto_sync_secs)
             .field("import_source_path", &self.import_source_path)
             .field("import_source_autofilled", &self.import_source_autofilled)
+            .field("workbench_left_w", &self.workbench_left_w)
+            .field("workbench_right_w", &self.workbench_right_w)
+            .field("notes_left_w", &self.notes_left_w)
+            .field("context_right_w", &self.context_right_w)
             .finish()
     }
 }
@@ -66,6 +74,7 @@ impl Default for UiSettings {
             dark_mode: false,
             accent_seed: ACCENT_PRESETS[0].seed,
             compact: false,
+            show_tab_badges: true,
             hotkey: "alt+shift+s".to_string(),
             close_to_tray: true,
             launch_minimized: false,
@@ -80,6 +89,10 @@ impl Default for UiSettings {
             auto_sync_secs: 60,
             import_source_path: String::new(),
             import_source_autofilled: false,
+            workbench_left_w: 212.0,
+            workbench_right_w: 368.0,
+            notes_left_w: 240.0,
+            context_right_w: 320.0,
         }
     }
 }
@@ -91,73 +104,6 @@ impl UiSettings {
             .unwrap_or_else(kejian_core::config::config_dir)
             .join("kejian")
             .join("desktop.toml")
-    }
-
-    /// 旧版配置文件路径：`dirs::config_dir()/sjgl/desktop.toml`。
-    pub fn legacy_path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(kejian_core::config::legacy_config_dir)
-            .join("sjgl")
-            .join("desktop.toml")
-    }
-
-    /// 无损迁移旧版 `sjgl/desktop.toml` 到 `kejian/desktop.toml`；
-    /// 若旧配置显式指向旧默认 `sjgl.sqlite`，自动清为空串以切换到已迁移的 `kejian.sqlite`。
-    pub fn migrate_legacy_config_in(
-        legacy_path: &Path,
-        new_path: &Path,
-        legacy_db: &Path,
-    ) -> std::io::Result<bool> {
-        if new_path.exists() || !legacy_path.exists() {
-            return Ok(false);
-        }
-        if let Some(parent) = new_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let raw = std::fs::read_to_string(legacy_path)?;
-        let content = match toml::from_str::<UiSettings>(&raw) {
-            Ok(mut parsed) => {
-                if !parsed.database_path.trim().is_empty()
-                    && Path::new(parsed.database_path.trim()) == legacy_db
-                {
-                    parsed.database_path.clear();
-                }
-                toml::to_string_pretty(&parsed).unwrap_or(raw)
-            }
-            Err(_) => raw,
-        };
-        let tmp = new_path.with_extension("toml.tmp");
-        std::fs::write(&tmp, content)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, new_path)?;
-        Ok(true)
-    }
-
-    /// 在默认路径执行一次性旧版配置无损迁移。
-    pub fn migrate_legacy_config_if_needed() -> bool {
-        let legacy = Self::legacy_path();
-        let current = Self::default_path();
-        let legacy_db = kejian_core::config::legacy_database_path();
-        match Self::migrate_legacy_config_in(&legacy, &current, &legacy_db) {
-            Ok(migrated) => {
-                if migrated {
-                    tracing::info!(
-                        from = %legacy.display(),
-                        to = %current.display(),
-                        "已从旧版 sjgl 配置无损迁移到 kejian（原文件已保留）"
-                    );
-                }
-                migrated
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "旧版 sjgl 配置迁移失败，将继续使用默认配置");
-                false
-            }
-        }
     }
 
     /// 从指定路径读取（返回 `(settings, corrupted)`）；
@@ -253,6 +199,7 @@ mod tests {
             dark_mode: true,
             accent_seed: 0x0D9488,
             compact: true,
+            show_tab_badges: false,
             hotkey: "ctrl+shift+k".into(),
             remote_url: "http://127.0.0.1:8787".into(),
             ..Default::default()
@@ -262,6 +209,7 @@ mod tests {
         assert!(loaded.dark_mode);
         assert_eq!(loaded.accent_seed, 0x0D9488);
         assert!(loaded.compact);
+        assert!(!loaded.show_tab_badges);
         assert_eq!(loaded.hotkey, "ctrl+shift+k");
         assert_eq!(loaded.remote_url, "http://127.0.0.1:8787");
         let _ = std::fs::remove_dir_all(&dir);
@@ -310,30 +258,6 @@ mod tests {
             std::fs::read_to_string(&bak).unwrap(),
             "dark_mode = [not valid toml"
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn migrate_legacy_config_rewrites_default_db_path() {
-        let dir = std::env::temp_dir().join(format!("kejian-ui-mig-{}", Uuid::new_v4().simple()));
-        let legacy_cfg = dir.join("sjgl/desktop.toml");
-        let new_cfg = dir.join("kejian/desktop.toml");
-        let legacy_db = dir.join("data/sjgl/sjgl.sqlite");
-        std::fs::create_dir_all(legacy_cfg.parent().unwrap()).unwrap();
-        let orig = UiSettings {
-            dark_mode: true,
-            database_path: legacy_db.display().to_string(),
-            remote_url: "https://sync.example".into(),
-            ..Default::default()
-        };
-        orig.save_to(&legacy_cfg).unwrap();
-
-        assert!(UiSettings::migrate_legacy_config_in(&legacy_cfg, &new_cfg, &legacy_db).unwrap());
-        let migrated = UiSettings::load_from(&new_cfg);
-        assert!(migrated.dark_mode);
-        assert_eq!(migrated.remote_url, "https://sync.example");
-        assert!(migrated.database_path.is_empty(), "应自动清空以切换到 kejian.sqlite");
-        assert!(!UiSettings::migrate_legacy_config_in(&legacy_cfg, &new_cfg, &legacy_db).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

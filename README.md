@@ -1,6 +1,6 @@
-# sjgl
+# 刻简
 
-**sjgl** 是一个使用 **Rust** 编写的原生全栈工作台（Edition 2024 · Rust `1.101.0` · 许可证：`AGPL-3.0-or-later`），围绕 **时间追踪** 为核心，融合 **自动项目排班**、**所见即所得笔记（DocxXML 无损存储）**、**离线优先双向增量同步**、**AI / MCP** 与 **两栏式跨平台界面**。
+**刻简**（`kejian`）是一个使用 **Rust** 编写的原生全栈工作台（Edition 2024 · Rust `1.101.0` · 许可证：`AGPL-3.0-or-later`），围绕 **时间追踪** 为核心，融合 **自动项目排班**、**所见即所得笔记（DocxXML 无损存储）**、**离线优先双向增量同步**、**AI / MCP** 与 **两栏式跨平台界面**。
 
 - 桌面端基于 **CPUI 0.4.3** 纯 CPU 原生渲染（零 WebKitGTK / GTK / soup 动态库依赖）
 - 服务端基于 **Axum 0.8 + SeaORM 1.1**（SQLite / PostgreSQL 可切换），内嵌零外部 CDN 的 **HTMX 离线 WebUI**
@@ -28,7 +28,7 @@
 - **Notion 风格块生态**：
   - 2–10 栏自由嵌套多栏布局（`Ctrl+Tab` / `Ctrl+Shift+Tab` 切换分栏，`Ctrl+Enter` / `Alt+Enter` 跳出容器块）
   - 内嵌数据库（Table / Kanban 双视图 + 实时公式引擎 `fdl_core::table::formula`）
-  - LaTeX 数学公式渲染、折叠列表、实时目录（`<sjgl-toc/>`）、倒计时卡片、页面图标与渐变封面
+  - LaTeX 数学公式渲染、折叠列表、实时目录（`<kejian-toc/>`）、倒计时卡片、页面图标与渐变封面
 - **D13 笔记内任务/工时锚点联动**：保存时自动提取 `- [ ]` / `- [x]` 任务行与 `- @time` 工时行（支持关闭单篇开关或 `#nolink` 跳过），行尾短锚点 `^t_<8hex>` / `^e_<8hex>` 在预览区自动隐藏并渲染为 `▶` 开表 / `✓` 完成 / 工时胶囊
 
 ### 4. 两栏式桌面端与离线 HTMX WebUI
@@ -142,7 +142,7 @@ unset RUSTUP_TOOLCHAIN && cargo run -p kejian-ui
 ### 2. 启动 Server（含离线 HTMX WebUI、同步、SSE 与 MCP）
 
 ```bash
-unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- serve --addr 127.0.0.1:8787 --db ./sjgl.db
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- serve --addr 127.0.0.1:8787 --db ./kejian.sqlite
 ```
 
 启动后在浏览器访问 `http://127.0.0.1:8787` 即可使用离线两栏 WebUI；桌面端进入「同步与冲突」页填入 Server URL 与 Bearer Token，点击 **绑定远端** 或 **立即同步** 即可开启双向增量同步。
@@ -151,23 +151,23 @@ unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- serve --addr 127.0.0.1:8787
 
 ```bash
 # 启动 MCP stdio 服务（stdout 保持纯净 JSON-RPC）
-unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- mcp-stdio --db ./sjgl.db --org <ORG_UUID> --user <USER_UUID>
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- mcp-stdio --db ./kejian.sqlite --org <ORG_UUID> --user <USER_UUID>
 
 # 手动增量同步（push / pull）
-unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- sync --db ./sjgl.db --org <ORG_UUID> \
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- sync --db ./kejian.sqlite --org <ORG_UUID> \
   --remote http://127.0.0.1:8787 --token <TOKEN> pull --limit 200
 
 # 导入（支持 --dry-run 预览；共 13 种格式）
-unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- import --db ./sjgl.db --org <ORG_UUID> \
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- import --db ./kejian.sqlite --org <ORG_UUID> \
   --user <USER_UUID> --kind pagico3 --path ./pagico.db --dry-run
 
 # 导出（solidtime-zip / csv / md-dir / proj）
-unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- export --db ./sjgl.db --org <ORG_UUID> \
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- export --db ./kejian.sqlite --org <ORG_UUID> \
   --format solidtime-zip --out ./export.zip
 
 # 自动排班求解（preview / apply）与数据库体检
-unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- sched --db ./sjgl.db --org <ORG_UUID> preview
-unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- db-check --db ./sjgl.db
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- sched --db ./kejian.sqlite --org <ORG_UUID> preview
+unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- db-check --db ./kejian.sqlite
 ```
 
 ### 4. 在 Linux 宿主交叉打包 macOS ARM64 `.dmg`
@@ -180,7 +180,7 @@ DMG_BIN=/path/to/dmg \
 bash scripts/package-macos-dmg.sh
 ```
 
-可选通过 `AUDIT_SCRIPT=/path/to/audit_binary.py` 开启 Mach-O 动态库与架构审计。输出产物位于 `dist/sjgl-0.1.0-arm64.dmg` 并附带 `.sha256` 校验文件。
+可选通过 `AUDIT_SCRIPT=/path/to/audit_binary.py` 开启 Mach-O 动态库与架构审计。输出产物位于 `dist/kejian-0.1.0-arm64.dmg` 并附带 `.sha256` 校验文件。
 
 ---
 

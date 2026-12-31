@@ -199,7 +199,7 @@ pub fn export_proj(req: &ScheduleRequest) -> String {
     }
 
     if !req.leaves.is_empty() || !req.fixed_events.is_empty() {
-        let _ = writeln!(out, "# 请假与固定日程由 sjgl Slot Packer 消费（DSL 无成员级日历表达）：");
+        let _ = writeln!(out, "# 请假与固定日程由 kejian Slot Packer 消费（DSL 无成员级日历表达）：");
         for lv in &req.leaves {
             let _ = writeln!(
                 out,

@@ -12,8 +12,10 @@
 //!   在 `paint()` 绘制时统一叠加 `(rect.x, rect.y)` 并严格裁剪到 `rect`。
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cpui::{
     Color, CursorIcon, Font, FontWeight, Frame, Key, KeyCode, LineCap, LineJoin, Rect, Response,
@@ -25,7 +27,13 @@ use kejian_notes::fdl_core::palette;
 use kejian_notes::database::{self, FieldType, Value as DbValue, ViewKind};
 use kejian_notes::image_store::storage_rel_from_url;
 use kejian_notes::rich_editor::{slash_items, Countdown};
-use kejian_notes::{render_latex_unicode, RichBlockKind, RichEditorSession, SlashCommand};
+use kejian_notes::{
+    code_lang_display_label, detect_code_lang, detect_diagram_kind, diagram_kind_label,
+    highlight_code_spans, is_auto_code_lang, is_explicit_plain_lang, rasterize_math_to_rgba,
+    render_latex_unicode, resolve_effective_code_lang, CodeHighlightSpan, DiagramKind,
+    RasterizedBitmap, RasterizedMathBitmap, RichBlockKind, RichEditorSession, SlashCommand,
+    CODE_LANG_OPTIONS,
+};
 
 /// `ui.custom_area` / `App::paint` 共享的富文本画布标签。
 pub const NOTE_CANVAS_TAG: u32 = 104;
@@ -37,6 +45,12 @@ const PAD_BOTTOM: f32 = 24.0;
 const INDENT_STEP: f32 = 22.0;
 const MIN_CANVAS_H: f32 = 500.0;
 const MAX_IMG_CACHE: usize = 32;
+const MAX_HIGHLIGHT_CACHE: usize = 256;
+const MAX_MATH_CACHE: usize = 256;
+const MAX_DIAGRAM_CACHE: usize = 64;
+const MAX_DIAGRAM_CACHE_BYTES: usize = 48 * 1024 * 1024;
+const MAX_DIAGRAM_LAST_READY: usize = 64;
+const DIAGRAM_EDIT_DEBOUNCE_MS: u64 = 300;
 const MAX_IMG_DEFAULT_HEIGHT: f32 = 360.0;
 const MAX_IMG_RESIZED_HEIGHT: f32 = 760.0;
 const MIN_IMG_WIDTH: f32 = 80.0;
@@ -96,6 +110,16 @@ pub enum CanvasAction {
     DocumentEdited,
 }
 
+/// 待后台渲染的图表/五线谱请求（由 `App::paint` 取出并投递至 worker 线程池）。
+pub struct DiagramRenderRequest {
+    pub key: u64,
+    pub kind: DiagramKind,
+    pub source: String,
+    pub dark: bool,
+    pub max_w: f32,
+    pub dpr: f32,
+}
+
 /// 富文本画布运行时状态。
 pub struct NoteCanvasState {
     pub session: RichEditorSession,
@@ -106,6 +130,8 @@ pub struct NoteCanvasState {
     loaded_source_fingerprint: (Option<kejian_core::Id>, u64),
     pub open_block_menu: Option<BlockId>,
     open_block_menu_pos: Option<(f32, f32)>,
+    open_lang_picker: Option<CodeLangPickerState>,
+    hovered_lang_picker_idx: Option<usize>,
     pub slash_selected_idx: usize,
     pub selected_image: Option<BlockId>,
 
@@ -134,6 +160,8 @@ pub struct NoteCanvasState {
     last_slash_vis_rows: usize,
     visible_viewport: (f32, f32),
     last_canvas_w: f32,
+    #[cfg(any(test, debug_assertions))]
+    last_screen_rect: Option<Rect>,
     selection_anchor_rect: Option<Rect>,
     hovered_block_menu_idx: Option<usize>,
     hovered_bubble_idx: Option<usize>,
@@ -156,6 +184,61 @@ pub struct NoteCanvasState {
     find_query: String,
     find_active_idx: usize,
     image_cache: ImageCache,
+    highlight_cache: HashMap<(BlockId, u64), Vec<CodeHighlightSpan>>,
+    math_cache: HashMap<u64, Result<RasterizedMathBitmap, String>>,
+    diagram_cache: HashMap<u64, DiagramCacheEntry>,
+    diagram_cache_bytes: usize,
+    diagram_last_ready: HashMap<BlockId, (Arc<RasterizedBitmap>, bool)>,
+    diagram_debounce: HashMap<BlockId, (u64, Instant)>,
+    active_diagram_keys: HashSet<u64>,
+    diagram_force_source: HashSet<BlockId>,
+    diagram_rev: u64,
+    pub sync_diagram_render: bool,
+    pending_diagram_requests: Vec<DiagramRenderRequest>,
+    pending_image_requests: Vec<String>,
+    editing_eq_preview: Option<(Pos, String)>,
+    last_dpr_tenths: u16,
+}
+
+enum DiagramCacheEntry {
+    Pending,
+    Ready(Arc<RasterizedBitmap>, bool),
+    Error(String),
+}
+
+#[derive(Clone)]
+struct InlineMathDraw {
+    cache_key: u64,
+    w: f32,
+    h: f32,
+    baseline_y: f32,
+}
+
+struct CodeLangPickerState {
+    block_id: BlockId,
+    anchor_x: f32,
+    anchor_top: f32,
+    anchor_bottom: f32,
+    query: String,
+    detected_lang: Option<String>,
+    selected_idx: usize,
+    scroll_top: usize,
+    wheel_accum: f32,
+    last_vis_rows: usize,
+    dragging_scrollbar: bool,
+}
+
+#[derive(Clone)]
+enum CodeHitAction {
+    OpenLangMenu(BlockId, f32, f32, f32),
+    CopyCode(String),
+    ToggleDiagramSource(BlockId, bool /* currently_editing */),
+    EnterDiagramEdit(BlockId),
+}
+
+struct CodeActionHit {
+    rect: Rect,
+    action: CodeHitAction,
 }
 
 struct WikiLinkHit {
@@ -275,8 +358,13 @@ struct ImageHit {
 struct LayoutKey {
     revision: u64,
     db_view_rev: u64,
+    diagram_rev: u64,
+    dpr_tenths: u16,
     width_px: i32,
     dark: bool,
+    eq_preview_hash: u64,
+    active_diagram_block: Option<BlockId>,
+    force_src_hash: u64,
     preedit: String,
     preedit_cursor: Option<(usize, usize)>,
 }
@@ -287,35 +375,103 @@ struct DecodedImage {
     rgba: Vec<u8>,
 }
 
+enum ImageCacheEntry {
+    Pending,
+    Ready(DecodedImage),
+    Missing,
+}
+
 #[derive(Default)]
 struct ImageCache {
-    entries: HashMap<String, Option<DecodedImage>>,
+    entries: HashMap<String, ImageCacheEntry>,
     order: VecDeque<String>,
 }
 
 impl ImageCache {
-    fn get_or_load(&mut self, url: &str) -> Option<(u32, u32)> {
-        if let Some(entry) = self.entries.get(url) {
-            return entry.as_ref().map(|img| (img.width, img.height));
+    fn touch(&mut self, url: &str) {
+        if self.order.back().map(String::as_str) != Some(url) {
+            if let Some(pos) = self.order.iter().position(|k| k == url) {
+                if let Some(key) = self.order.remove(pos) {
+                    self.order.push_back(key);
+                }
+            }
         }
-        let decoded = load_storage_image(url);
-        let dims = decoded.as_ref().map(|img| (img.width, img.height));
+    }
+
+    fn evict_if_needed(&mut self, incoming_key: &str) {
         while self.order.len() >= MAX_IMG_CACHE {
             if let Some(oldest) = self.order.pop_front() {
+                if oldest == incoming_key {
+                    self.order.push_back(oldest);
+                    break;
+                }
                 self.entries.remove(&oldest);
             }
         }
+    }
+
+    fn get_dims_or_queue(
+        &mut self,
+        url: &str,
+        sync_load: bool,
+        pending: &mut Vec<String>,
+    ) -> Option<(u32, u32)> {
+        if let Some(entry) = self.entries.get(url) {
+            let dims = match entry {
+                ImageCacheEntry::Ready(img) => Some((img.width, img.height)),
+                ImageCacheEntry::Pending | ImageCacheEntry::Missing => None,
+            };
+            self.touch(url);
+            return dims;
+        }
+        if sync_load {
+            let decoded = load_storage_image(url);
+            let dims = decoded.as_ref().map(|img| (img.width, img.height));
+            self.evict_if_needed(url);
+            self.order.push_back(url.to_string());
+            self.entries.insert(
+                url.to_string(),
+                match decoded {
+                    Some(img) => ImageCacheEntry::Ready(img),
+                    None => ImageCacheEntry::Missing,
+                },
+            );
+            return dims;
+        }
+        self.evict_if_needed(url);
         self.order.push_back(url.to_string());
-        self.entries.insert(url.to_string(), decoded);
-        dims
+        self.entries.insert(url.to_string(), ImageCacheEntry::Pending);
+        pending.push(url.to_string());
+        None
+    }
+
+    fn apply_decoded(&mut self, url: String, decoded: Option<(u32, u32, Vec<u8>)>) {
+        if !self.entries.contains_key(&url) {
+            self.evict_if_needed(&url);
+            self.order.push_back(url.clone());
+        } else {
+            self.touch(&url);
+        }
+        let entry = match decoded {
+            Some((width, height, rgba)) => ImageCacheEntry::Ready(DecodedImage {
+                width,
+                height,
+                rgba,
+            }),
+            None => ImageCacheEntry::Missing,
+        };
+        self.entries.insert(url, entry);
     }
 
     fn get_cached(&self, url: &str) -> Option<&DecodedImage> {
-        self.entries.get(url).and_then(Option::as_ref)
+        match self.entries.get(url) {
+            Some(ImageCacheEntry::Ready(img)) => Some(img),
+            _ => None,
+        }
     }
 
     fn clear_missing(&mut self) {
-        self.entries.retain(|_, v| v.is_some());
+        self.entries.retain(|_, v| !matches!(v, ImageCacheEntry::Missing));
         self.order.retain(|k| self.entries.contains_key(k));
     }
 
@@ -328,16 +484,22 @@ impl ImageCache {
 
     #[cfg(any(test, debug_assertions))]
     fn insert_rgba(&mut self, url: &str, width: u32, height: u32, rgba: Vec<u8>) {
+        self.evict_if_needed(url);
         self.order.push_back(url.to_string());
         self.entries.insert(
             url.to_string(),
-            Some(DecodedImage {
+            ImageCacheEntry::Ready(DecodedImage {
                 width,
                 height,
                 rgba,
             }),
         );
     }
+}
+
+/// 供后台 worker `spawn_blocking` 调用的图片解码函数（安全校验路径与像素上限）。
+pub(crate) fn decode_storage_image_raw(url: &str) -> Option<(u32, u32, Vec<u8>)> {
+    load_storage_image(url).map(|img| (img.width, img.height, img.rgba))
 }
 
 fn load_storage_image(url: &str) -> Option<DecodedImage> {
@@ -370,6 +532,8 @@ struct StyledSegment {
     font: Font,
     marks: Marks,
     code_pad: bool,
+    fg_override: Option<Color>,
+    inline_math: Option<InlineMathDraw>,
     /// `(block_byte_offset, local_x)` 递增序列，首项为 `(byte_start, x)`，末项为 `(byte_end, x + w)`。
     stops: Vec<(usize, f32)>,
 }
@@ -533,7 +697,26 @@ enum DrawDecor {
     },
     CodeCard {
         rect: Rect,
-        lang: String,
+        lang_label: String,
+        auto_detected: bool,
+        lang_rect: Rect,
+        copy_rect: Rect,
+        toggle_rect: Option<Rect>,
+        toggle_label: Option<&'static str>,
+    },
+    DiagramCard {
+        rect: Rect,
+        label: String,
+        cache_key: u64,
+        last_ready_block: Option<BlockId>,
+        is_pending: bool,
+        err_msg: Option<String>,
+        prefer_light_paper: bool,
+        lang_rect: Option<Rect>,
+        lang_badge: Option<String>,
+        copy_rect: Option<Rect>,
+        toggle_rect: Option<Rect>,
+        toggle_label: Option<&'static str>,
     },
     Divider {
         x: f32,
@@ -575,6 +758,9 @@ enum DrawDecor {
         rect: Rect,
         rendered: String,
         raw: String,
+        cache_key: Option<u64>,
+        bitmap_size: Option<(f32, f32)>,
+        err_msg: Option<String>,
     },
     InlineDbCard {
         rect: Rect,
@@ -610,6 +796,7 @@ impl DrawDecor {
             | DrawDecor::TimePill { rect, .. }
             | DrawDecor::CalloutCard { rect, .. }
             | DrawDecor::CodeCard { rect, .. }
+            | DrawDecor::DiagramCard { rect, .. }
             | DrawDecor::PlaceholderCard { rect, .. }
             | DrawDecor::FoldBadge { rect, .. }
             | DrawDecor::BlockBgTint { rect, .. }
@@ -663,6 +850,7 @@ struct VisualLayout {
     equations: Vec<EquationHit>,
     tocs: Vec<TocHit>,
     db_hits: Vec<DbWidgetHit>,
+    code_actions: Vec<CodeActionHit>,
     show_empty_placeholder: bool,
     placeholder_pos: (f32, f32),
 }
@@ -802,6 +990,21 @@ impl NoteCanvasState {
     /// 关窗退居托盘时释放全部可重建的渲染/解码/检索/候选缓存与瞬态交互状态，保留编辑会话与脏标记。
     pub fn release_render_caches(&mut self) {
         self.image_cache.clear_all();
+        self.highlight_cache.clear();
+        self.highlight_cache.shrink_to_fit();
+        self.math_cache.clear();
+        self.math_cache.shrink_to_fit();
+        self.diagram_cache.clear();
+        self.diagram_cache.shrink_to_fit();
+        self.diagram_cache_bytes = 0;
+        self.diagram_last_ready.clear();
+        self.diagram_last_ready.shrink_to_fit();
+        self.diagram_debounce.clear();
+        self.diagram_debounce.shrink_to_fit();
+        self.active_diagram_keys.clear();
+        self.active_diagram_keys.shrink_to_fit();
+        self.pending_diagram_requests.clear();
+        self.pending_image_requests.clear();
         self.layout_cache = None;
         self.layout_key = None;
         self.layout_dirty = true;
@@ -816,6 +1019,8 @@ impl NoteCanvasState {
         self.wikilink_candidates.shrink_to_fit();
         self.open_block_menu = None;
         self.open_block_menu_pos = None;
+        self.open_lang_picker = None;
+        self.hovered_lang_picker_idx = None;
         self.pointer_local = None;
         self.last_hover_ptr = None;
         self.hovered_block = None;
@@ -880,6 +1085,8 @@ impl NoteCanvasState {
             loaded_source_fingerprint: fp,
             open_block_menu: None,
             open_block_menu_pos: None,
+            open_lang_picker: None,
+            hovered_lang_picker_idx: None,
             slash_selected_idx: 0,
             selected_image: None,
             last_synced_md: body.to_string(),
@@ -907,6 +1114,8 @@ impl NoteCanvasState {
             last_slash_vis_rows: SLASH_MAX_VISIBLE,
             visible_viewport: (0.0, MIN_CANVAS_H),
             last_canvas_w: 720.0,
+            #[cfg(any(test, debug_assertions))]
+            last_screen_rect: None,
             selection_anchor_rect: None,
             hovered_block_menu_idx: None,
             hovered_bubble_idx: None,
@@ -929,6 +1138,166 @@ impl NoteCanvasState {
             find_query: String::new(),
             find_active_idx: 0,
             image_cache: ImageCache::default(),
+            highlight_cache: HashMap::new(),
+            math_cache: HashMap::new(),
+            diagram_cache: HashMap::new(),
+            diagram_cache_bytes: 0,
+            diagram_last_ready: HashMap::new(),
+            diagram_debounce: HashMap::new(),
+            active_diagram_keys: HashSet::new(),
+            diagram_force_source: HashSet::new(),
+            diagram_rev: 0,
+            sync_diagram_render: false,
+            pending_diagram_requests: Vec::new(),
+            pending_image_requests: Vec::new(),
+            editing_eq_preview: None,
+            last_dpr_tenths: 10,
+        }
+    }
+
+    /// 写入后台异步光栅化完成的图表/五线谱结果，丢弃已不再活跃的中间态并按条目+字节上限淘汰旧缓存。
+    pub fn apply_diagram_render(
+        &mut self,
+        key: u64,
+        result: Result<(RasterizedBitmap, bool), String>,
+    ) {
+        if !self.active_diagram_keys.is_empty()
+            && !self.active_diagram_keys.contains(&key)
+            && !matches!(self.diagram_cache.get(&key), Some(DiagramCacheEntry::Pending))
+        {
+            return;
+        }
+        // 若 key 虽曾派发但已不在当前文档活跃图表集合中，且为正常结果，直接丢弃防中间态膨胀
+        if !self.active_diagram_keys.is_empty()
+            && !self.active_diagram_keys.contains(&key)
+            && result.is_ok()
+        {
+            if let Some(DiagramCacheEntry::Ready(old, _)) = self.diagram_cache.remove(&key) {
+                self.diagram_cache_bytes = self.diagram_cache_bytes.saturating_sub(old.rgba.len());
+            } else {
+                self.diagram_cache.remove(&key);
+            }
+            return;
+        }
+        if let Some(DiagramCacheEntry::Ready(old, _)) = self.diagram_cache.remove(&key) {
+            self.diagram_cache_bytes = self.diagram_cache_bytes.saturating_sub(old.rgba.len());
+        }
+        let incoming_bytes = match &result {
+            Ok((bmp, _)) => bmp.rgba.len(),
+            Err(_) => 0,
+        };
+        if self.diagram_cache.len() >= MAX_DIAGRAM_CACHE
+            || self.diagram_cache_bytes.saturating_add(incoming_bytes) > MAX_DIAGRAM_CACHE_BYTES
+        {
+            let stale: Vec<u64> = self
+                .diagram_cache
+                .keys()
+                .copied()
+                .filter(|k| !self.active_diagram_keys.contains(k) && *k != key)
+                .collect();
+            for sk in stale {
+                if let Some(DiagramCacheEntry::Ready(old, _)) = self.diagram_cache.remove(&sk) {
+                    self.diagram_cache_bytes =
+                        self.diagram_cache_bytes.saturating_sub(old.rgba.len());
+                } else {
+                    self.diagram_cache.remove(&sk);
+                }
+            }
+            if self.diagram_cache.len() >= MAX_DIAGRAM_CACHE
+                || self.diagram_cache_bytes.saturating_add(incoming_bytes) > MAX_DIAGRAM_CACHE_BYTES
+            {
+                self.diagram_cache.clear();
+                self.diagram_cache_bytes = 0;
+            }
+        }
+        match result {
+            Ok((bmp, prefer_light)) => {
+                self.diagram_cache_bytes = self.diagram_cache_bytes.saturating_add(bmp.rgba.len());
+                self.diagram_cache
+                    .insert(key, DiagramCacheEntry::Ready(Arc::new(bmp), prefer_light));
+            }
+            Err(err) => {
+                self.diagram_cache
+                    .insert(key, DiagramCacheEntry::Error(err));
+            }
+        }
+        self.diagram_rev = self.diagram_rev.wrapping_add(1);
+        self.invalidate_layout();
+    }
+
+    /// 取出布局阶段收集到的待后台渲染图表请求（由 `App::paint` 立即派发）。
+    pub fn take_pending_diagram_requests(&mut self) -> Vec<DiagramRenderRequest> {
+        std::mem::take(&mut self.pending_diagram_requests)
+    }
+
+    /// 取出布局阶段收集到的待后台解码图片 URL 列表（由 `App::paint` 立即派发）。
+    pub fn take_pending_image_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_image_requests)
+    }
+
+    /// 接收后台异步解码完成的图片位图并触发重绘。
+    pub fn apply_decoded_image(&mut self, url: String, decoded: Option<(u32, u32, Vec<u8>)>) {
+        self.image_cache.apply_decoded(url, decoded);
+        self.invalidate_layout();
+    }
+
+    /// 检查是否有已到期的图表编辑防抖项，若有则触发重新布局以派发渲染。
+    pub fn flush_mature_diagram_debounces(&mut self) -> bool {
+        let now = Instant::now();
+        let has_mature = self.diagram_debounce.values().any(|(_, due)| now >= *due);
+        if has_mature {
+            self.invalidate_layout();
+        }
+        has_mature
+    }
+
+    /// 返回距离最近一次未到期图表防抖触发的剩余时间（供 `ui.request_repaint_after` 定时唤醒）。
+    pub fn next_diagram_debounce_delay(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.diagram_debounce
+            .values()
+            .map(|(_, due)| due.saturating_duration_since(now))
+            .min()
+    }
+
+    /// 同步公式编辑条里的草稿源码，供画布实时真排版预览（传 `None` 清除）。
+    pub fn set_editing_equation_preview(&mut self, preview: Option<(Pos, String)>) {
+        if self.editing_eq_preview != preview {
+            self.editing_eq_preview = preview;
+            self.invalidate_layout();
+        }
+    }
+
+    fn eq_preview_hash(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        if let Some((pos, ref src)) = self.editing_eq_preview {
+            true.hash(&mut h);
+            pos.block.hash(&mut h);
+            pos.offset.hash(&mut h);
+            src.hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn force_src_hash(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        let mut ids: Vec<BlockId> = self.diagram_force_source.iter().copied().collect();
+        ids.sort_by_key(|id| id.0);
+        ids.hash(&mut h);
+        h.finish()
+    }
+
+    fn active_diagram_block(&self) -> Option<BlockId> {
+        let bid = self.session.current_block_id();
+        let blk = self.session.core().block(bid)?;
+        if let BlockKind::Code { lang, .. } = &blk.kind
+            && detect_diagram_kind(lang).is_some()
+        {
+            Some(bid)
+        } else {
+            None
         }
     }
 
@@ -956,6 +1325,8 @@ impl NoteCanvasState {
         self.loaded_source_fingerprint = (note_id, Self::source_fingerprint(title, body, format));
         self.open_block_menu = None;
         self.open_block_menu_pos = None;
+        self.open_lang_picker = None;
+        self.hovered_lang_picker_idx = None;
         self.slash_selected_idx = 0;
         self.selected_image = None;
         self.hovered_image = None;
@@ -974,10 +1345,18 @@ impl NoteCanvasState {
         self.wikilink_wheel_accum = 0.0;
         self.wikilink_dismissed_at = None;
         self.consumed_wheel = false;
+        self.editing_eq_preview = None;
         if switched_note {
             self.db_active_view.clear();
             self.db_parse_cache.clear();
             self.db_view_rev = self.db_view_rev.wrapping_add(1);
+            self.diagram_last_ready.clear();
+            self.diagram_debounce.clear();
+            self.active_diagram_keys.clear();
+            self.diagram_force_source.clear();
+            self.highlight_cache.clear();
+            self.pending_diagram_requests.clear();
+            self.pending_image_requests.clear();
         }
         self.hovered_widget_key = 0;
         self.find_matches_cache.0 = u64::MAX;
@@ -1035,6 +1414,7 @@ impl NoteCanvasState {
         self.hovered_block.hash(&mut h);
         self.hovered_image.hash(&mut h);
         self.hovered_block_menu_idx.hash(&mut h);
+        self.hovered_lang_picker_idx.hash(&mut h);
         self.hovered_bubble_idx.hash(&mut h);
         self.hovered_img_bar_idx.hash(&mut h);
         self.hovered_widget_key.hash(&mut h);
@@ -1042,6 +1422,18 @@ impl NoteCanvasState {
         self.open_block_menu_pos
             .map(|(x, y)| (x.round() as i32, y.round() as i32))
             .hash(&mut h);
+        if let Some(lp) = &self.open_lang_picker {
+            true.hash(&mut h);
+            lp.block_id.hash(&mut h);
+            (lp.anchor_x.round() as i32).hash(&mut h);
+            (lp.anchor_top.round() as i32).hash(&mut h);
+            (lp.anchor_bottom.round() as i32).hash(&mut h);
+            lp.query.hash(&mut h);
+            lp.selected_idx.hash(&mut h);
+            lp.scroll_top.hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
         self.selected_image.hash(&mut h);
         self.slash_selected_idx.hash(&mut h);
         self.slash_scroll_top.hash(&mut h);
@@ -1054,6 +1446,11 @@ impl NoteCanvasState {
         self.preedit.hash(&mut h);
         self.preedit_cursor.hash(&mut h);
         self.db_view_rev.hash(&mut h);
+        self.diagram_rev.hash(&mut h);
+        self.last_dpr_tenths.hash(&mut h);
+        self.eq_preview_hash().hash(&mut h);
+        self.active_diagram_block().hash(&mut h);
+        self.force_src_hash().hash(&mut h);
         self.layout_dirty.hash(&mut h);
         self.dragging_block.is_some().hash(&mut h);
         self.resizing_image.is_some().hash(&mut h);
@@ -1149,6 +1546,9 @@ impl NoteCanvasState {
             self.open_block_menu_pos = None;
             self.invalidate_layout();
         }
+        if self.open_lang_picker.take().is_some() {
+            self.hovered_lang_picker_idx = None;
+        }
         if let Some((bid, slash_at, _)) = self.session.slash_query() {
             self.slash_dismissed_at = Some((bid, slash_at));
         }
@@ -1163,7 +1563,8 @@ impl NoteCanvasState {
     }
 
     pub fn has_active_popover(&self) -> bool {
-        self.open_block_menu.is_some()
+        self.open_lang_picker.is_some()
+            || self.open_block_menu.is_some()
             || self.slash_menu_visible()
             || self.wikilink_menu_visible()
             || self.selected_image.is_some()
@@ -1198,6 +1599,42 @@ impl NoteCanvasState {
 
     /// 聚焦指定块（若所在标题折叠则自动展开）并返回画布局部 Y 偏移供滚动定位。
     pub fn focus_block_y(&mut self, block_id: BlockId) -> Option<f32> {
+        self.unfold_ancestors_of(block_id);
+        self.session.set_caret(Pos::new(block_id, 0));
+        self.focused = true;
+        self.layout_cache
+            .as_ref()?
+            .blocks
+            .iter()
+            .find(|b| b.block_id == block_id)
+            .map(|b| b.y)
+    }
+
+    /// 精确聚焦指定块内 `byte_offset` 所在行（用于文内查找在长代码块/长段落中精准滚屏并落位光标）。
+    pub fn focus_match_y(&mut self, block_id: BlockId, byte_offset: usize) -> Option<f32> {
+        self.unfold_ancestors_of(block_id);
+        let max_len = self.session.core().len_of(block_id);
+        let mut off = byte_offset.min(max_len);
+        if let Some(b) = self.session.core().block(block_id) {
+            while off > 0 && !b.text.text.is_char_boundary(off) {
+                off -= 1;
+            }
+        }
+        let pos = Pos::new(block_id, off);
+        self.session.set_caret(pos);
+        self.focused = true;
+        let layout = self.layout_cache.as_ref()?;
+        if let Some(li) = layout.line_index_for_pos(pos) {
+            return Some(layout.lines[li].y);
+        }
+        layout
+            .blocks
+            .iter()
+            .find(|b| b.block_id == block_id)
+            .map(|b| b.y)
+    }
+
+    fn unfold_ancestors_of(&mut self, block_id: BlockId) {
         let doc_blocks = self.session.doc().blocks.clone();
         let mut to_unfold = Vec::new();
         let mut folded_level: Option<u8> = None;
@@ -1228,14 +1665,6 @@ impl NoteCanvasState {
             self.session.toggle_fold(fid);
             self.invalidate_layout();
         }
-        self.session.set_caret(Pos::new(block_id, 0));
-        self.focused = true;
-        self.layout_cache
-            .as_ref()?
-            .blocks
-            .iter()
-            .find(|b| b.block_id == block_id)
-            .map(|b| b.y)
     }
 
     pub fn selected_image_rect(&self) -> Option<Rect> {
@@ -1318,6 +1747,71 @@ impl NoteCanvasState {
             .map(|b| b.rect)
     }
 
+    #[cfg(any(test, debug_assertions))]
+    pub fn code_lang_badge_rect(&self, block_id: BlockId) -> Option<Rect> {
+        self.layout_cache.as_ref()?.code_actions.iter().find_map(|c| match c.action {
+            CodeHitAction::OpenLangMenu(bid, _, _, _) if bid == block_id => Some(c.rect),
+            _ => None,
+        })
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn lang_picker_visible(&self) -> bool {
+        self.open_lang_picker.is_some()
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn lang_picker_query(&self) -> Option<&str> {
+        self.open_lang_picker.as_ref().map(|p| p.query.as_str())
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn equation_hit_rect(&self, pos: Pos) -> Option<Rect> {
+        self.layout_cache
+            .as_ref()?
+            .equations
+            .iter()
+            .find(|e| e.pos == pos)
+            .map(|e| e.rect)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn last_screen_rect(&self) -> Option<Rect> {
+        self.last_screen_rect
+    }
+
+    fn detect_lang_for_block(&self, bid: BlockId) -> Option<String> {
+        self.session.core().block(bid).and_then(|b| match &b.kind {
+            BlockKind::Code { .. } => detect_code_lang(&b.text.text).map(str::to_string),
+            _ => None,
+        })
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn open_lang_picker_for_block(&mut self, block_id: BlockId) -> bool {
+        let Some(r) = self.code_lang_badge_rect(block_id) else {
+            return false;
+        };
+        let detected_lang = self.detect_lang_for_block(block_id);
+        self.open_block_menu = None;
+        self.open_block_menu_pos = None;
+        self.open_lang_picker = Some(CodeLangPickerState {
+            block_id,
+            anchor_x: r.x,
+            anchor_top: r.y,
+            anchor_bottom: r.bottom(),
+            query: String::new(),
+            detected_lang,
+            selected_idx: 0,
+            scroll_top: 0,
+            wheel_accum: 0.0,
+            last_vis_rows: LANG_PICKER_MAX_VISIBLE,
+            dragging_scrollbar: false,
+        });
+        self.hovered_lang_picker_idx = None;
+        true
+    }
+
     pub fn insert_uploaded_image(&mut self, url: &str, caption: Option<&str>) {
         self.session.insert_image(url, caption);
         self.dirty = true;
@@ -1334,6 +1828,10 @@ impl NoteCanvasState {
         self.focused = resp.focused();
 
         let rect = resp.rect();
+        #[cfg(any(test, debug_assertions))]
+        {
+            self.last_screen_rect = Some(rect);
+        }
         if rect.w > 1.0 {
             self.last_canvas_w = rect.w;
         }
@@ -1352,6 +1850,8 @@ impl NoteCanvasState {
         let mut hover_interactive = false;
         let mut hover_cursor: Option<CursorIcon> = None;
         self.hovered_block_menu_idx = None;
+        self.hovered_block_menu_idx = None;
+        self.hovered_lang_picker_idx = None;
         self.hovered_bubble_idx = None;
         self.hovered_img_bar_idx = None;
         self.hovered_image = None;
@@ -1366,7 +1866,41 @@ impl NoteCanvasState {
             && let Some((px, py)) = local_ptr
         {
             let mut over_overlay = false;
-            if let Some(slash) = self.compute_slash_overlay(self.last_canvas_w) {
+            if let Some(lp) = self.compute_lang_picker_overlay(self.last_canvas_w) {
+                if let Some(picker) = self.open_lang_picker.as_mut() {
+                    picker.last_vis_rows = lp.vis_rows.max(1);
+                }
+                if lp.card.contains(px, py) {
+                    over_overlay = true;
+                    hover_interactive = true;
+                    if scroll_dy.abs() > 0.01 {
+                        self.consumed_wheel = true;
+                        if lp.total_count > lp.vis_rows
+                            && let Some(picker) = self.open_lang_picker.as_mut()
+                        {
+                            picker.wheel_accum += scroll_dy;
+                            let max_top = lp.total_count.saturating_sub(lp.vis_rows);
+                            while picker.wheel_accum >= LANG_PICKER_ROW_H {
+                                picker.scroll_top = (picker.scroll_top + 1).min(max_top);
+                                picker.wheel_accum -= LANG_PICKER_ROW_H;
+                            }
+                            while picker.wheel_accum <= -LANG_PICKER_ROW_H {
+                                picker.scroll_top = picker.scroll_top.saturating_sub(1);
+                                picker.wheel_accum += LANG_PICKER_ROW_H;
+                            }
+                        }
+                    }
+                    if let Some(item) = lp.items.iter().find(|it| it.rect.contains(px, py)) {
+                        self.hovered_lang_picker_idx = Some(item.abs_idx);
+                        if pointer_moved
+                            && let Some(picker) = self.open_lang_picker.as_mut()
+                        {
+                            picker.selected_idx = item.abs_idx;
+                        }
+                        next_widget_key = 0x70_0000 + item.abs_idx as u64;
+                    }
+                }
+            } else if let Some(slash) = self.compute_slash_overlay(self.last_canvas_w) {
                 self.last_slash_vis_rows = slash.vis_rows.max(1);
                 if slash.card.contains(px, py) {
                     over_overlay = true;
@@ -1494,12 +2028,18 @@ impl NoteCanvasState {
                         .equations
                         .iter()
                         .position(|eq| eq.rect.contains(px, py));
+                    let code_hov = layout
+                        .code_actions
+                        .iter()
+                        .position(|ca| ca.rect.contains(px, py));
                     if let Some(i) = db_hov {
                         next_widget_key = 0x30_0000 + i as u64;
                     } else if let Some(i) = toc_hov {
                         next_widget_key = 0x40_0000 + i as u64;
                     } else if let Some(i) = eq_hov {
                         next_widget_key = 0x50_0000 + i as u64;
+                    } else if let Some(i) = code_hov {
+                        next_widget_key = 0x60_0000 + i as u64;
                     }
                     hover_interactive = layout.blocks.iter().any(|b| {
                         b.gutter_rect.contains(px, py)
@@ -1508,6 +2048,7 @@ impl NoteCanvasState {
                             || b.timer_rect.is_some_and(|r| r.contains(px, py))
                     }) || layout.wikilinks.iter().any(|w| w.rect.contains(px, py))
                         || eq_hov.is_some()
+                        || code_hov.is_some()
                         || toc_hov.is_some()
                         || db_hov.is_some()
                         || layout.decors.iter().any(|d| {
@@ -1526,6 +2067,10 @@ impl NoteCanvasState {
             self.hovered_block = None;
         }
         self.hovered_widget_key = next_widget_key;
+
+        if scroll_dy.abs() > 0.01 && !self.consumed_wheel {
+            self.pending_caret_scroll = false;
+        }
 
         // 1. 指针点击、拖拽选区与图片缩放手柄拖拽
         if resp.pressed() {
@@ -1554,6 +2099,18 @@ impl NoteCanvasState {
                     self.invalidate_layout();
                 }
                 self.resizing_image = Some(drag);
+            } else if self
+                .open_lang_picker
+                .as_ref()
+                .is_some_and(|p| p.dragging_scrollbar)
+                && let Some((_px, py)) = local_ptr
+                && let Some(lp) = self.compute_lang_picker_overlay(self.last_canvas_w)
+                && let Some(track) = lp.scrollbar_track
+                && let Some(picker) = self.open_lang_picker.as_mut()
+            {
+                let max_top = lp.total_count.saturating_sub(lp.vis_rows);
+                let t = ((py - track.y) / track.h.max(1.0)).clamp(0.0, 1.0);
+                picker.scroll_top = (t * max_top as f32).round() as usize;
             } else if self.dragging_slash_scrollbar
                 && let Some((_px, py)) = local_ptr
                 && let Some(slash) = self.compute_slash_overlay(self.last_canvas_w)
@@ -1629,6 +2186,9 @@ impl NoteCanvasState {
             self.pointer_down = false;
             self.dragging_selection = false;
             self.dragging_slash_scrollbar = false;
+            if let Some(picker) = self.open_lang_picker.as_mut() {
+                picker.dragging_scrollbar = false;
+            }
         }
 
         // 2. 双击选词
@@ -1680,34 +2240,56 @@ impl NoteCanvasState {
             })
         };
         if let Some((text, pasted, preedit, preedit_cursor)) = ime_snapshot {
-            if self.preedit != preedit || self.preedit_cursor != preedit_cursor {
-                self.preedit = preedit;
-                self.preedit_cursor = preedit_cursor;
-                self.invalidate_layout();
-            }
-            if pasted {
-                if let Some(img) = ui.clipboard_image()
-                    && img.png().len() <= MAX_CLIPBOARD_PNG_BYTES
+            if self.open_lang_picker.is_some() {
+                if !text.is_empty()
+                    && let Some(picker) = self.open_lang_picker.as_mut()
                 {
-                    actions.push(CanvasAction::PasteClipboardImage {
-                        png: img.into_png(),
-                    });
+                    let mut appended = false;
+                    for ch in text.chars() {
+                        if !ch.is_control() && picker.query.chars().count() < 32 {
+                            picker.query.push(ch);
+                            appended = true;
+                        }
+                        if pasted && ch == '\n' {
+                            break;
+                        }
+                    }
+                    if appended {
+                        picker.selected_idx = 0;
+                        picker.scroll_top = 0;
+                        picker.wheel_accum = 0.0;
+                    }
+                }
+            } else {
+                if self.preedit != preedit || self.preedit_cursor != preedit_cursor {
+                    self.preedit = preedit;
+                    self.preedit_cursor = preedit_cursor;
+                    self.invalidate_layout();
+                }
+                if pasted {
+                    if let Some(img) = ui.clipboard_image()
+                        && img.png().len() <= MAX_CLIPBOARD_PNG_BYTES
+                    {
+                        actions.push(CanvasAction::PasteClipboardImage {
+                            png: img.into_png(),
+                        });
+                    } else if !text.is_empty() {
+                        self.desired_x = None;
+                        self.session.paste_text(&text);
+                        self.dirty = true;
+                        self.slash_selected_idx = 0;
+                        actions.push(CanvasAction::DocumentEdited);
+                    }
                 } else if !text.is_empty() {
                     self.desired_x = None;
-                    self.session.paste_text(&text);
+                    self.session.insert_text(&text);
                     self.dirty = true;
                     self.slash_selected_idx = 0;
                     actions.push(CanvasAction::DocumentEdited);
                 }
-            } else if !text.is_empty() {
-                self.desired_x = None;
-                self.session.insert_text(&text);
-                self.dirty = true;
-                self.slash_selected_idx = 0;
-                actions.push(CanvasAction::DocumentEdited);
-            }
-            if let Some(caret) = self.caret_rect {
-                ui.set_ime_caret(resp, caret);
+                if let Some(caret) = self.caret_rect {
+                    ui.set_ime_caret(resp, caret);
+                }
             }
         } else if !self.preedit.is_empty() || self.preedit_cursor.is_some() {
             self.preedit.clear();
@@ -1718,6 +2300,7 @@ impl NoteCanvasState {
         // 5. 键盘快捷键与编辑命令（仅聚焦时处理）
         let prev_head = self.session.core().sel.head;
         let prev_rev = self.session.revision();
+        let lang_picker_was_open = self.open_lang_picker.is_some();
         if resp.focused() {
             self.handle_keyboard(ui, resp, &mut actions);
         }
@@ -1794,6 +2377,7 @@ impl NoteCanvasState {
         }
 
         if resp.focused()
+            && !lang_picker_was_open
             && (self.session.core().sel.head != prev_head || self.session.revision() != prev_rev)
         {
             self.pending_caret_scroll = true;
@@ -1837,7 +2421,48 @@ impl NoteCanvasState {
     }
 
     fn handle_pointer_press(&mut self, px: f32, py: f32, actions: &mut Vec<CanvasAction>) {
-        // 0. 浮层命中优先：斜杠下拉菜单 -> 块操作菜单 -> 选区格式气泡
+        // 0. 浮层命中优先：代码语言下拉框 -> 斜杠下拉菜单 -> 块操作菜单 -> 选区格式气泡
+        if let Some(lp) = self.compute_lang_picker_overlay(self.last_canvas_w) {
+            if let Some(track) = lp.scrollbar_track
+                && track.contains(px, py)
+            {
+                let max_top = lp.total_count.saturating_sub(lp.vis_rows);
+                let t = ((py - track.y) / track.h.max(1.0)).clamp(0.0, 1.0);
+                if let Some(picker) = self.open_lang_picker.as_mut() {
+                    picker.scroll_top = (t * max_top as f32).round() as usize;
+                    picker.dragging_scrollbar = true;
+                }
+                return;
+            }
+            if let Some(item) = lp.items.iter().find(|it| it.rect.contains(px, py)) {
+                let tok = item.token.clone();
+                let bid = lp.block_id;
+                if self.session.set_code_lang(bid, &tok) {
+                    self.dirty = true;
+                    self.invalidate_layout();
+                    actions.push(CanvasAction::DocumentEdited);
+                }
+                self.open_lang_picker = None;
+                self.hovered_lang_picker_idx = None;
+                return;
+            }
+            if lp.card.contains(px, py) {
+                return;
+            }
+            let prev_bid = lp.block_id;
+            self.open_lang_picker = None;
+            self.hovered_lang_picker_idx = None;
+            let hit_same_badge = self.layout_cache.as_ref().is_some_and(|l| {
+                l.code_actions.iter().any(|c| {
+                    c.rect.contains(px, py)
+                        && matches!(c.action, CodeHitAction::OpenLangMenu(b, _, _, _) if b == prev_bid)
+                })
+            });
+            if hit_same_badge {
+                return;
+            }
+        }
+
         if let Some(slash) = self.compute_slash_overlay(self.last_canvas_w) {
             if let Some(track) = slash.scrollbar_track
                 && track.contains(px, py)
@@ -1926,6 +2551,35 @@ impl NoteCanvasState {
                     }
                     BlockMenuAction::SetCodeLang(bid, lang) => {
                         self.session.set_code_lang(bid, lang)
+                    }
+                    BlockMenuAction::OpenLangPicker(bid) => {
+                        let (ax, atop, abot) = self
+                            .layout_cache
+                            .as_ref()
+                            .and_then(|l| {
+                                l.code_actions.iter().find_map(|c| match c.action {
+                                    CodeHitAction::OpenLangMenu(b, x, top, bot) if b == bid => {
+                                        Some((x, top, bot))
+                                    }
+                                    _ => None,
+                                })
+                            })
+                            .unwrap_or((px, py, py + 18.0));
+                        let detected_lang = self.detect_lang_for_block(bid);
+                        self.open_lang_picker = Some(CodeLangPickerState {
+                            block_id: bid,
+                            anchor_x: ax,
+                            anchor_top: atop,
+                            anchor_bottom: abot,
+                            query: String::new(),
+                            detected_lang,
+                            selected_idx: 0,
+                            scroll_top: 0,
+                            wheel_accum: 0.0,
+                            last_vis_rows: LANG_PICKER_MAX_VISIBLE,
+                            dragging_scrollbar: false,
+                        });
+                        false
                     }
                     BlockMenuAction::SetCallout(bid, ty) => {
                         self.session.set_callout_type(bid, ty)
@@ -2054,6 +2708,7 @@ impl NoteCanvasState {
             })
         {
             self.open_block_menu = None;
+            self.pending_caret_scroll = false;
             self.selected_image = Some(img.block_id);
             if img.corner_handle.contains(px, py) {
                 self.resizing_image = Some(ImageResizeDrag {
@@ -2121,6 +2776,7 @@ impl NoteCanvasState {
             .map(|h| (h.block_id, h.action.clone()))
         {
             self.open_block_menu = None;
+            self.pending_caret_scroll = false;
             let (bid, act) = db_hit;
             match act {
                 DbAction::SwitchView(v_idx) => {
@@ -2191,6 +2847,87 @@ impl NoteCanvasState {
             return;
         }
 
+        if let Some(code_act) = self
+            .layout_cache
+            .as_ref()
+            .and_then(|l| l.code_actions.iter().rev().find(|c| c.rect.contains(px, py)))
+            .map(|c| c.action.clone())
+        {
+            self.pending_caret_scroll = false;
+            match code_act {
+                CodeHitAction::OpenLangMenu(bid, ax, atop, abot) => {
+                    if !self.read_only {
+                        self.open_block_menu = None;
+                        self.open_block_menu_pos = None;
+                        let toggle_off = self
+                            .open_lang_picker
+                            .as_ref()
+                            .is_some_and(|p| p.block_id == bid);
+                        if toggle_off {
+                            self.open_lang_picker = None;
+                            self.hovered_lang_picker_idx = None;
+                        } else {
+                            let detected_lang = self.detect_lang_for_block(bid);
+                            self.open_lang_picker = Some(CodeLangPickerState {
+                                block_id: bid,
+                                anchor_x: ax,
+                                anchor_top: atop,
+                                anchor_bottom: abot,
+                                query: String::new(),
+                                detected_lang,
+                                selected_idx: 0,
+                                scroll_top: 0,
+                                wheel_accum: 0.0,
+                                last_vis_rows: LANG_PICKER_MAX_VISIBLE,
+                                dragging_scrollbar: false,
+                            });
+                            self.hovered_lang_picker_idx = None;
+                        }
+                    }
+                }
+                CodeHitAction::CopyCode(text) => {
+                    self.open_block_menu = None;
+                    actions.push(CanvasAction::CopyText { text });
+                }
+                CodeHitAction::EnterDiagramEdit(bid) => {
+                    if !self.read_only {
+                        self.open_block_menu = None;
+                        self.diagram_force_source.insert(bid);
+                        let end = self.session.core().len_of(bid);
+                        self.session.set_caret(Pos::new(bid, end));
+                        self.invalidate_layout();
+                    }
+                }
+                CodeHitAction::ToggleDiagramSource(bid, currently_editing) => {
+                    self.open_block_menu = None;
+                    if currently_editing {
+                        self.diagram_force_source.remove(&bid);
+                        // 将光标移出当前图表块，回到纯预览态（思源风格）
+                        if self.session.current_block_id() == bid {
+                            let target = self
+                                .session
+                                .doc()
+                                .blocks
+                                .iter()
+                                .position(|b| b.id == bid)
+                                .and_then(|idx| self.session.doc().blocks.get(idx + 1).map(|b| b.id));
+                            if let Some(next_id) = target {
+                                self.session.set_caret(Pos::new(next_id, 0));
+                            } else {
+                                self.session.ensure_trailing_paragraph_and_focus();
+                            }
+                        }
+                    } else if !self.read_only {
+                        self.diagram_force_source.insert(bid);
+                        let end = self.session.core().len_of(bid);
+                        self.session.set_caret(Pos::new(bid, end));
+                    }
+                    self.invalidate_layout();
+                }
+            }
+            return;
+        }
+
         if let Some(toc_bid) = self
             .layout_cache
             .as_ref()
@@ -2210,6 +2947,10 @@ impl NoteCanvasState {
                 .map(|e| (e.pos, e.source.clone()))
         {
             self.open_block_menu = None;
+            let len = self.session.core().len_of(eq.0.block);
+            let after = (eq.0.offset + '\u{fffc}'.len_utf8()).min(len);
+            self.session.set_caret(Pos::new(eq.0.block, after));
+            self.pending_caret_scroll = false;
             actions.push(CanvasAction::EditEquation {
                 pos: eq.0,
                 source: eq.1,
@@ -2348,18 +3089,21 @@ impl NoteCanvasState {
         match hit {
             HitAction::Fold(block_id) => {
                 self.open_block_menu = None;
+                self.pending_caret_scroll = false;
                 if self.session.toggle_fold(block_id) {
                     self.invalidate_layout();
                 }
             }
             HitAction::WikiLink(title) => {
                 self.open_block_menu = None;
+                self.pending_caret_scroll = false;
                 actions.push(CanvasAction::OpenWikiLink { title });
             }
             HitAction::Gutter(block_id) => {
                 if self.read_only {
                     return;
                 }
+                self.pending_caret_scroll = false;
                 let is_empty = self
                     .layout_cache
                     .as_ref()
@@ -2395,6 +3139,7 @@ impl NoteCanvasState {
                     return;
                 }
                 self.open_block_menu = None;
+                self.pending_caret_scroll = false;
                 self.session.toggle_todo(block_id);
                 self.dirty = true;
                 actions.push(CanvasAction::ToggleTodoChanged);
@@ -2402,6 +3147,7 @@ impl NoteCanvasState {
             }
             HitAction::Timer { title, anchor_id } => {
                 self.open_block_menu = None;
+                self.pending_caret_scroll = false;
                 actions.push(CanvasAction::StartTaskTimer { title, anchor_id });
             }
             HitAction::Caret(pos) => {
@@ -2425,6 +3171,122 @@ impl NoteCanvasState {
         let shift_held = ui.input().shift;
         let command_held = ui.input().command;
         let alt_held = shortcuts.iter().any(|s| s.mods.alt);
+
+        if self.open_lang_picker.is_some() {
+            if ui.key_pressed_on(resp, Key::Escape) {
+                ui.take_key(Key::Escape);
+                self.open_lang_picker = None;
+                self.hovered_lang_picker_idx = None;
+                return;
+            }
+            let (bid, query_snapshot, detected_cached) = match self.open_lang_picker.as_ref() {
+                Some(p) => (p.block_id, p.query.clone(), p.detected_lang.clone()),
+                None => return,
+            };
+            let items =
+                self.filtered_code_lang_items(bid, &query_snapshot, detected_cached.as_deref());
+            if ui.key_pressed_on(resp, Key::Backspace) {
+                if let Some(p) = self.open_lang_picker.as_mut() {
+                    if command_held {
+                        p.query.clear();
+                    } else {
+                        p.query.pop();
+                    }
+                    p.selected_idx = 0;
+                    p.scroll_top = 0;
+                    p.wheel_accum = 0.0;
+                }
+                return;
+            }
+            let ctrl_n = has_shortcut(&shortcuts, Shortcut::new('n').ctrl());
+            let ctrl_p = has_shortcut(&shortcuts, Shortcut::new('p').ctrl());
+            if !items.is_empty() {
+                if ui.key_pressed_on(resp, Key::Up) || ctrl_p {
+                    if let Some(p) = self.open_lang_picker.as_mut() {
+                        p.selected_idx = if p.selected_idx == 0 {
+                            items.len() - 1
+                        } else {
+                            p.selected_idx - 1
+                        };
+                        let vis = items.len().clamp(1, p.last_vis_rows.clamp(1, LANG_PICKER_MAX_VISIBLE));
+                        if p.selected_idx < p.scroll_top {
+                            p.scroll_top = p.selected_idx;
+                        } else if p.selected_idx >= p.scroll_top + vis {
+                            p.scroll_top = p.selected_idx + 1 - vis;
+                        }
+                    }
+                    return;
+                }
+                if ui.key_pressed_on(resp, Key::Down) || ctrl_n {
+                    if let Some(p) = self.open_lang_picker.as_mut() {
+                        p.selected_idx = (p.selected_idx + 1) % items.len();
+                        let vis = items.len().clamp(1, p.last_vis_rows.clamp(1, LANG_PICKER_MAX_VISIBLE));
+                        if p.selected_idx < p.scroll_top {
+                            p.scroll_top = p.selected_idx;
+                        } else if p.selected_idx >= p.scroll_top + vis {
+                            p.scroll_top = p.selected_idx + 1 - vis;
+                        }
+                    }
+                    return;
+                }
+                if ui.key_pressed_on(resp, Key::PageDown) {
+                    ui.take_key(Key::PageDown);
+                    if let Some(p) = self.open_lang_picker.as_mut() {
+                        let vis = p.last_vis_rows.clamp(1, LANG_PICKER_MAX_VISIBLE);
+                        p.selected_idx = (p.selected_idx + vis).min(items.len() - 1);
+                        let max_top = items.len().saturating_sub(vis);
+                        p.scroll_top = p.selected_idx.saturating_sub(vis - 1).min(max_top);
+                    }
+                    return;
+                }
+                if ui.key_pressed_on(resp, Key::PageUp) {
+                    ui.take_key(Key::PageUp);
+                    if let Some(p) = self.open_lang_picker.as_mut() {
+                        let vis = p.last_vis_rows.clamp(1, LANG_PICKER_MAX_VISIBLE);
+                        p.selected_idx = p.selected_idx.saturating_sub(vis);
+                        p.scroll_top = p.scroll_top.min(p.selected_idx);
+                    }
+                    return;
+                }
+                if ui.key_pressed_on(resp, Key::Home) {
+                    if let Some(p) = self.open_lang_picker.as_mut() {
+                        p.selected_idx = 0;
+                        p.scroll_top = 0;
+                    }
+                    return;
+                }
+                if ui.key_pressed_on(resp, Key::End) {
+                    if let Some(p) = self.open_lang_picker.as_mut() {
+                        let vis = p.last_vis_rows.clamp(1, LANG_PICKER_MAX_VISIBLE);
+                        p.selected_idx = items.len() - 1;
+                        p.scroll_top = items.len().saturating_sub(vis);
+                    }
+                    return;
+                }
+                if ui.key_pressed_on(resp, Key::Enter) || ui.key_pressed_on(resp, Key::Tab) {
+                    if ui.key_pressed_on(resp, Key::Enter) {
+                        ui.take_key(Key::Enter);
+                    }
+                    if ui.key_pressed_on(resp, Key::Tab) {
+                        ui.take_key(Key::Tab);
+                    }
+                    let idx = self
+                        .open_lang_picker
+                        .as_ref()
+                        .map_or(0, |p| p.selected_idx.min(items.len() - 1));
+                    let tok = items[idx].token.clone();
+                    if self.session.set_code_lang(bid, &tok) {
+                        self.dirty = true;
+                        self.invalidate_layout();
+                        actions.push(CanvasAction::DocumentEdited);
+                    }
+                    self.open_lang_picker = None;
+                    self.hovered_lang_picker_idx = None;
+                    return;
+                }
+            }
+            return;
+        }
 
         let alt_up = has_shortcut(&shortcuts, Shortcut::new(Key::Up).alt());
         let alt_down = has_shortcut(&shortcuts, Shortcut::new(Key::Down).alt());
@@ -2549,6 +3411,9 @@ impl NoteCanvasState {
                     self.sync_slash_scroll(items.len());
                     consumed_up = true;
                 } else if ui.key_pressed_on(resp, Key::Enter) || ui.key_pressed_on(resp, Key::Tab) {
+                    if ui.key_pressed_on(resp, Key::Enter) {
+                        ui.take_key(Key::Enter);
+                    }
                     if ui.key_pressed_on(resp, Key::Tab) {
                         ui.take_key(Key::Tab);
                         consumed_tab = true;
@@ -2633,6 +3498,9 @@ impl NoteCanvasState {
                     self.sync_wikilink_scroll(items.len());
                     consumed_up = true;
                 } else if ui.key_pressed_on(resp, Key::Enter) || ui.key_pressed_on(resp, Key::Tab) {
+                    if ui.key_pressed_on(resp, Key::Enter) {
+                        ui.take_key(Key::Enter);
+                    }
                     if ui.key_pressed_on(resp, Key::Tab) {
                         ui.take_key(Key::Tab);
                         consumed_tab = true;
@@ -2900,10 +3768,42 @@ impl NoteCanvasState {
                 self.invalidate_layout();
                 actions.push(CanvasAction::DocumentEdited);
             } else {
+                let prev_bid = self.session.current_block_id();
+                let was_empty_display_eq = self.session.core().block(prev_bid).is_some_and(|b| {
+                    b.kind == BlockKind::Text
+                        && b.align == Align::Center
+                        && b.text.text == "\u{fffc}"
+                        && b.text.runs.len() == 1
+                        && b.text.runs[0]
+                            .marks
+                            .inline
+                            .as_ref()
+                            .and_then(Inline::equation)
+                            == Some("")
+                });
                 self.session.enter();
                 self.dirty = true;
                 self.desired_x = None;
                 actions.push(CanvasAction::DocumentEdited);
+                if !was_empty_display_eq
+                    && self.session.core().block(prev_bid).is_some_and(|b| {
+                        b.kind == BlockKind::Text
+                            && b.align == Align::Center
+                            && b.text.text == "\u{fffc}"
+                            && b.text.runs.len() == 1
+                            && b.text.runs[0]
+                                .marks
+                                .inline
+                                .as_ref()
+                                .and_then(Inline::equation)
+                                == Some("")
+                    })
+                {
+                    actions.push(CanvasAction::EditEquation {
+                        pos: Pos::new(prev_bid, 0),
+                        source: String::new(),
+                    });
+                }
             }
         }
         if ui.key_pressed_on(resp, Key::Backspace) {
@@ -3140,12 +4040,24 @@ impl NoteCanvasState {
             return;
         }
         self.last_canvas_w = rect.w;
+        let dpr = if frame.scale().is_finite() {
+            frame.scale().clamp(1.0, 3.0)
+        } else {
+            1.0
+        };
+        let dpr_tenths = (dpr * 10.0).round() as u16;
+        self.last_dpr_tenths = dpr_tenths;
 
         let key = LayoutKey {
             revision: self.session.revision(),
             db_view_rev: self.db_view_rev,
+            diagram_rev: self.diagram_rev,
+            dpr_tenths,
             width_px: rect.w.round() as i32,
             dark,
+            eq_preview_hash: self.eq_preview_hash(),
+            active_diagram_block: self.active_diagram_block(),
+            force_src_hash: self.force_src_hash(),
             preedit: self.preedit.clone(),
             preedit_cursor: self.preedit_cursor,
         };
@@ -3158,15 +4070,44 @@ impl NoteCanvasState {
                     image_cache,
                     db_active_view,
                     db_parse_cache,
+                    highlight_cache,
+                    math_cache,
+                    diagram_cache,
+                    diagram_cache_bytes,
+                    diagram_last_ready,
+                    diagram_debounce,
+                    active_diagram_keys,
+                    diagram_force_source,
+                    sync_diagram_render,
+                    pending_diagram_requests,
+                    pending_image_requests,
+                    editing_eq_preview,
+                    read_only,
                     ..
                 } = self;
+                active_diagram_keys.clear();
                 build_layout(
                     frame,
                     rect.w,
+                    dark,
+                    dpr,
+                    *read_only,
+                    *sync_diagram_render,
                     session,
                     image_cache,
                     db_active_view,
                     db_parse_cache,
+                    highlight_cache,
+                    math_cache,
+                    diagram_cache,
+                    diagram_cache_bytes,
+                    diagram_last_ready,
+                    diagram_debounce,
+                    active_diagram_keys,
+                    diagram_force_source,
+                    pending_diagram_requests,
+                    pending_image_requests,
+                    editing_eq_preview.as_ref(),
                 )
             };
             self.total_height = layout.total_height;
@@ -3195,12 +4136,12 @@ impl NoteCanvasState {
         };
         let has_vp = self.visible_viewport.1 > self.visible_viewport.0;
         let cull_top = if has_vp {
-            (self.visible_viewport.0 - 96.0).max(0.0)
+            (self.visible_viewport.0 - 240.0).max(0.0)
         } else {
             0.0
         };
         let cull_bot = if has_vp {
-            self.visible_viewport.1 + 96.0
+            self.visible_viewport.1 + 240.0
         } else {
             f32::INFINITY
         };
@@ -3333,6 +4274,9 @@ impl NoteCanvasState {
                         rect: er,
                         rendered,
                         raw,
+                        cache_key,
+                        bitmap_size,
+                        err_msg,
                     } => {
                         let r = Rect::new(ox + er.x, oy + er.y, er.w, er.h);
                         let bg = if dark {
@@ -3340,7 +4284,11 @@ impl NoteCanvasState {
                         } else {
                             Color::hex(0xF5F6FC)
                         };
-                        let stroke = Color::hex(0x6366F1).alpha(if dark { 0.40 } else { 0.25 });
+                        let stroke = if err_msg.is_some() {
+                            Color::hex(0xEF4444).alpha(0.55)
+                        } else {
+                            Color::hex(0x6366F1).alpha(if dark { 0.40 } else { 0.25 })
+                        };
                         frame.rounded(r, 8.0, bg);
                         frame.stroke_rounded(r, 8.0, StrokeStyle::new(1.0), stroke, rect);
                         frame.text_line(
@@ -3351,31 +4299,197 @@ impl NoteCanvasState {
                             Color::hex(0x6366F1),
                             rect,
                         );
-                        let eq_font = Font::ui(18.5).weight(FontWeight::MEDIUM);
-                        let eq_w = frame.measure_line(eq_font, rendered, TextDirection::Ltr);
-                        frame.text_line(
-                            eq_font,
-                            (r.x + ((r.w - eq_w) * 0.5).max(16.0), r.y + 42.0),
-                            rendered,
-                            TextDirection::Ltr,
-                            theme.foreground,
-                            rect,
-                        );
-                        let hint_font = Font::mono(10.5);
-                        let hint = if raw.chars().count() > 64 {
-                            format!("{}…  (点击编辑)", raw.chars().take(60).collect::<String>())
+                        if let Some(ck) = cache_key
+                            && let Some((bw, bh)) = bitmap_size
+                            && let Some(Ok(math_bmp)) = self.math_cache.get(ck)
+                        {
+                            let bmp = &math_bmp.bitmap;
+                            let bx = r.x + ((r.w - bw) * 0.5).max(12.0);
+                            let by = r.y + 22.0 + ((r.h - 42.0 - bh) * 0.5).max(0.0);
+                            frame.pixels_scaled(
+                                Rect::new(bx, by, *bw, *bh),
+                                bmp.width,
+                                bmp.height,
+                                &bmp.rgba,
+                                rect,
+                            );
                         } else {
-                            format!("{raw}  (点击编辑)")
+                            let eq_font = Font::ui(18.5).weight(FontWeight::MEDIUM);
+                            let eq_w = frame.measure_line(eq_font, rendered, TextDirection::Ltr);
+                            frame.text_line(
+                                eq_font,
+                                (r.x + ((r.w - eq_w) * 0.5).max(16.0), r.y + 44.0),
+                                rendered,
+                                TextDirection::Ltr,
+                                theme.foreground,
+                                rect,
+                            );
+                        }
+                        let hint_font = Font::mono(10.5);
+                        if let Some(err) = err_msg {
+                            let short_err = if err.chars().count() > 56 {
+                                format!("{}…", err.chars().take(54).collect::<String>())
+                            } else {
+                                err.clone()
+                            };
+                            let ew = frame.measure_line(hint_font, &short_err, TextDirection::Ltr);
+                            frame.text_line(
+                                hint_font,
+                                (r.x + ((r.w - ew) * 0.5).max(12.0), r.y + r.h - 9.0),
+                                &short_err,
+                                TextDirection::Ltr,
+                                Color::hex(0xEF4444),
+                                rect,
+                            );
+                        } else {
+                            let hint = if raw.chars().count() > 64 {
+                                format!("{}…  (点击编辑)", raw.chars().take(60).collect::<String>())
+                            } else {
+                                format!("{raw}  (点击编辑)")
+                            };
+                            let hw = frame.measure_line(hint_font, &hint, TextDirection::Ltr);
+                            frame.text_line(
+                                hint_font,
+                                (r.x + ((r.w - hw) * 0.5).max(12.0), r.y + r.h - 9.0),
+                                &hint,
+                                TextDirection::Ltr,
+                                theme.muted_foreground.alpha(0.75),
+                                rect,
+                            );
+                        }
+                    }
+                    DrawDecor::DiagramCard {
+                        rect: dr,
+                        label,
+                        cache_key,
+                        last_ready_block,
+                        is_pending,
+                        err_msg,
+                        prefer_light_paper,
+                        lang_rect,
+                        lang_badge,
+                        copy_rect,
+                        toggle_rect,
+                        toggle_label,
+                    } => {
+                        let r = Rect::new(ox + dr.x, oy + dr.y, dr.w, dr.h);
+                        let card_bg = if dark {
+                            Color::hex(0x141923)
+                        } else {
+                            Color::hex(0xFAFBFD)
                         };
-                        let hw = frame.measure_line(hint_font, &hint, TextDirection::Ltr);
-                        frame.text_line(
-                            hint_font,
-                            (r.x + ((r.w - hw) * 0.5).max(12.0), r.y + r.h - 9.0),
-                            &hint,
-                            TextDirection::Ltr,
-                            theme.muted_foreground.alpha(0.75),
+                        frame.rounded(r, 8.0, card_bg);
+                        frame.stroke_rounded(
+                            r,
+                            8.0,
+                            StrokeStyle::new(1.0),
+                            if err_msg.is_some() {
+                                Color::hex(0xEF4444).alpha(0.50)
+                            } else {
+                                theme.border
+                            },
                             rect,
                         );
+                        // 顶部轻栏
+                        let hdr_h = 28.0;
+                        frame.rect(
+                            Rect::new(r.x + 1.0, r.y + hdr_h, r.w - 2.0, 1.0),
+                            theme.border.alpha(0.65),
+                        );
+                        let hfont = Font::ui(11.5).weight(FontWeight::SEMIBOLD);
+                        frame.text_line(
+                            hfont,
+                            (r.x + 10.0, r.y + 18.0),
+                            label,
+                            TextDirection::Ltr,
+                            theme.muted_foreground,
+                            rect,
+                        );
+                        let btn_font = Font::ui(11.0);
+                        if let (Some(lr), Some(lb)) = (lang_rect, lang_badge) {
+                            let br = Rect::new(ox + lr.x, oy + lr.y, lr.w, lr.h);
+                            frame.rounded(br, 4.0, theme.surface.alpha(if dark { 0.7 } else { 0.9 }));
+                            frame.stroke_rounded(br, 4.0, StrokeStyle::new(1.0), theme.border, rect);
+                            let lf = Font::ui(10.5).weight(FontWeight::MEDIUM);
+                            let bm = frame.metrics(lf);
+                            let base = br.y + (br.h - bm.ascent - bm.descent) * 0.5 + bm.ascent;
+                            let lw = frame.measure_line(lf, lb, TextDirection::Ltr);
+                            frame.text_line(lf, (br.x + (br.w - lw) * 0.5, base), lb, TextDirection::Ltr, theme.muted_foreground, rect);
+                        }
+                        if let (Some(tr), Some(tl)) = (toggle_rect, toggle_label) {
+                            let br = Rect::new(ox + tr.x, oy + tr.y, tr.w, tr.h);
+                            frame.rounded(br, 4.0, theme.accent.alpha(if dark { 0.20 } else { 0.10 }));
+                            let bm = frame.metrics(btn_font);
+                            let base = br.y + (br.h - bm.ascent - bm.descent) * 0.5 + bm.ascent;
+                            let lw = frame.measure_line(btn_font, tl, TextDirection::Ltr);
+                            frame.text_line(btn_font, (br.x + (br.w - lw) * 0.5, base), tl, TextDirection::Ltr, theme.accent, rect);
+                        }
+                        if let Some(cr) = copy_rect {
+                            let br = Rect::new(ox + cr.x, oy + cr.y, cr.w, cr.h);
+                            frame.rounded(br, 4.0, theme.surface.alpha(if dark { 0.7 } else { 0.9 }));
+                            frame.stroke_rounded(br, 4.0, StrokeStyle::new(1.0), theme.border, rect);
+                            let bm = frame.metrics(btn_font);
+                            let base = br.y + (br.h - bm.ascent - bm.descent) * 0.5 + bm.ascent;
+                            let lw = frame.measure_line(btn_font, "复制", TextDirection::Ltr);
+                            frame.text_line(btn_font, (br.x + (br.w - lw) * 0.5, base), "复制", TextDirection::Ltr, theme.muted_foreground, rect);
+                        }
+                        // 主体绘制：优先命中当前缓存位图；重算期间保留上一帧位图防闪烁
+                        let bmp_opt = match self.diagram_cache.get(cache_key) {
+                            Some(DiagramCacheEntry::Ready(b, pl)) => Some((b, *pl)),
+                            _ => last_ready_block
+                                .as_ref()
+                                .and_then(|bid| self.diagram_last_ready.get(bid))
+                                .map(|(b, pl)| (b, *pl)),
+                        };
+                        let body_y = r.y + hdr_h + 10.0;
+                        let body_h = (r.h - hdr_h - 20.0).max(20.0);
+                        if let Some((bmp, pl)) = bmp_opt {
+                            let draw_paper = pl || *prefer_light_paper;
+                            let bw = bmp.logical_w.min((r.w - 24.0).max(20.0));
+                            let scale = bw / bmp.logical_w.max(1.0);
+                            let bh = (bmp.logical_h * scale).min(body_h.max(bmp.logical_h * scale));
+                            let bx = r.x + ((r.w - bw) * 0.5).max(12.0);
+                            let by = body_y + ((body_h - bh) * 0.5).max(0.0);
+                            if draw_paper && dark {
+                                let pr = Rect::new(bx - 10.0, by - 8.0, bw + 20.0, bh + 16.0);
+                                frame.rounded(pr, 6.0, Color::hex(0xFFFDF8));
+                            }
+                            frame.pixels_scaled(
+                                Rect::new(bx, by, bw, bh),
+                                bmp.width,
+                                bmp.height,
+                                &bmp.rgba,
+                                rect,
+                            );
+                        } else if let Some(err) = err_msg {
+                            let ef = Font::ui(12.0);
+                            let line = format!("渲染提示：{err}");
+                            let short = if line.chars().count() > 86 {
+                                format!("{}…", line.chars().take(84).collect::<String>())
+                            } else {
+                                line
+                            };
+                            frame.text_line(
+                                ef,
+                                (r.x + 14.0, body_y + 22.0),
+                                &short,
+                                TextDirection::Ltr,
+                                Color::hex(0xEF4444),
+                                rect,
+                            );
+                        } else if *is_pending {
+                            let pf = Font::ui(12.0);
+                            let msg = "正在渲染矢量图表…";
+                            let mw = frame.measure_line(pf, msg, TextDirection::Ltr);
+                            frame.text_line(
+                                pf,
+                                (r.x + ((r.w - mw) * 0.5).max(12.0), body_y + body_h * 0.5 + 4.0),
+                                msg,
+                                TextDirection::Ltr,
+                                theme.muted_foreground,
+                                rect,
+                            );
+                        }
                     }
                     DrawDecor::TocCard { rect: tr, items } => {
                         let r = Rect::new(ox + tr.x, oy + tr.y, tr.w, tr.h);
@@ -3670,23 +4784,66 @@ impl NoteCanvasState {
                             rect,
                         );
                     }
-                    DrawDecor::CodeCard { rect: cr, lang } if !lang.is_empty() => {
-                        let font = Font::mono(11.0);
-                        let lw = frame.measure_line(font, lang, TextDirection::Ltr);
-                        let m = frame.metrics(font);
-                        let badge_w = lw + 12.0;
-                        let badge_r = Rect::new(ox + cr.right() - badge_w - 8.0, oy + cr.y + 6.0, badge_w, 18.0);
-                        frame.rounded(badge_r, 4.0, theme.surface.alpha(if dark { 0.65 } else { 0.85 }));
-                        frame.stroke_rounded(badge_r, 4.0, StrokeStyle::new(1.0), theme.border, rect);
-                        let base = badge_r.y + (badge_r.h - m.ascent - m.descent) * 0.5 + m.ascent;
+                    DrawDecor::CodeCard {
+                        rect: cr,
+                        lang_label,
+                        auto_detected,
+                        lang_rect,
+                        copy_rect,
+                        toggle_rect,
+                        toggle_label,
+                    } => {
+                        // 代码块顶栏分隔线 + 语言下拉角标 + 复制 + 图表切换按钮
+                        frame.rect(
+                            Rect::new(ox + cr.x + 1.0, oy + cr.y + 26.0, cr.w - 2.0, 1.0),
+                            theme.border.alpha(if dark { 0.55 } else { 0.70 }),
+                        );
+                        let lfont = Font::ui(10.5).weight(FontWeight::MEDIUM);
+                        let lr = Rect::new(ox + lang_rect.x, oy + lang_rect.y, lang_rect.w, lang_rect.h);
+                        let lbg = if *auto_detected {
+                            theme.accent.alpha(if dark { 0.18 } else { 0.08 })
+                        } else {
+                            theme.surface.alpha(if dark { 0.65 } else { 0.85 })
+                        };
+                        let lborder = if *auto_detected {
+                            theme.accent.alpha(0.45)
+                        } else {
+                            theme.border
+                        };
+                        let lfg = if *auto_detected {
+                            theme.accent
+                        } else {
+                            theme.muted_foreground
+                        };
+                        frame.rounded(lr, 4.0, lbg);
+                        frame.stroke_rounded(lr, 4.0, StrokeStyle::new(1.0), lborder, rect);
+                        let lm = frame.metrics(lfont);
+                        let lbase = lr.y + (lr.h - lm.ascent - lm.descent) * 0.5 + lm.ascent;
+                        let lw = frame.measure_line(lfont, lang_label, TextDirection::Ltr);
                         frame.text_line(
-                            font,
-                            (badge_r.x + 6.0, base),
-                            lang,
+                            lfont,
+                            (lr.x + (lr.w - lw) * 0.5, lbase),
+                            lang_label,
                             TextDirection::Ltr,
-                            theme.muted_foreground,
+                            lfg,
                             rect,
                         );
+                        let bfont = Font::ui(11.0);
+                        if let (Some(tr), Some(tl)) = (toggle_rect, toggle_label) {
+                            let br = Rect::new(ox + tr.x, oy + tr.y, tr.w, tr.h);
+                            frame.rounded(br, 4.0, theme.accent.alpha(if dark { 0.22 } else { 0.11 }));
+                            let bm = frame.metrics(bfont);
+                            let base = br.y + (br.h - bm.ascent - bm.descent) * 0.5 + bm.ascent;
+                            let lw = frame.measure_line(bfont, tl, TextDirection::Ltr);
+                            frame.text_line(bfont, (br.x + (br.w - lw) * 0.5, base), tl, TextDirection::Ltr, theme.accent, rect);
+                        }
+                        let cpr = Rect::new(ox + copy_rect.x, oy + copy_rect.y, copy_rect.w, copy_rect.h);
+                        frame.rounded(cpr, 4.0, theme.surface.alpha(if dark { 0.65 } else { 0.85 }));
+                        frame.stroke_rounded(cpr, 4.0, StrokeStyle::new(1.0), theme.border, rect);
+                        let bm = frame.metrics(bfont);
+                        let cbase = cpr.y + (cpr.h - bm.ascent - bm.descent) * 0.5 + bm.ascent;
+                        let cw = frame.measure_line(bfont, "复制", TextDirection::Ltr);
+                        frame.text_line(bfont, (cpr.x + (cpr.w - cw) * 0.5, cbase), "复制", TextDirection::Ltr, theme.muted_foreground, rect);
                     }
                     DrawDecor::ImageItem {
                         box_rect,
@@ -3875,6 +5032,8 @@ impl NoteCanvasState {
 
                     let color = if line.is_todo_done || line.is_muted {
                         theme.muted_foreground
+                    } else if let Some(fg) = seg.fg_override {
+                        fg
                     } else if is_eq {
                         if dark {
                             Color::hex(0xA5B4FC)
@@ -3899,7 +5058,21 @@ impl NoteCanvasState {
                         seg.font
                     };
 
-                    frame.text_line(font, (sx, sy), &seg.text, TextDirection::Ltr, color, rect);
+                    if let Some(ref eq_draw) = seg.inline_math
+                        && let Some(Ok(math_bmp)) = self.math_cache.get(&eq_draw.cache_key)
+                    {
+                        let bmp = &math_bmp.bitmap;
+                        let eq_y = oy + line.baseline - eq_draw.baseline_y;
+                        frame.pixels_scaled(
+                            Rect::new(sx, eq_y, eq_draw.w, eq_draw.h),
+                            bmp.width,
+                            bmp.height,
+                            &bmp.rgba,
+                            rect,
+                        );
+                    } else {
+                        frame.text_line(font, (sx, sy), &seg.text, TextDirection::Ltr, color, rect);
+                    }
 
                     if seg.marks.underline || seg.marks.link.is_some() {
                         frame.rect(Rect::new(sx, sy + 2.2, draw_w, 1.0), color);
@@ -4139,9 +5312,28 @@ impl NoteCanvasState {
         self.caret_rect = computed_caret;
         self.selection_anchor_rect = if has_range_sel { first_sel_rect } else { None };
 
-        // 9. 思源风格浮动层（绘制在正文之上：`/` 下拉菜单、块操作菜单、图片尺寸条、选区格式气泡）
+        // 9. 思源风格浮动层（绘制在正文之上：语言选择器、`/` 下拉菜单、块操作菜单、图片尺寸条、选区格式气泡）
         frame.within(rect, |frame| {
-            if let Some(slash) = self.compute_slash_overlay(rect.w) {
+            if let Some(lp) = self.compute_lang_picker_overlay(rect.w) {
+                if let Some(picker) = self.open_lang_picker.as_mut() {
+                    picker.last_vis_rows = lp.vis_rows.max(1);
+                }
+                let sel_idx = self
+                    .open_lang_picker
+                    .as_ref()
+                    .map_or(0, |p| p.selected_idx);
+                paint_lang_picker_overlay(
+                    frame,
+                    rect,
+                    ox,
+                    oy,
+                    theme,
+                    dark,
+                    &lp,
+                    sel_idx,
+                    self.hovered_lang_picker_idx,
+                );
+            } else if let Some(slash) = self.compute_slash_overlay(rect.w) {
                 self.last_slash_vis_rows = slash.vis_rows.max(1);
                 paint_slash_overlay(frame, rect, ox, oy, theme, dark, &slash, self.slash_selected_idx);
             } else if let Some(wl) = self.compute_wikilink_overlay(rect.w) {
@@ -4232,6 +5424,7 @@ enum BlockMenuAction {
     SetBg(BlockId, Option<&'static str>),
     SetAlign(BlockId, Align),
     SetCodeLang(BlockId, &'static str),
+    OpenLangPicker(BlockId),
     SetCallout(BlockId, &'static str),
     CopyBlockText(BlockId),
     MoveUp(BlockId),
@@ -4472,6 +5665,17 @@ fn slash_cmd_icon(cmd: SlashCommand) -> &'static str {
         SlashCommand::Quote => ">",
         SlashCommand::Callout => "!",
         SlashCommand::Code => "</>",
+        SlashCommand::Mermaid => "◇",
+        SlashCommand::Graphviz => "◈",
+        SlashCommand::PlantUml => "▤",
+        SlashCommand::Svgbob => "▦",
+        SlashCommand::D2 => "◰",
+        SlashCommand::Dbml => "⛁",
+        SlashCommand::WaveDrom => "∿",
+        SlashCommand::ECharts => "📊",
+        SlashCommand::VegaLite => "📈",
+        SlashCommand::Chart => "◔",
+        SlashCommand::StaffMusic => "♪",
         SlashCommand::Equation => "∑",
         SlashCommand::InlineEquation => "ƒx",
         SlashCommand::Database => "⊞",
@@ -4487,6 +5691,40 @@ fn slash_cmd_icon(cmd: SlashCommand) -> &'static str {
         SlashCommand::TimeEntry => "⏱",
         SlashCommand::Image => "图",
     }
+}
+
+const LANG_PICKER_W: f32 = 236.0;
+const LANG_PICKER_PAD: f32 = 6.0;
+const LANG_PICKER_SEARCH_H: f32 = 28.0;
+const LANG_PICKER_ROW_H: f32 = 26.0;
+const LANG_PICKER_MAX_VISIBLE: usize = 10;
+
+struct LangPickerItem {
+    token: String,
+    label: String,
+    hint: String,
+    is_current: bool,
+}
+
+struct LangPickerOverlayItem {
+    rect: Rect,
+    abs_idx: usize,
+    token: String,
+    label: String,
+    hint: String,
+    is_current: bool,
+}
+
+struct LangPickerOverlayGeom {
+    block_id: BlockId,
+    card: Rect,
+    search_rect: Rect,
+    query: String,
+    items: Vec<LangPickerOverlayItem>,
+    total_count: usize,
+    vis_rows: usize,
+    scroll_top: usize,
+    scrollbar_track: Option<Rect>,
 }
 
 /// 下拉菜单定位：只要下方还有可读空间（>= min_rows 行）就始终保持在光标**下方**，
@@ -4745,6 +5983,154 @@ impl NoteCanvasState {
         })
     }
 
+    fn filtered_code_lang_items(
+        &self,
+        bid: BlockId,
+        query: &str,
+        detected_cached: Option<&str>,
+    ) -> Vec<LangPickerItem> {
+        let raw_lang = match self.session.core().block(bid) {
+            Some(b) => match &b.kind {
+                BlockKind::Code { lang, .. } => lang.trim().to_string(),
+                _ => String::new(),
+            },
+            None => String::new(),
+        };
+        let detected = detected_cached;
+        let q_trim = query.trim();
+        let q_lower = q_trim.to_lowercase();
+        let cur_label = code_lang_display_label(&raw_lang);
+        let mut out: Vec<LangPickerItem> = Vec::new();
+        let mut has_exact_token = false;
+
+        for opt in CODE_LANG_OPTIONS {
+            if !q_lower.is_empty() {
+                let matched = opt.token.to_ascii_lowercase().contains(&q_lower)
+                    || opt.label.to_lowercase().contains(&q_lower)
+                    || opt.category.to_lowercase().contains(&q_lower)
+                    || opt.aliases.to_lowercase().contains(&q_lower);
+                if !matched {
+                    continue;
+                }
+            }
+            if !q_trim.is_empty() && opt.token.eq_ignore_ascii_case(q_trim) {
+                has_exact_token = true;
+            }
+            let is_current = if opt.token.is_empty() {
+                is_auto_code_lang(&raw_lang)
+            } else if opt.token == "none" {
+                is_explicit_plain_lang(&raw_lang)
+            } else {
+                raw_lang.eq_ignore_ascii_case(opt.token)
+                    || (!is_auto_code_lang(&raw_lang)
+                        && !is_explicit_plain_lang(&raw_lang)
+                        && cur_label.eq_ignore_ascii_case(&code_lang_display_label(opt.token)))
+            };
+            let hint = if opt.token.is_empty() {
+                match detected {
+                    Some(d) => format!("当前: {}", code_lang_display_label(d)),
+                    None => "自动".to_string(),
+                }
+            } else if opt.token == "none" {
+                "禁用高亮".to_string()
+            } else {
+                opt.token.to_string()
+            };
+            out.push(LangPickerItem {
+                token: opt.token.to_string(),
+                label: opt.label.to_string(),
+                hint,
+                is_current,
+            });
+        }
+
+        if !q_trim.is_empty() && !has_exact_token {
+            out.push(LangPickerItem {
+                token: q_trim.to_string(),
+                label: format!("使用自定义语言 \"{q_trim}\""),
+                hint: "自定义".to_string(),
+                is_current: raw_lang.eq_ignore_ascii_case(q_trim),
+            });
+        }
+        out
+    }
+
+    fn compute_lang_picker_overlay(&self, canvas_w: f32) -> Option<LangPickerOverlayGeom> {
+        let picker = self.open_lang_picker.as_ref()?;
+        let all_items = self.filtered_code_lang_items(
+            picker.block_id,
+            &picker.query,
+            picker.detected_lang.as_deref(),
+        );
+        let total_count = all_items.len();
+        let (vis_top, vis_bottom) = self.visible_viewport;
+        let chrome_h = LANG_PICKER_PAD * 2.0 + LANG_PICKER_SEARCH_H + 4.0;
+        let max_x = (canvas_w - LANG_PICKER_W - 12.0).max(GUTTER_W);
+        let x = picker.anchor_x.clamp(GUTTER_W, max_x);
+        let (y, vis_rows, menu_h) = place_dropdown_below_or_above(
+            picker.anchor_top,
+            picker.anchor_bottom,
+            total_count.max(1),
+            chrome_h,
+            LANG_PICKER_ROW_H,
+            LANG_PICKER_MAX_VISIBLE,
+            vis_top,
+            vis_bottom,
+        );
+        let card = Rect::new(x, y, LANG_PICKER_W, menu_h);
+        let search_rect = Rect::new(
+            x + LANG_PICKER_PAD,
+            y + LANG_PICKER_PAD,
+            LANG_PICKER_W - LANG_PICKER_PAD * 2.0,
+            LANG_PICKER_SEARCH_H - 4.0,
+        );
+        let has_scroll = total_count > vis_rows;
+        let max_top = total_count.saturating_sub(vis_rows);
+        let scroll_top = picker.scroll_top.min(max_top);
+        let sb_w = if has_scroll { 8.0 } else { 0.0 };
+        let row_w = LANG_PICKER_W - LANG_PICKER_PAD * 2.0 - sb_w;
+        let list_y = y + LANG_PICKER_PAD + LANG_PICKER_SEARCH_H + 4.0;
+        let items = all_items
+            .into_iter()
+            .enumerate()
+            .skip(scroll_top)
+            .take(vis_rows)
+            .enumerate()
+            .map(|(slot, (abs_idx, it))| LangPickerOverlayItem {
+                rect: Rect::new(
+                    x + LANG_PICKER_PAD,
+                    list_y + slot as f32 * LANG_PICKER_ROW_H,
+                    row_w,
+                    LANG_PICKER_ROW_H - 2.0,
+                ),
+                abs_idx,
+                token: it.token,
+                label: it.label,
+                hint: it.hint,
+                is_current: it.is_current,
+            })
+            .collect();
+        let scrollbar_track = has_scroll.then(|| {
+            Rect::new(
+                x + LANG_PICKER_W - LANG_PICKER_PAD - 6.0,
+                list_y,
+                6.0,
+                (vis_rows as f32 * LANG_PICKER_ROW_H - 2.0).max(20.0),
+            )
+        });
+        Some(LangPickerOverlayGeom {
+            block_id: picker.block_id,
+            card,
+            search_rect,
+            query: picker.query.clone(),
+            items,
+            total_count,
+            vis_rows,
+            scroll_top,
+            scrollbar_track,
+        })
+    }
+
     fn compute_block_menu_overlay(&self, canvas_w: f32) -> Option<BlockMenuGeom> {
         let bid = self.open_block_menu?;
         if self.slash_menu_visible() || self.wikilink_menu_visible() {
@@ -4772,7 +6158,13 @@ impl NoteCanvasState {
         let swatch_h = 22.0;
         let row_h = 25.0;
         let div_gap = 7.0;
-        let extra_ctx_h = if is_code || is_callout { grid_h + 5.0 } else { 0.0 };
+        let extra_ctx_h = if is_code {
+            grid_h * 4.0 + row_h + 11.0
+        } else if is_callout {
+            grid_h + 5.0
+        } else {
+            0.0
+        };
         let align_row_h = grid_h + 2.0;
         let quick_rows_h = grid_h * 2.0 + 4.0 + div_gap;
         let menu_h = pad * 2.0
@@ -4919,26 +6311,59 @@ impl NoteCanvasState {
         cy += align_row_h;
 
         if is_code {
-            const LANGS: [(&str, &str); 6] = [
-                ("rs", "rust"),
-                ("py", "python"),
-                ("js", "js"),
-                ("sql", "sql"),
-                ("sh", "bash"),
-                ("json", "json"),
+            const LANG_ROWS: [[(&str, &str); 5]; 4] = [
+                [
+                    ("rs", "rust"),
+                    ("py", "python"),
+                    ("ts", "typescript"),
+                    ("js", "javascript"),
+                    ("go", "go"),
+                ],
+                [
+                    ("sql", "sql"),
+                    ("sh", "bash"),
+                    ("json", "json"),
+                    ("toml", "toml"),
+                    ("yaml", "yaml"),
+                ],
+                [
+                    ("mmd", "mermaid"),
+                    ("dot", "dot"),
+                    ("puml", "plantuml"),
+                    ("bob", "svgbob"),
+                    ("d2", "d2"),
+                ],
+                [
+                    ("dbml", "dbml"),
+                    ("echart", "echarts"),
+                    ("vega", "vega-lite"),
+                    ("chart", "chart"),
+                    ("五线谱", "abc"),
+                ],
             ];
-            let lw = (menu_w - pad * 2.0 - 5.0 * 3.0) / 6.0;
-            for (i, (lbl, lang)) in LANGS.into_iter().enumerate() {
-                buttons.push(BlockMenuButton {
-                    rect: Rect::new(x + pad + i as f32 * (lw + 3.0), cy + 2.0, lw, grid_h - 2.0),
-                    label: lbl,
-                    action: BlockMenuAction::SetCodeLang(bid, lang),
-                    is_grid: true,
-                    is_danger: false,
-                    swatch_bg: None,
-                });
+            let lw = (menu_w - pad * 2.0 - 4.0 * 3.0) / 5.0;
+            for row in LANG_ROWS {
+                for (i, (lbl, lang)) in row.into_iter().enumerate() {
+                    buttons.push(BlockMenuButton {
+                        rect: Rect::new(x + pad + i as f32 * (lw + 3.0), cy + 2.0, lw, grid_h - 2.0),
+                        label: lbl,
+                        action: BlockMenuAction::SetCodeLang(bid, lang),
+                        is_grid: true,
+                        is_danger: false,
+                        swatch_bg: None,
+                    });
+                }
+                cy += grid_h + 2.0;
             }
-            cy += grid_h + 6.0;
+            buttons.push(BlockMenuButton {
+                rect: Rect::new(x + pad, cy + 1.0, menu_w - pad * 2.0, row_h - 2.0),
+                label: "更多语言…",
+                action: BlockMenuAction::OpenLangPicker(bid),
+                is_grid: false,
+                is_danger: false,
+                swatch_bg: None,
+            });
+            cy += row_h + 3.0;
         } else if is_callout {
             const TYPES: [(&str, &str); 4] = [
                 ("💡", "tip"),
@@ -5027,6 +6452,7 @@ impl NoteCanvasState {
 
     fn compute_selection_bubble(&self, canvas_w: f32) -> Option<BubbleGeom> {
         if !self.has_text_selection()
+            || self.open_lang_picker.is_some()
             || self.slash_menu_visible()
             || self.wikilink_menu_visible()
             || self.open_block_menu.is_some()
@@ -5119,7 +6545,7 @@ fn paint_slash_overlay(
         let end = (slash.scroll_top + slash.vis_rows).min(slash.total_count);
         format!("{start}-{end}/{} · 滚轮/↑↓", slash.total_count)
     } else {
-        "↑↓ Enter".to_string()
+        "↑↓ 回车".to_string()
     };
     let hw = frame.measure_line(hint_font, &hint, TextDirection::Ltr);
     frame.text_line(
@@ -5315,6 +6741,135 @@ fn paint_wikilink_overlay(
     let _ = wl.scroll_top;
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_lang_picker_overlay(
+    frame: &mut Frame<'_>,
+    clip: Rect,
+    ox: f32,
+    oy: f32,
+    theme: &Theme,
+    dark: bool,
+    lp: &LangPickerOverlayGeom,
+    selected_idx: usize,
+    hovered_idx: Option<usize>,
+) {
+    let card = Rect::new(ox + lp.card.x, oy + lp.card.y, lp.card.w, lp.card.h);
+    paint_float_card(frame, card, 8.0, theme, dark);
+
+    // 顶部搜索输入显示框
+    let sr = Rect::new(
+        ox + lp.search_rect.x,
+        oy + lp.search_rect.y,
+        lp.search_rect.w,
+        lp.search_rect.h,
+    );
+    frame.rounded(
+        sr,
+        5.0,
+        if dark {
+            Color::hex(0x0F131B)
+        } else {
+            theme.muted
+        },
+    );
+    frame.stroke_rounded(
+        sr,
+        5.0,
+        StrokeStyle::new(1.0),
+        theme.accent.alpha(0.55),
+        clip,
+    );
+    let sfont = Font::ui(12.0);
+    let sm = frame.metrics(sfont);
+    let sbase = sr.y + (sr.h - sm.ascent - sm.descent) * 0.5 + sm.ascent;
+    let (stext, sfg) = if lp.query.is_empty() {
+        ("搜索语言（如 rust / sql / none）", theme.muted_foreground)
+    } else {
+        (lp.query.as_str(), theme.foreground)
+    };
+    frame.text_line(sfont, (sr.x + 8.0, sbase), stext, TextDirection::Ltr, sfg, clip);
+    if !lp.query.is_empty() {
+        let tw = frame.measure_line(sfont, &lp.query, TextDirection::Ltr);
+        frame.rect(
+            Rect::new(sr.x + 9.0 + tw, sr.y + 4.0, 1.5, (sr.h - 8.0).max(10.0)),
+            theme.accent,
+        );
+    }
+
+    frame.rect(
+        Rect::new(
+            card.x + 8.0,
+            card.y + LANG_PICKER_PAD + LANG_PICKER_SEARCH_H + 1.0,
+            card.w - 16.0,
+            1.0,
+        ),
+        theme.border.alpha(0.75),
+    );
+
+    let row_font = Font::ui(12.0).weight(FontWeight::MEDIUM);
+    let hint_font = Font::mono(10.0);
+    let rm = frame.metrics(row_font);
+    let hm = frame.metrics(hint_font);
+    for it in &lp.items {
+        let r = Rect::new(ox + it.rect.x, oy + it.rect.y, it.rect.w, it.rect.h);
+        let active = it.abs_idx == selected_idx || hovered_idx == Some(it.abs_idx);
+        if active {
+            frame.rounded(r, 5.0, theme.accent.alpha(if dark { 0.28 } else { 0.14 }));
+        } else if it.is_current {
+            frame.rounded(r, 5.0, theme.muted.alpha(if dark { 0.55 } else { 0.70 }));
+        }
+        let mark = if it.is_current { "✓ " } else { "  " };
+        let label = format!("{mark}{}", it.label);
+        let max_chars = 18usize;
+        let shown = if label.chars().count() > max_chars {
+            format!("{}…", label.chars().take(max_chars - 1).collect::<String>())
+        } else {
+            label
+        };
+        let rbase = r.y + (r.h - rm.ascent - rm.descent) * 0.5 + rm.ascent;
+        let fg = if it.is_current || active {
+            theme.accent
+        } else {
+            theme.foreground
+        };
+        frame.text_line(row_font, (r.x + 5.0, rbase), &shown, TextDirection::Ltr, fg, clip);
+
+        let hw = frame.measure_line(hint_font, &it.hint, TextDirection::Ltr);
+        let hbase = r.y + (r.h - hm.ascent - hm.descent) * 0.5 + hm.ascent;
+        frame.text_line(
+            hint_font,
+            (r.right() - hw - 6.0, hbase),
+            &it.hint,
+            TextDirection::Ltr,
+            if active {
+                theme.accent.alpha(0.85)
+            } else {
+                theme.muted_foreground
+            },
+            clip,
+        );
+    }
+
+    if let Some(track) = lp.scrollbar_track {
+        let tx = ox + track.x;
+        let ty = oy + track.y;
+        let th = track.h;
+        frame.rounded(
+            Rect::new(tx + 2.0, ty, 4.0, th),
+            2.0,
+            theme.muted_foreground.alpha(0.14),
+        );
+        let thumb_h = (th * lp.vis_rows as f32 / lp.total_count.max(1) as f32).max(20.0);
+        let max_scroll = lp.total_count.saturating_sub(lp.vis_rows).max(1) as f32;
+        let thumb_y = ty + (th - thumb_h) * (lp.scroll_top as f32 / max_scroll);
+        frame.rounded(
+            Rect::new(tx + 2.0, thumb_y, 4.0, thumb_h),
+            2.0,
+            theme.muted_foreground.alpha(if dark { 0.55 } else { 0.45 }),
+        );
+    }
+}
+
 fn paint_block_menu_overlay(
     frame: &mut Frame<'_>,
     clip: Rect,
@@ -5475,11 +7030,90 @@ fn paint_selection_bubble(
 
 // ── 布局构建引擎 ──────────────────────────────────────────────────────────
 
+struct MathLayoutCtx<'a> {
+    cache: &'a mut HashMap<u64, Result<RasterizedMathBitmap, String>>,
+    dark: bool,
+    dpr: f32,
+    block_id: BlockId,
+    editing_eq_preview: Option<&'a (Pos, String)>,
+}
+
+fn math_cache_key(
+    src: &str,
+    display: bool,
+    font_size_px: f32,
+    fg_rgb: [u8; 3],
+    max_w: f32,
+    dpr: f32,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    src.hash(&mut h);
+    display.hash(&mut h);
+    (font_size_px.round() as i32).hash(&mut h);
+    fg_rgb.hash(&mut h);
+    (max_w.round() as i32).hash(&mut h);
+    ((dpr * 10.0).round() as u16).hash(&mut h);
+    h.finish()
+}
+
+fn get_or_render_math<'a>(
+    cache: &'a mut HashMap<u64, Result<RasterizedMathBitmap, String>>,
+    src: &str,
+    display: bool,
+    font_size_px: f32,
+    fg_rgb: [u8; 3],
+    max_w: f32,
+    dpr: f32,
+) -> (u64, &'a Result<RasterizedMathBitmap, String>) {
+    let key = math_cache_key(src, display, font_size_px, fg_rgb, max_w, dpr);
+    if !cache.contains_key(&key) {
+        if cache.len() >= MAX_MATH_CACHE {
+            cache.clear();
+        }
+        let res = rasterize_math_to_rgba(src, display, font_size_px, fg_rgb, max_w, dpr);
+        cache.insert(key, res);
+    }
+    (key, cache.get(&key).expect("math cache entry"))
+}
+
+fn diagram_cache_key(kind: DiagramKind, source: &str, dark: bool, max_w: f32, dpr: f32) -> u64 {
+    let mut h = DefaultHasher::new();
+    kind.hash(&mut h);
+    source.hash(&mut h);
+    dark.hash(&mut h);
+    (max_w.round() as i32).hash(&mut h);
+    ((dpr * 10.0).round() as u16).hash(&mut h);
+    h.finish()
+}
+
+fn highlight_cache_key(code: &str, lang: &str, dark: bool) -> u64 {
+    let mut h = DefaultHasher::new();
+    code.hash(&mut h);
+    lang.hash(&mut h);
+    dark.hash(&mut h);
+    h.finish()
+}
+
 struct LayoutCtx<'a> {
     session: &'a RichEditorSession,
     image_cache: &'a mut ImageCache,
     db_active_view: &'a HashMap<BlockId, usize>,
     db_parse_cache: &'a mut HashMap<BlockId, (u64, database::Base)>,
+    highlight_cache: &'a mut HashMap<(BlockId, u64), Vec<CodeHighlightSpan>>,
+    math_cache: &'a mut HashMap<u64, Result<RasterizedMathBitmap, String>>,
+    diagram_cache: &'a mut HashMap<u64, DiagramCacheEntry>,
+    diagram_cache_bytes: &'a mut usize,
+    diagram_last_ready: &'a mut HashMap<BlockId, (Arc<RasterizedBitmap>, bool)>,
+    diagram_debounce: &'a mut HashMap<BlockId, (u64, Instant)>,
+    active_diagram_keys: &'a mut HashSet<u64>,
+    diagram_force_source: &'a HashSet<BlockId>,
+    pending_diagram_requests: &'a mut Vec<DiagramRenderRequest>,
+    pending_image_requests: &'a mut Vec<String>,
+    editing_eq_preview: Option<&'a (Pos, String)>,
+    dark: bool,
+    dpr: f32,
+    read_only: bool,
+    sync_diagram_render: bool,
     blocks: Vec<BlockHit>,
     columns: Vec<ColumnHit>,
     lines: Vec<VisualLine>,
@@ -5490,15 +7124,32 @@ struct LayoutCtx<'a> {
     equations: Vec<EquationHit>,
     tocs: Vec<TocHit>,
     db_hits: Vec<DbWidgetHit>,
+    code_actions: Vec<CodeActionHit>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_layout(
     frame: &mut Frame<'_>,
     canvas_w: f32,
+    dark: bool,
+    dpr: f32,
+    read_only: bool,
+    sync_diagram_render: bool,
     session: &RichEditorSession,
     image_cache: &mut ImageCache,
     db_active_view: &HashMap<BlockId, usize>,
     db_parse_cache: &mut HashMap<BlockId, (u64, database::Base)>,
+    highlight_cache: &mut HashMap<(BlockId, u64), Vec<CodeHighlightSpan>>,
+    math_cache: &mut HashMap<u64, Result<RasterizedMathBitmap, String>>,
+    diagram_cache: &mut HashMap<u64, DiagramCacheEntry>,
+    diagram_cache_bytes: &mut usize,
+    diagram_last_ready: &mut HashMap<BlockId, (Arc<RasterizedBitmap>, bool)>,
+    diagram_debounce: &mut HashMap<BlockId, (u64, Instant)>,
+    active_diagram_keys: &mut HashSet<u64>,
+    diagram_force_source: &HashSet<BlockId>,
+    pending_diagram_requests: &mut Vec<DiagramRenderRequest>,
+    pending_image_requests: &mut Vec<String>,
+    editing_eq_preview: Option<&(Pos, String)>,
 ) -> VisualLayout {
     let width = canvas_w.max(120.0);
     let content_x = GUTTER_W + 10.0;
@@ -5509,6 +7160,21 @@ fn build_layout(
         image_cache,
         db_active_view,
         db_parse_cache,
+        highlight_cache,
+        math_cache,
+        diagram_cache,
+        diagram_cache_bytes,
+        diagram_last_ready,
+        diagram_debounce,
+        active_diagram_keys,
+        diagram_force_source,
+        pending_diagram_requests,
+        pending_image_requests,
+        editing_eq_preview,
+        dark,
+        dpr,
+        read_only,
+        sync_diagram_render,
         blocks: Vec::new(),
         columns: Vec::new(),
         lines: Vec::new(),
@@ -5519,6 +7185,7 @@ fn build_layout(
         equations: Vec::new(),
         tocs: Vec::new(),
         db_hits: Vec::new(),
+        code_actions: Vec::new(),
     };
 
     let doc_blocks = &session.doc().blocks;
@@ -5637,6 +7304,7 @@ fn build_layout(
         equations: ctx.equations,
         tocs: ctx.tocs,
         db_hits: ctx.db_hits,
+        code_actions: ctx.code_actions,
         show_empty_placeholder,
         placeholder_pos,
     }
@@ -5690,20 +7358,30 @@ impl<'a> LayoutCtx<'a> {
                 let base_font = Font::ui(font_size).weight(weight);
                 let h_gutter = Rect::new(4.0, y + (line_h - 22.0) * 0.5, 18.0, 22.0);
                 let h_fold = Rect::new(23.0, y + (line_h - 22.0) * 0.5, 14.0, 22.0);
-                let mut lines = wrap_rich_text(
-                    frame,
-                    blk.id,
-                    &blk.text,
-                    0,
-                    x,
-                    y,
-                    avail_w,
-                    base_font,
-                    line_h,
-                    false,
-                    muted,
-                    false,
-                );
+                let mut lines = {
+                    let mut mctx = MathLayoutCtx {
+                        cache: self.math_cache,
+                        dark: self.dark,
+                        dpr: self.dpr,
+                        block_id: blk.id,
+                        editing_eq_preview: self.editing_eq_preview,
+                    };
+                    wrap_rich_text(
+                        frame,
+                        blk.id,
+                        &blk.text,
+                        0,
+                        x,
+                        y,
+                        avail_w,
+                        base_font,
+                        line_h,
+                        false,
+                        muted,
+                        false,
+                        Some(&mut mctx),
+                    )
+                };
                 apply_lines_align(&mut lines, x, avail_w, blk.align);
                 let end_y = lines.last().map_or(y + line_h, |l| l.y + l.h);
                 self.lines.extend(lines);
@@ -5735,7 +7413,10 @@ impl<'a> LayoutCtx<'a> {
                 });
             }
             BlockKind::Text => {
-                let display_eq = if blk.text.text == "\u{fffc}" && blk.text.runs.len() == 1 {
+                let display_eq = if blk.align == Align::Center
+                    && blk.text.text == "\u{fffc}"
+                    && blk.text.runs.len() == 1
+                {
                     blk.text.runs[0]
                         .marks
                         .inline
@@ -5744,18 +7425,52 @@ impl<'a> LayoutCtx<'a> {
                 } else {
                     None
                 };
-                if let Some(src) = display_eq {
-                    let card_h = 74.0;
+                if let Some(orig_src) = display_eq {
+                    let eq_pos = Pos::new(blk.id, 0);
+                    let active_src = self
+                        .editing_eq_preview
+                        .filter(|(p, _)| *p == eq_pos)
+                        .map_or(orig_src, |(_, s)| s.as_str());
+                    let fg_rgb = if self.dark {
+                        [232, 237, 245]
+                    } else {
+                        [24, 24, 27]
+                    };
+                    let max_eq_w = (avail_w - 32.0).max(80.0);
+                    let (ck, res) = get_or_render_math(
+                        self.math_cache,
+                        active_src,
+                        true,
+                        18.0,
+                        fg_rgb,
+                        max_eq_w,
+                        self.dpr,
+                    );
+                    let (card_h, cache_key, bitmap_size, err_msg) = match res {
+                        Ok(mb) => {
+                            let h = (mb.bitmap.logical_h + 48.0).clamp(72.0, 440.0);
+                            (
+                                h,
+                                Some(ck),
+                                Some((mb.bitmap.logical_w, mb.bitmap.logical_h)),
+                                None,
+                            )
+                        }
+                        Err(e) => (82.0, None, None, Some(e.clone())),
+                    };
                     let card_r = Rect::new(x, y, avail_w, card_h);
                     self.decors.push(DrawDecor::DisplayEquationCard {
                         rect: card_r,
-                        rendered: render_latex_unicode(src),
-                        raw: src.to_string(),
+                        rendered: render_latex_unicode(active_src),
+                        raw: active_src.to_string(),
+                        cache_key,
+                        bitmap_size,
+                        err_msg,
                     });
                     self.equations.push(EquationHit {
                         rect: card_r,
-                        pos: Pos::new(blk.id, 0),
-                        source: src.to_string(),
+                        pos: eq_pos,
+                        source: orig_src.to_string(),
                     });
                     y += card_h;
                     fallback_offset = blk.text.len();
@@ -5774,20 +7489,30 @@ impl<'a> LayoutCtx<'a> {
                 } else {
                     let base_font = Font::ui(14.0);
                     let line_h = 22.0;
-                    let mut lines = wrap_rich_text(
-                        frame,
-                        blk.id,
-                        &blk.text,
-                        0,
-                        x,
-                        y,
-                        avail_w,
-                        base_font,
-                        line_h,
-                        false,
-                        muted,
-                        false,
-                    );
+                    let mut lines = {
+                        let mut mctx = MathLayoutCtx {
+                            cache: self.math_cache,
+                            dark: self.dark,
+                            dpr: self.dpr,
+                            block_id: blk.id,
+                            editing_eq_preview: self.editing_eq_preview,
+                        };
+                        wrap_rich_text(
+                            frame,
+                            blk.id,
+                            &blk.text,
+                            0,
+                            x,
+                            y,
+                            avail_w,
+                            base_font,
+                            line_h,
+                            false,
+                            muted,
+                            false,
+                            Some(&mut mctx),
+                        )
+                    };
                     apply_lines_align(&mut lines, x, avail_w, blk.align);
                     y = lines.last().map_or(y + line_h, |l| l.y + l.h);
                     self.lines.extend(lines);
@@ -5830,20 +7555,30 @@ impl<'a> LayoutCtx<'a> {
                     );
                     fallback_offset = blk.text.len();
                 } else {
-                    let mut lines = wrap_rich_text(
-                        frame,
-                        blk.id,
-                        &blk.text,
-                        0,
-                        x + marker_w,
-                        y,
-                        (avail_w - marker_w).max(60.0),
-                        Font::ui(14.0),
-                        line_h,
-                        false,
-                        muted,
-                        false,
-                    );
+                    let mut lines = {
+                        let mut mctx = MathLayoutCtx {
+                            cache: self.math_cache,
+                            dark: self.dark,
+                            dpr: self.dpr,
+                            block_id: blk.id,
+                            editing_eq_preview: self.editing_eq_preview,
+                        };
+                        wrap_rich_text(
+                            frame,
+                            blk.id,
+                            &blk.text,
+                            0,
+                            x + marker_w,
+                            y,
+                            (avail_w - marker_w).max(60.0),
+                            Font::ui(14.0),
+                            line_h,
+                            false,
+                            muted,
+                            false,
+                            Some(&mut mctx),
+                        )
+                    };
                     apply_lines_align(&mut lines, x + marker_w, (avail_w - marker_w).max(60.0), blk.align);
                     y = lines.last().map_or(y + line_h, |l| l.y + l.h);
                     self.lines.extend(lines);
@@ -5880,20 +7615,30 @@ impl<'a> LayoutCtx<'a> {
                     text: marker,
                     font_size: 14.0,
                 });
-                let mut lines = wrap_rich_text(
-                    frame,
-                    blk.id,
-                    &blk.text,
-                    0,
-                    x + marker_w,
-                    y,
-                    (avail_w - marker_w).max(60.0),
-                    base_font,
-                    line_h,
-                    false,
-                    muted,
-                    false,
-                );
+                let mut lines = {
+                    let mut mctx = MathLayoutCtx {
+                        cache: self.math_cache,
+                        dark: self.dark,
+                        dpr: self.dpr,
+                        block_id: blk.id,
+                        editing_eq_preview: self.editing_eq_preview,
+                    };
+                    wrap_rich_text(
+                        frame,
+                        blk.id,
+                        &blk.text,
+                        0,
+                        x + marker_w,
+                        y,
+                        (avail_w - marker_w).max(60.0),
+                        base_font,
+                        line_h,
+                        false,
+                        muted,
+                        false,
+                        Some(&mut mctx),
+                    )
+                };
                 apply_lines_align(&mut lines, x + marker_w, (avail_w - marker_w).max(60.0), blk.align);
                 y = lines.last().map_or(y + line_h, |l| l.y + l.h);
                 self.lines.extend(lines);
@@ -5941,20 +7686,30 @@ impl<'a> LayoutCtx<'a> {
                 };
                 let text_x = x + 26.0;
                 let text_w = (avail_w - 26.0 - right_reserve).max(60.0);
-                let mut lines = wrap_rich_text(
-                    frame,
-                    blk.id,
-                    &blk.text,
-                    0,
-                    text_x,
-                    y,
-                    text_w,
-                    Font::ui(14.0),
-                    line_h,
-                    *done,
-                    muted,
-                    false,
-                );
+                let mut lines = {
+                    let mut mctx = MathLayoutCtx {
+                        cache: self.math_cache,
+                        dark: self.dark,
+                        dpr: self.dpr,
+                        block_id: blk.id,
+                        editing_eq_preview: self.editing_eq_preview,
+                    };
+                    wrap_rich_text(
+                        frame,
+                        blk.id,
+                        &blk.text,
+                        0,
+                        text_x,
+                        y,
+                        text_w,
+                        Font::ui(14.0),
+                        line_h,
+                        *done,
+                        muted,
+                        false,
+                        Some(&mut mctx),
+                    )
+                };
                 apply_lines_align(&mut lines, text_x, text_w, blk.align);
                 y = lines.last().map_or(y + line_h, |l| l.y + l.h);
                 self.lines.extend(lines);
@@ -6003,20 +7758,30 @@ impl<'a> LayoutCtx<'a> {
                 });
                 y += pad_y;
                 if !blk.text.is_empty() || blk.children.is_empty() {
-                    let mut lines = wrap_rich_text(
-                        frame,
-                        blk.id,
-                        &blk.text,
-                        0,
-                        inner_x,
-                        y,
-                        inner_w,
-                        Font::ui(14.0),
-                        22.0,
-                        false,
-                        true,
-                        false,
-                    );
+                    let mut lines = {
+                        let mut mctx = MathLayoutCtx {
+                            cache: self.math_cache,
+                            dark: self.dark,
+                            dpr: self.dpr,
+                            block_id: blk.id,
+                            editing_eq_preview: self.editing_eq_preview,
+                        };
+                        wrap_rich_text(
+                            frame,
+                            blk.id,
+                            &blk.text,
+                            0,
+                            inner_x,
+                            y,
+                            inner_w,
+                            Font::ui(14.0),
+                            22.0,
+                            false,
+                            true,
+                            false,
+                            Some(&mut mctx),
+                        )
+                    };
                     apply_lines_align(&mut lines, inner_x, inner_w, blk.align);
                     y = lines.last().map_or(y + 22.0, |l| l.y + l.h);
                     self.lines.extend(lines);
@@ -6089,20 +7854,30 @@ impl<'a> LayoutCtx<'a> {
                 });
                 y += pad_y;
                 if !blk.text.is_empty() || blk.children.is_empty() {
-                    let mut lines = wrap_rich_text(
-                        frame,
-                        blk.id,
-                        &blk.text,
-                        0,
-                        inner_x,
-                        y,
-                        inner_w,
-                        Font::ui(14.0),
-                        22.0,
-                        false,
-                        muted,
-                        false,
-                    );
+                    let mut lines = {
+                        let mut mctx = MathLayoutCtx {
+                            cache: self.math_cache,
+                            dark: self.dark,
+                            dpr: self.dpr,
+                            block_id: blk.id,
+                            editing_eq_preview: self.editing_eq_preview,
+                        };
+                        wrap_rich_text(
+                            frame,
+                            blk.id,
+                            &blk.text,
+                            0,
+                            inner_x,
+                            y,
+                            inner_w,
+                            Font::ui(14.0),
+                            22.0,
+                            false,
+                            muted,
+                            false,
+                            Some(&mut mctx),
+                        )
+                    };
                     apply_lines_align(&mut lines, inner_x, inner_w, blk.align);
                     y = lines.last().map_or(y + 22.0, |l| l.y + l.h);
                     self.lines.extend(lines);
@@ -6144,13 +7919,22 @@ impl<'a> LayoutCtx<'a> {
             }
             BlockKind::Code { lang, .. } => {
                 let c_fold = Rect::new(23.0, y + 4.0, 14.0, 22.0);
+                let resolved_lang = resolve_effective_code_lang(lang, &blk.text.text);
                 if blk.folded {
                     let card_h = 34.0;
                     let line_cnt = blk.text.text.lines().count().max(1);
-                    let lbl = if lang.is_empty() {
+                    let lbl = if resolved_lang.explicit_plain || resolved_lang.lang.is_empty() {
                         format!("代码块 · 已折叠 {line_cnt} 行")
+                    } else if resolved_lang.auto_detected {
+                        format!(
+                            "自动 · {} · 已折叠 {line_cnt} 行",
+                            code_lang_display_label(&resolved_lang.lang)
+                        )
                     } else {
-                        format!("{lang} · 已折叠 {line_cnt} 行")
+                        format!(
+                            "{} · 已折叠 {line_cnt} 行",
+                            code_lang_display_label(&resolved_lang.lang)
+                        )
                     };
                     self.decors.push(DrawDecor::FoldBadge {
                         block_id: blk.id,
@@ -6175,39 +7959,330 @@ impl<'a> LayoutCtx<'a> {
                         fallback_offset: 0,
                     });
                 } else {
-                    let top_pad = if lang.is_empty() { 10.0 } else { 26.0 };
-                    let bot_pad = 10.0;
-                    let side_pad = 12.0;
-                    let code_lines = wrap_rich_text(
-                        frame,
-                        blk.id,
-                        &blk.text,
-                        0,
-                        x + side_pad,
-                        y + top_pad,
-                        (avail_w - side_pad * 2.0).max(60.0),
-                        Font::mono(13.0),
-                        20.0,
-                        false,
-                        false,
-                        false,
-                    );
-                    let inner_end = code_lines
-                        .last()
-                        .map_or(y + top_pad + 20.0, |l| l.y + l.h);
-                    self.lines.extend(code_lines);
-                    let card_h = (inner_end + bot_pad - start_y).max(40.0);
-                    self.decors.push(DrawDecor::CodeCard {
-                        rect: Rect::new(x, start_y, avail_w, card_h),
-                        lang: lang.clone(),
-                    });
-                    y = start_y + card_h;
+                    let diag_kind = detect_diagram_kind(lang);
+                    let is_diagram_editing = diag_kind.is_some()
+                        && !self.read_only
+                        && (self.session.current_block_id() == blk.id
+                            || self.diagram_force_source.contains(&blk.id));
+                    let show_code = diag_kind.is_none() || is_diagram_editing;
+
+                    if show_code {
+                        let top_pad = 34.0;
+                        let bot_pad = 10.0;
+                        let side_pad = 12.0;
+                        let eff_lang = resolved_lang.lang.as_str();
+                        let hl_key = highlight_cache_key(&blk.text.text, eff_lang, self.dark);
+                        if !self.highlight_cache.contains_key(&(blk.id, hl_key)) {
+                            if self.highlight_cache.len() >= MAX_HIGHLIGHT_CACHE {
+                                self.highlight_cache.clear();
+                            }
+                            let spans = highlight_code_spans(&blk.text.text, eff_lang, self.dark);
+                            self.highlight_cache.insert((blk.id, hl_key), spans);
+                        }
+                        let hl_spans = self
+                            .highlight_cache
+                            .get(&(blk.id, hl_key))
+                            .map_or(&[][..], Vec::as_slice);
+                        let code_lines = wrap_code_text(
+                            frame,
+                            blk.id,
+                            &blk.text.text,
+                            x + side_pad,
+                            y + top_pad,
+                            (avail_w - side_pad * 2.0).max(60.0),
+                            Font::mono(13.0),
+                            20.0,
+                            hl_spans,
+                        );
+                        let inner_end = code_lines
+                            .last()
+                            .map_or(y + top_pad + 20.0, |l| l.y + l.h);
+                        self.lines.extend(code_lines);
+                        let card_h = (inner_end + bot_pad - start_y).max(52.0);
+                        let card_r = Rect::new(x, start_y, avail_w, card_h);
+                        let lang_label = if resolved_lang.explicit_plain {
+                            "纯文本 ▾".to_string()
+                        } else if resolved_lang.auto_detected {
+                            format!(
+                                "自动 · {} ▾",
+                                code_lang_display_label(&resolved_lang.lang)
+                            )
+                        } else if resolved_lang.lang.is_empty() {
+                            "纯文本 ▾".to_string()
+                        } else {
+                            format!("{} ▾", code_lang_display_label(&resolved_lang.lang))
+                        };
+                        let lang_w = frame.measure_line(
+                            Font::ui(10.5).weight(FontWeight::MEDIUM),
+                            &lang_label,
+                            TextDirection::Ltr,
+                        ) + 16.0;
+                        let lang_rect = Rect::new(x + 8.0, start_y + 4.0, lang_w.max(54.0), 18.0);
+                        let copy_w = 40.0;
+                        let copy_rect = Rect::new(x + avail_w - copy_w - 8.0, start_y + 4.0, copy_w, 18.0);
+                        let (toggle_rect, toggle_label) = if diag_kind.is_some() {
+                            let tl = "收起源码";
+                            let tw = 58.0;
+                            (
+                                Some(Rect::new(copy_rect.x - tw - 6.0, start_y + 4.0, tw, 18.0)),
+                                Some(tl),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        if !self.read_only {
+                            let hit_lang_rect = Rect::new(
+                                lang_rect.x - 4.0,
+                                lang_rect.y - 4.0,
+                                lang_rect.w + 8.0,
+                                lang_rect.h + 8.0,
+                            );
+                            self.code_actions.push(CodeActionHit {
+                                rect: hit_lang_rect,
+                                action: CodeHitAction::OpenLangMenu(
+                                    blk.id,
+                                    lang_rect.x,
+                                    lang_rect.y,
+                                    lang_rect.bottom(),
+                                ),
+                            });
+                        }
+                        self.code_actions.push(CodeActionHit {
+                            rect: copy_rect,
+                            action: CodeHitAction::CopyCode(blk.text.text.clone()),
+                        });
+                        if let Some(tr) = toggle_rect {
+                            self.code_actions.push(CodeActionHit {
+                                rect: tr,
+                                action: CodeHitAction::ToggleDiagramSource(blk.id, true),
+                            });
+                        }
+                        self.decors.push(DrawDecor::CodeCard {
+                            rect: card_r,
+                            lang_label,
+                            auto_detected: resolved_lang.auto_detected,
+                            lang_rect,
+                            copy_rect,
+                            toggle_rect,
+                            toggle_label,
+                        });
+                        y = start_y + card_h;
+                    }
+
+                    if let Some(kind) = diag_kind {
+                        if show_code {
+                            y += 6.0;
+                        }
+                        let diag_max_w = (avail_w - 28.0).max(160.0);
+                        let d_key = diagram_cache_key(kind, &blk.text.text, self.dark, diag_max_w, self.dpr);
+                        self.active_diagram_keys.insert(d_key);
+                        if !self.diagram_cache.contains_key(&d_key) {
+                            if self.sync_diagram_render {
+                                if self.diagram_cache.len() >= MAX_DIAGRAM_CACHE {
+                                    self.diagram_cache.clear();
+                                    *self.diagram_cache_bytes = 0;
+                                }
+                                let res = kejian_notes::render_diagram_svg(
+                                    kind,
+                                    &blk.text.text,
+                                    self.dark,
+                                    diag_max_w,
+                                )
+                                .and_then(|d| {
+                                    kejian_notes::rasterize_svg_to_rgba(
+                                        &d.svg,
+                                        diag_max_w,
+                                        560.0,
+                                        self.dpr,
+                                    )
+                                    .map(|bmp| (bmp, d.prefer_light_paper))
+                                });
+                                match res {
+                                    Ok((bmp, pl)) => {
+                                        let arc_bmp = Arc::new(bmp);
+                                        *self.diagram_cache_bytes = self
+                                            .diagram_cache_bytes
+                                            .saturating_add(arc_bmp.rgba.len());
+                                        if self.diagram_last_ready.len() >= MAX_DIAGRAM_LAST_READY {
+                                            self.diagram_last_ready.clear();
+                                        }
+                                        self.diagram_last_ready
+                                            .insert(blk.id, (Arc::clone(&arc_bmp), pl));
+                                        self.diagram_cache
+                                            .insert(d_key, DiagramCacheEntry::Ready(arc_bmp, pl));
+                                    }
+                                    Err(err) => {
+                                        self.diagram_cache
+                                            .insert(d_key, DiagramCacheEntry::Error(err));
+                                    }
+                                }
+                            } else {
+                                // 正在编辑源码的图表块加 300ms 防抖，防止每击键并行渲染全部中间态
+                                let should_dispatch = if show_code {
+                                    let now = Instant::now();
+                                    match self.diagram_debounce.get(&blk.id).copied() {
+                                        Some((pending_key, due)) if pending_key == d_key => {
+                                            if now >= due {
+                                                self.diagram_debounce.remove(&blk.id);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        _ => {
+                                            self.diagram_debounce.insert(
+                                                blk.id,
+                                                (
+                                                    d_key,
+                                                    now + Duration::from_millis(
+                                                        DIAGRAM_EDIT_DEBOUNCE_MS,
+                                                    ),
+                                                ),
+                                            );
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    self.diagram_debounce.remove(&blk.id);
+                                    true
+                                };
+                                if should_dispatch {
+                                    if self.diagram_cache.len() >= MAX_DIAGRAM_CACHE {
+                                        self.diagram_cache.clear();
+                                        *self.diagram_cache_bytes = 0;
+                                    }
+                                    self.diagram_cache
+                                        .insert(d_key, DiagramCacheEntry::Pending);
+                                    self.pending_diagram_requests.push(DiagramRenderRequest {
+                                        key: d_key,
+                                        kind,
+                                        source: blk.text.text.clone(),
+                                        dark: self.dark,
+                                        max_w: diag_max_w,
+                                        dpr: self.dpr,
+                                    });
+                                }
+                            }
+                        } else {
+                            self.diagram_debounce.remove(&blk.id);
+                            if let Some(DiagramCacheEntry::Ready(bmp, pl)) =
+                                self.diagram_cache.get(&d_key)
+                            {
+                                let already_same = self
+                                    .diagram_last_ready
+                                    .get(&blk.id)
+                                    .is_some_and(|(old, old_pl)| {
+                                        Arc::ptr_eq(old, bmp) && *old_pl == *pl
+                                    });
+                                if !already_same {
+                                    if self.diagram_last_ready.len() >= MAX_DIAGRAM_LAST_READY
+                                        && !self.diagram_last_ready.contains_key(&blk.id)
+                                    {
+                                        self.diagram_last_ready.clear();
+                                    }
+                                    self.diagram_last_ready
+                                        .insert(blk.id, (Arc::clone(bmp), *pl));
+                                }
+                            }
+                        }
+
+                        let (body_h, is_pending, err_msg, prefer_light) =
+                            match self.diagram_cache.get(&d_key) {
+                                Some(DiagramCacheEntry::Ready(bmp, pl)) => {
+                                    ((bmp.logical_h + 20.0).clamp(64.0, 580.0), false, None, *pl)
+                                }
+                                Some(DiagramCacheEntry::Error(e)) => {
+                                    if let Some((bmp, pl)) = self.diagram_last_ready.get(&blk.id) {
+                                        (
+                                            (bmp.logical_h + 20.0).clamp(64.0, 580.0),
+                                            false,
+                                            Some(e.clone()),
+                                            *pl,
+                                        )
+                                    } else {
+                                        (72.0, false, Some(e.clone()), false)
+                                    }
+                                }
+                                Some(DiagramCacheEntry::Pending) | None => {
+                                    if let Some((bmp, pl)) = self.diagram_last_ready.get(&blk.id) {
+                                        (
+                                            (bmp.logical_h + 20.0).clamp(64.0, 580.0),
+                                            true,
+                                            None,
+                                            *pl,
+                                        )
+                                    } else {
+                                        (84.0, true, None, false)
+                                    }
+                                }
+                            };
+                        let d_card_h = 28.0 + body_h;
+                        let d_card_r = Rect::new(x, y, avail_w, d_card_h);
+                        let (lang_rect, lang_badge, copy_rect, toggle_rect, toggle_label) =
+                            if !show_code {
+                                let cp_r = Rect::new(x + avail_w - 48.0, y + 5.0, 40.0, 18.0);
+                                let (tg_r, tg_l) = if !self.read_only {
+                                    (Some(Rect::new(cp_r.x - 64.0, y + 5.0, 58.0, 18.0)), Some("编辑源码"))
+                                } else {
+                                    (None, None)
+                                };
+                                let lb_txt = format!("{} ▾", code_lang_display_label(lang));
+                                let lb_w = frame.measure_line(Font::ui(10.5).weight(FontWeight::MEDIUM), &lb_txt, TextDirection::Ltr) + 16.0;
+                                let lb_x = tg_r.map_or(cp_r.x, |r| r.x) - lb_w - 6.0;
+                                let lb_r = Rect::new(lb_x, y + 5.0, lb_w, 18.0);
+                                if !self.read_only {
+                                    self.code_actions.push(CodeActionHit {
+                                        rect: Rect::new(d_card_r.x, d_card_r.y + 28.0, d_card_r.w, body_h),
+                                        action: CodeHitAction::EnterDiagramEdit(blk.id),
+                                    });
+                                    self.code_actions.push(CodeActionHit {
+                                        rect: lb_r,
+                                        action: CodeHitAction::OpenLangMenu(
+                                            blk.id,
+                                            lb_r.x,
+                                            lb_r.y,
+                                            lb_r.bottom(),
+                                        ),
+                                    });
+                                }
+                                if let Some(tr) = tg_r {
+                                    self.code_actions.push(CodeActionHit {
+                                        rect: tr,
+                                        action: CodeHitAction::ToggleDiagramSource(blk.id, false),
+                                    });
+                                }
+                                self.code_actions.push(CodeActionHit {
+                                    rect: cp_r,
+                                    action: CodeHitAction::CopyCode(blk.text.text.clone()),
+                                });
+                                (Some(lb_r), Some(lb_txt), Some(cp_r), tg_r, tg_l)
+                            } else {
+                                (None, None, None, None, None)
+                            };
+                        self.decors.push(DrawDecor::DiagramCard {
+                            rect: d_card_r,
+                            label: diagram_kind_label(kind).to_string(),
+                            cache_key: d_key,
+                            last_ready_block: Some(blk.id),
+                            is_pending,
+                            err_msg,
+                            prefer_light_paper: prefer_light,
+                            lang_rect,
+                            lang_badge,
+                            copy_rect,
+                            toggle_rect,
+                            toggle_label,
+                        });
+                        y = d_card_r.bottom();
+                    }
+
+                    let total_h = (y - start_y).max(40.0);
                     self.blocks.push(BlockHit {
                         block_id: blk.id,
                         x,
                         w: avail_w,
                         y: start_y,
-                        h: card_h,
+                        h: total_h,
                         gutter_rect,
                         fold_rect: Some(c_fold),
                         is_folded: false,
@@ -6270,7 +8345,11 @@ impl<'a> LayoutCtx<'a> {
                 width,
                 ..
             } => {
-                let natural = self.image_cache.get_or_load(src);
+                let natural = self.image_cache.get_dims_or_queue(
+                    src,
+                    self.sync_diagram_render,
+                    self.pending_image_requests,
+                );
                 let max_w = avail_w.max(MIN_IMG_WIDTH);
                 let (box_rect, img_rect) = if let Some((iw, ih)) = natural {
                     let aspect = ih.max(1) as f32 / iw.max(1) as f32;
@@ -6625,20 +8704,30 @@ impl<'a> LayoutCtx<'a> {
         let right_reserve = anchor_r.map_or(0.0, |ar| ar.w + 8.0);
         let desc_x = pill_r.right() + 8.0;
         let desc_w = (avail_w - (desc_x - x) - right_reserve).max(60.0);
-        let lines = wrap_rich_text(
-            frame,
-            blk.id,
-            &desc_rt,
-            desc_start,
-            desc_x,
-            y,
-            desc_w,
-            Font::ui(14.0),
-            line_h,
-            false,
-            muted,
-            false,
-        );
+        let lines = {
+            let mut mctx = MathLayoutCtx {
+                cache: self.math_cache,
+                dark: self.dark,
+                dpr: self.dpr,
+                block_id: blk.id,
+                editing_eq_preview: self.editing_eq_preview,
+            };
+            wrap_rich_text(
+                frame,
+                blk.id,
+                &desc_rt,
+                desc_start,
+                desc_x,
+                y,
+                desc_w,
+                Font::ui(14.0),
+                line_h,
+                false,
+                muted,
+                false,
+                Some(&mut mctx),
+            )
+        };
         let end_y = lines.last().map_or(y + line_h, |l| l.y + l.h);
         self.lines.extend(lines);
         end_y
@@ -7219,6 +9308,7 @@ impl<'a> LayoutCtx<'a> {
                         false,
                         false,
                         is_header,
+                        None,
                     );
                     cy = bl.last().map_or(cy + 19.0, |l| l.y + l.h);
                     cell_lines.extend(bl);
@@ -7350,6 +9440,7 @@ fn apply_lines_align(lines: &mut [VisualLine], base_x: f32, avail_w: f32, align:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_rich_text(
     frame: &mut Frame<'_>,
     block_id: BlockId,
@@ -7363,6 +9454,7 @@ fn wrap_rich_text(
     is_todo_done: bool,
     is_muted: bool,
     is_header: bool,
+    mut math_ctx: Option<&mut MathLayoutCtx<'_>>,
 ) -> Vec<VisualLine> {
     let metrics = frame.metrics(base_font);
     let baseline_off = (line_h - metrics.ascent - metrics.descent) * 0.5 + metrics.ascent;
@@ -7402,6 +9494,8 @@ fn wrap_rich_text(
                         byte_base + span_start + cursor,
                         font,
                         marks,
+                        max_w,
+                        math_ctx.as_deref_mut(),
                         &mut atoms,
                     );
                 }
@@ -7420,6 +9514,8 @@ fn wrap_rich_text(
                 byte_base + span_start + cursor,
                 font,
                 marks,
+                max_w,
+                math_ctx.as_deref_mut(),
                 &mut atoms,
             );
         }
@@ -7432,6 +9528,284 @@ fn wrap_rich_text(
     let mut cur_segs: Vec<StyledSegment> = Vec::new();
     let mut line_byte_start = byte_base;
     let mut line_byte_end = byte_base;
+    let mut has_content = false;
+
+    let flush_line = |frame: &mut Frame<'_>,
+                      segs: &mut Vec<StyledSegment>,
+                      cur_y: &mut f32,
+                      lines: &mut Vec<VisualLine>,
+                      l_start: usize,
+                      l_end: usize| {
+        finalize_line_stops(frame, start_x, segs);
+        let mut above = metrics.ascent;
+        let mut below = metrics.descent;
+        let mut has_math = false;
+        for seg in segs.iter() {
+            if let Some(ref eq) = seg.inline_math {
+                has_math = true;
+                above = above.max(eq.baseline_y + 3.0);
+                below = below.max((eq.h - eq.baseline_y) + 3.0);
+            }
+        }
+        let (actual_h, actual_base) = if has_math {
+            let h = (above + below + 2.0).max(line_h);
+            let extra = (h - (above + below)).max(0.0) * 0.5;
+            (h, *cur_y + extra + above)
+        } else {
+            (line_h, *cur_y + baseline_off)
+        };
+        lines.push(VisualLine {
+            block_id,
+            y: *cur_y,
+            h: actual_h,
+            baseline: actual_base,
+            x: start_x,
+            col_x: start_x,
+            col_w: max_w.max(24.0),
+            byte_start: l_start,
+            byte_end: l_end,
+            base_font,
+            is_todo_done,
+            is_muted,
+            is_header,
+            segments: std::mem::take(segs),
+        });
+        *cur_y += actual_h;
+    };
+
+    for atom in atoms {
+        match atom {
+            Atom::Newline {
+                byte_at,
+                byte_after,
+            } => {
+                flush_line(
+                    frame,
+                    &mut cur_segs,
+                    &mut cur_y,
+                    &mut lines,
+                    line_byte_start,
+                    byte_at,
+                );
+                cur_x = start_x;
+                line_byte_start = byte_after;
+                line_byte_end = byte_after;
+                has_content = false;
+            }
+            Atom::Token {
+                byte_start,
+                byte_end,
+                text,
+                font,
+                marks,
+                code_pad,
+                width,
+                is_ascii_word,
+                fg_override,
+                inline_math,
+            } => {
+                let extra_pad = if code_pad { 6.0 } else { 0.0 };
+                let token_total_w = width + extra_pad;
+                let overflows = has_content && (cur_x + token_total_w > max_right);
+
+                if overflows && (is_ascii_word || width <= max_w) {
+                    flush_line(
+                        frame,
+                        &mut cur_segs,
+                        &mut cur_y,
+                        &mut lines,
+                        line_byte_start,
+                        line_byte_end,
+                    );
+                    cur_x = start_x;
+                    line_byte_start = byte_start;
+                    has_content = false;
+                }
+
+                // 若单个超长单词自身宽于 max_w（且非行内公式），安全按字符切分
+                if inline_math.is_none() && token_total_w > max_w {
+                    for (ci, ch) in text.char_indices() {
+                        let ch_str = &text[ci..ci + ch.len_utf8()];
+                        let cw = frame.measure_line(font, ch_str, TextDirection::Ltr);
+                        if has_content && cur_x + cw + extra_pad > max_right {
+                            flush_line(
+                                frame,
+                                &mut cur_segs,
+                                &mut cur_y,
+                                &mut lines,
+                                line_byte_start,
+                                line_byte_end,
+                            );
+                            cur_x = start_x;
+                            line_byte_start = byte_start + ci;
+                        }
+                        append_piece(
+                            &mut cur_segs,
+                            &mut cur_x,
+                            byte_start + ci,
+                            byte_start + ci + ch.len_utf8(),
+                            ch_str,
+                            cw,
+                            font,
+                            &marks,
+                            code_pad,
+                            fg_override,
+                            None,
+                        );
+                        line_byte_end = byte_start + ci + ch.len_utf8();
+                        has_content = true;
+                    }
+                } else {
+                    append_piece(
+                        &mut cur_segs,
+                        &mut cur_x,
+                        byte_start,
+                        byte_end,
+                        &text,
+                        width,
+                        font,
+                        &marks,
+                        code_pad,
+                        fg_override,
+                        inline_math,
+                    );
+                    line_byte_end = byte_end;
+                    has_content = true;
+                }
+            }
+        }
+    }
+
+    flush_line(
+        frame,
+        &mut cur_segs,
+        &mut cur_y,
+        &mut lines,
+        line_byte_start,
+        line_byte_end.max(byte_base + rt.len()),
+    );
+
+    lines
+}
+
+/// 语法高亮代码块专用折行器（保持与 `wrap_rich_text` 一致的精确字节坐标命中能力）。
+#[allow(clippy::too_many_arguments)]
+fn wrap_code_text(
+    frame: &mut Frame<'_>,
+    block_id: BlockId,
+    code: &str,
+    start_x: f32,
+    start_y: f32,
+    max_w: f32,
+    base_font: Font,
+    line_h: f32,
+    hl_spans: &[CodeHighlightSpan],
+) -> Vec<VisualLine> {
+    let metrics = frame.metrics(base_font);
+    let baseline_off = (line_h - metrics.ascent - metrics.descent) * 0.5 + metrics.ascent;
+    if code.is_empty() {
+        return vec![VisualLine {
+            block_id,
+            y: start_y,
+            h: line_h,
+            baseline: start_y + baseline_off,
+            x: start_x,
+            col_x: start_x,
+            col_w: max_w.max(24.0),
+            byte_start: 0,
+            byte_end: 0,
+            base_font,
+            is_todo_done: false,
+            is_muted: false,
+            is_header: false,
+            segments: Vec::new(),
+        }];
+    }
+
+    let mut atoms: Vec<Atom> = Vec::new();
+    let plain_marks = Marks::default();
+    let mut push_slice = |slice: &str, base_off: usize, fg: Option<Color>, bold: bool, italic: bool| {
+        let mut f = base_font;
+        if bold {
+            f = f.bold();
+        }
+        if italic {
+            f = f.italic();
+        }
+        let mut cursor = 0usize;
+        for (idx, ch) in slice.char_indices() {
+            if ch == '\n' {
+                if cursor < idx {
+                    let sub = &slice[cursor..idx];
+                    let w = frame.measure_line(f, sub, TextDirection::Ltr);
+                    atoms.push(Atom::Token {
+                        byte_start: base_off + cursor,
+                        byte_end: base_off + idx,
+                        text: sub.to_string(),
+                        font: f,
+                        marks: plain_marks.clone(),
+                        code_pad: false,
+                        width: w,
+                        is_ascii_word: false,
+                        fg_override: fg,
+                        inline_math: None,
+                    });
+                }
+                let nl_off = base_off + idx;
+                atoms.push(Atom::Newline {
+                    byte_at: nl_off,
+                    byte_after: nl_off + 1,
+                });
+                cursor = idx + 1;
+            }
+        }
+        if cursor < slice.len() {
+            let sub = &slice[cursor..];
+            let w = frame.measure_line(f, sub, TextDirection::Ltr);
+            atoms.push(Atom::Token {
+                byte_start: base_off + cursor,
+                byte_end: base_off + slice.len(),
+                text: sub.to_string(),
+                font: f,
+                marks: plain_marks.clone(),
+                code_pad: false,
+                width: w,
+                is_ascii_word: false,
+                fg_override: fg,
+                inline_math: None,
+            });
+        }
+    };
+
+    if hl_spans.is_empty() {
+        push_slice(code, 0, None, false, false);
+    } else {
+        let mut cur = 0usize;
+        for sp in hl_spans {
+            if sp.byte_start > cur && code.is_char_boundary(cur) && code.is_char_boundary(sp.byte_start) {
+                push_slice(&code[cur..sp.byte_start], cur, None, false, false);
+            }
+            let s = sp.byte_start.min(code.len());
+            let e = sp.byte_end.min(code.len());
+            if e > s && code.is_char_boundary(s) && code.is_char_boundary(e) {
+                let hex = ((sp.fg[0] as u32) << 16) | ((sp.fg[1] as u32) << 8) | sp.fg[2] as u32;
+                let col = Color::hex(hex).alpha(sp.fg[3] as f32 / 255.0);
+                push_slice(&code[s..e], s, Some(col), sp.bold, sp.italic);
+            }
+            cur = cur.max(e);
+        }
+        if cur < code.len() && code.is_char_boundary(cur) {
+            push_slice(&code[cur..], cur, None, false, false);
+        }
+    }
+
+    let max_right = start_x + max_w.max(24.0);
+    let mut lines: Vec<VisualLine> = Vec::new();
+    let mut cur_y = start_y;
+    let mut cur_x = start_x;
+    let mut cur_segs: Vec<StyledSegment> = Vec::new();
+    let mut line_byte_start = 0usize;
+    let mut line_byte_end = 0usize;
     let mut has_content = false;
 
     for atom in atoms {
@@ -7452,9 +9826,9 @@ fn wrap_rich_text(
                     byte_start: line_byte_start,
                     byte_end: byte_at,
                     base_font,
-                    is_todo_done,
-                    is_muted,
-                    is_header,
+                    is_todo_done: false,
+                    is_muted: false,
+                    is_header: false,
                     segments: std::mem::take(&mut cur_segs),
                 });
                 cur_y += line_h;
@@ -7469,44 +9843,16 @@ fn wrap_rich_text(
                 text,
                 font,
                 marks,
-                code_pad,
                 width,
-                is_ascii_word,
+                fg_override,
+                ..
             } => {
-                let extra_pad = if code_pad { 6.0 } else { 0.0 };
-                let token_total_w = width + extra_pad;
-                let overflows = has_content && (cur_x + token_total_w > max_right);
-
-                if overflows && (is_ascii_word || width <= max_w) {
-                    finalize_line_stops(frame, start_x, &mut cur_segs);
-                    lines.push(VisualLine {
-                        block_id,
-                        y: cur_y,
-                        h: line_h,
-                        baseline: cur_y + baseline_off,
-                        x: start_x,
-                        col_x: start_x,
-                        col_w: max_w.max(24.0),
-                        byte_start: line_byte_start,
-                        byte_end: line_byte_end,
-                        base_font,
-                        is_todo_done,
-                        is_muted,
-                        is_header,
-                        segments: std::mem::take(&mut cur_segs),
-                    });
-                    cur_y += line_h;
-                    cur_x = start_x;
-                    line_byte_start = byte_start;
-                    has_content = false;
-                }
-
-                // 若单个超长单词自身宽于 max_w，则安全按字符切分
-                if token_total_w > max_w {
+                if has_content && cur_x + width > max_right {
+                    // 按字符切分超长高亮片段
                     for (ci, ch) in text.char_indices() {
                         let ch_str = &text[ci..ci + ch.len_utf8()];
                         let cw = frame.measure_line(font, ch_str, TextDirection::Ltr);
-                        if has_content && cur_x + cw + extra_pad > max_right {
+                        if has_content && cur_x + cw > max_right {
                             finalize_line_stops(frame, start_x, &mut cur_segs);
                             lines.push(VisualLine {
                                 block_id,
@@ -7519,9 +9865,9 @@ fn wrap_rich_text(
                                 byte_start: line_byte_start,
                                 byte_end: line_byte_end,
                                 base_font,
-                                is_todo_done,
-                                is_muted,
-                                is_header,
+                                is_todo_done: false,
+                                is_muted: false,
+                                is_header: false,
                                 segments: std::mem::take(&mut cur_segs),
                             });
                             cur_y += line_h;
@@ -7537,7 +9883,9 @@ fn wrap_rich_text(
                             cw,
                             font,
                             &marks,
-                            code_pad,
+                            false,
+                            fg_override,
+                            None,
                         );
                         line_byte_end = byte_start + ci + ch.len_utf8();
                         has_content = true;
@@ -7552,7 +9900,9 @@ fn wrap_rich_text(
                         width,
                         font,
                         &marks,
-                        code_pad,
+                        false,
+                        fg_override,
+                        None,
                     );
                     line_byte_end = byte_end;
                     has_content = true;
@@ -7571,14 +9921,13 @@ fn wrap_rich_text(
         col_x: start_x,
         col_w: max_w.max(24.0),
         byte_start: line_byte_start,
-        byte_end: line_byte_end.max(byte_base + rt.len()),
+        byte_end: line_byte_end.max(code.len()),
         base_font,
-        is_todo_done,
-        is_muted,
-        is_header,
+        is_todo_done: false,
+        is_muted: false,
+        is_header: false,
         segments: cur_segs,
     });
-
     lines
 }
 
@@ -7596,6 +9945,8 @@ enum Atom {
         code_pad: bool,
         width: f32,
         is_ascii_word: bool,
+        fg_override: Option<Color>,
+        inline_math: Option<InlineMathDraw>,
     },
 }
 
@@ -7603,12 +9954,15 @@ fn is_ascii_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '+' | '@')
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_tokens(
     frame: &mut Frame<'_>,
     s: &str,
     base_off: usize,
     font: Font,
     marks: &Marks,
+    max_w: f32,
+    mut math_ctx: Option<&mut MathLayoutCtx<'_>>,
     out: &mut Vec<Atom>,
 ) {
     let code_pad = marks.code;
@@ -7636,6 +9990,8 @@ fn push_tokens(
                 code_pad,
                 width,
                 is_ascii_word: true,
+                fg_override: None,
+                inline_math: None,
             });
         } else {
             it.next();
@@ -7644,17 +10000,57 @@ fn push_tokens(
             if ch == '\u{fffc}'
                 && let Some(eq_src) = marks.inline.as_ref().and_then(Inline::equation)
             {
-                let rendered = render_latex_unicode(eq_src);
-                let width = frame.measure_line(font, &rendered, TextDirection::Ltr);
+                let byte_pos = base_off + start;
+                let mut inline_math = None;
+                let mut active_src = eq_src;
+                let mut width = None;
+                if let Some(mctx) = math_ctx.as_deref_mut() {
+                    let eq_pos = Pos::new(mctx.block_id, byte_pos);
+                    if let Some((p, draft)) = mctx.editing_eq_preview
+                        && *p == eq_pos
+                    {
+                        active_src = draft.as_str();
+                    }
+                    let fg_rgb = if mctx.dark {
+                        [165, 180, 252]
+                    } else {
+                        [67, 56, 202]
+                    };
+                    let (ck, res) = get_or_render_math(
+                        mctx.cache,
+                        active_src,
+                        false,
+                        (font.size * 1.08).clamp(11.0, 28.0),
+                        fg_rgb,
+                        max_w.max(60.0),
+                        mctx.dpr,
+                    );
+                    if let Ok(mb) = res {
+                        let w = mb.bitmap.logical_w;
+                        let h = mb.bitmap.logical_h;
+                        width = Some(w);
+                        inline_math = Some(InlineMathDraw {
+                            cache_key: ck,
+                            w,
+                            h,
+                            baseline_y: mb.baseline_logical_y,
+                        });
+                    }
+                }
+                let rendered = render_latex_unicode(active_src);
+                let final_w =
+                    width.unwrap_or_else(|| frame.measure_line(font, &rendered, TextDirection::Ltr));
                 out.push(Atom::Token {
-                    byte_start: base_off + start,
+                    byte_start: byte_pos,
                     byte_end: base_off + end,
                     text: rendered,
                     font,
                     marks: marks.clone(),
                     code_pad: true,
-                    width,
+                    width: final_w,
                     is_ascii_word: true,
+                    fg_override: None,
+                    inline_math,
                 });
             } else {
                 let display = if ch == '\u{fffc}' { " " } else { slice };
@@ -7668,6 +10064,8 @@ fn push_tokens(
                     code_pad,
                     width,
                     is_ascii_word: false,
+                    fg_override: None,
+                    inline_math: None,
                 });
             }
         }
@@ -7685,14 +10083,19 @@ fn append_piece(
     font: Font,
     marks: &Marks,
     code_pad: bool,
+    fg_override: Option<Color>,
+    inline_math: Option<InlineMathDraw>,
 ) {
-    let is_eq = marks.inline.as_ref().and_then(Inline::equation).is_some();
+    let is_eq = inline_math.is_some()
+        || marks.inline.as_ref().and_then(Inline::equation).is_some();
     if !is_eq
         && let Some(last) = segs.last_mut()
         && last.marks == *marks
         && last.font == font
         && last.byte_end == byte_start
         && last.code_pad == code_pad
+        && last.fg_override == fg_override
+        && last.inline_math.is_none()
     {
         last.text.push_str(text);
         last.byte_end = byte_end;
@@ -7712,6 +10115,8 @@ fn append_piece(
         font,
         marks: marks.clone(),
         code_pad,
+        fg_override,
+        inline_math,
         stops: Vec::new(),
     });
     *cur_x = x + approx_w + left_pad;
@@ -7723,6 +10128,12 @@ fn finalize_line_stops(frame: &mut Frame<'_>, start_x: f32, segs: &mut [StyledSe
     for seg in segs {
         let pad = if seg.code_pad { 3.0 } else { 0.0 };
         seg.x = pen_x + pad;
+        if let Some(ref eq) = seg.inline_math {
+            seg.w = eq.w;
+            seg.stops = vec![(seg.byte_start, seg.x), (seg.byte_end, seg.x + eq.w)];
+            pen_x = seg.x + seg.w + pad;
+            continue;
+        }
         let chars: Vec<char> = seg.text.chars().collect();
         if chars.is_empty() {
             seg.w = 0.0;

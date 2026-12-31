@@ -199,6 +199,7 @@ pub fn empty_state(ui: &mut Ui<'_>, icon: IconName, title: &str, desc: &str) {
 /// 纯 CPU Canvas 矢量品牌图标（方案四：青花素瓷 · 钴蓝双环日晷竹简 + 朱砂点睛）。
 pub fn brand_logo(ui: &mut Ui<'_>, size: f32) {
     ui.canvas(Sizing::Fixed(size), Sizing::Fixed(size))
+        .pointer_events_none()
         .paint(|p| {
             let (w, h) = p.size();
             let porcelain = Color::hex(0xF8FAFD);
@@ -271,15 +272,120 @@ pub fn fmt_hours_decimal(secs: i64) -> String {
     format!("{:.2}h", secs.max(0) as f64 / 3600.0)
 }
 
-/// 金额（分）格式化。
+/// 金额（分）格式化（使用领域层统一币种符号表）。
 pub fn fmt_cents(cents: i64, currency: &str) -> String {
-    let sym = match currency {
-        "CNY" => "¥",
-        "EUR" => "€",
-        "GBP" => "£",
-        _ => "$",
-    };
+    let sym = kejian_core::permissions::currency_symbol(&currency.trim().to_ascii_uppercase());
     format!("{sym}{:.2}", cents as f64 / 100.0)
+}
+
+/// 成员角色中文显示名。
+pub fn role_label_zh(role: &str) -> &'static str {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "owner" => "所有者",
+        "admin" => "管理员",
+        "manager" => "经理",
+        "employee" => "成员",
+        "placeholder" => "占位成员",
+        _ => "成员",
+    }
+}
+
+/// 排班诊断严重级别中文显示名。
+pub fn severity_label_zh(sev: kejian_sched::DiagnosticSeverity) -> &'static str {
+    match sev {
+        kejian_sched::DiagnosticSeverity::Error => "错误",
+        kejian_sched::DiagnosticSeverity::Warning => "警告",
+        kejian_sched::DiagnosticSeverity::Hint => "提示",
+        kejian_sched::DiagnosticSeverity::Info => "信息",
+    }
+}
+
+/// 同步实体类型中文显示名。
+pub fn entity_type_zh(entity: &str) -> &'static str {
+    match entity.trim().to_ascii_lowercase().as_str() {
+        "note" => "笔记",
+        "task" => "任务",
+        "project" => "项目",
+        "time_entry" => "工时记录",
+        "tag" => "标签",
+        "client" => "客户",
+        "habit" => "功课",
+        "habit_log" => "打卡记录",
+        "reward" => "雅赏",
+        "gamification_profile" => "修文档案",
+        "organization" => "工作空间",
+        "member" => "成员",
+        "fixed_event" => "固定日程",
+        "task_dependency" => "任务依赖",
+        "setting" => "设置",
+        "report" => "报表",
+        _ => "记录",
+    }
+}
+
+/// 冲突字段值类型中文显示名。
+pub fn field_kind_zh(kind: &str) -> &'static str {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "text" => "正文",
+        "scalar" | "value" => "字段",
+        "json" => "结构化",
+        _ => "字段",
+    }
+}
+
+/// 导入输入模式中文显示名。
+pub fn input_mode_zh(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "file" => "文件",
+        "dir" => "目录",
+        "file_or_dir" => "文件或目录",
+        _ => "路径",
+    }
+}
+
+/// AI / MCP 工具中文显示名与简明说明（保留内部英文工具键名不动）。
+pub fn tool_label_zh(tool_name: &str) -> (&'static str, &'static str) {
+    match tool_name {
+        "list_orgs" => ("查看工作空间", "列出当前账号可访问的工作空间"),
+        "list_projects" => ("查看项目列表", "查询当前空间内的项目"),
+        "list_tasks" => ("查看任务列表", "按条件筛选并查询任务"),
+        "get_today_summary" => ("获取今日概览", "汇总今日工时与待办情况"),
+        "list_time_entries" => ("查看工时记录", "查询指定时间段内的工时明细"),
+        "aggregate_time" => ("聚合统计工时", "按维度统计累计与去重墙钟时长"),
+        "search_notes" => ("检索笔记", "按关键词搜索可见笔记"),
+        "get_note" => ("读取笔记正文", "获取指定笔记的完整内容"),
+        "preview_schedule" => ("预览自动排班", "试算排班方案与冲突诊断"),
+        "list_sync_conflicts" => ("查看同步冲突", "列出当前待裁决的同步冲突"),
+        "start_timer" => ("开始计时", "为任务或活动启动实时计时器"),
+        "stop_timer" => ("停止计时", "结束正在运行的计时器"),
+        "create_task" => ("新建任务", "在收件箱或指定项目下创建任务"),
+        "update_task" => ("更新任务", "修改任务标题、状态、估时或重复规则"),
+        "delete_task" => ("删除任务", "将指定任务标记为已删除"),
+        "create_note" => ("新建笔记", "创建新的文档笔记"),
+        "update_note" => ("更新笔记", "覆盖更新指定笔记的内容"),
+        "append_note" => ("追加笔记内容", "向已有笔记末尾追加文本"),
+        "delete_note" => ("删除笔记", "删除指定笔记"),
+        "log_time_entry" => ("补录工时", "写入一条已完成的历史工时记录"),
+        "create_time_entry" => ("创建工时记录", "新建工时记录条目"),
+        "update_time_entry" => ("更新工时记录", "修改已有工时记录"),
+        "delete_time_entry" => ("删除工时记录", "删除指定工时记录"),
+        "apply_schedule" => ("应用自动排班", "批量更新任务排期（保护锁定块）"),
+        "create_project" => ("新建项目", "在当前空间创建新项目"),
+        "add_dependency" => ("添加任务依赖", "为两项任务建立前后置依赖"),
+        "remove_dependency" => ("移除任务依赖", "删除任务间的前后置依赖"),
+        "resolve_conflict" => ("裁决同步冲突", "执行保留本机、远端或字段合并"),
+        "list_habits" => ("查看日课功课", "查询功课列表及今日打卡状态"),
+        "list_rewards" => ("查看雅赏阁", "查询可兑换的自定义雅赏"),
+        "get_gamification_status" => ("查看修为状态", "获取当前品阶、修为、心力与青蚨"),
+        "create_habit" => ("新建功课", "添加一项正向修身或戒律功课"),
+        "checkin_habit" => ("功课打卡", "记录今日功课达成、失守或跳过"),
+        "delete_habit" => ("删除功课", "移除指定功课"),
+        "create_reward" => ("上架雅赏", "新增一项可兑换的自赏奖励"),
+        "redeem_reward" => ("兑换雅赏", "消耗青蚨兑换指定雅赏"),
+        "update_gamification_settings" => ("更新激励设置", "开关国风激励或休沐模式"),
+        "plan_gamified_goals" => ("生成目标与功课方案", "批量创建配套任务、功课与雅赏"),
+        _ => ("AI 业务操作", "执行授权范围内的工作空间操作"),
+    }
 }
 
 /// 工具风险等级徽章色调。

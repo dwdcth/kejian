@@ -6,7 +6,10 @@ use chrono::Timelike;
 use cpui::{Color, CursorIcon, IconName, Sizing, Style, Tone, Ui};
 
 use crate::app::KejianApp;
-use crate::state::{format_zh_date_badge, BlockKind, Tab, TimelineColorTab, TimelineRange};
+use crate::state::{
+    classify_task_msw, format_zh_date_badge, AdaptiveLayout, BlockKind, DraggedTask, MswBucket,
+    Tab, TimelineColorTab, TimelineRange, WorkbenchTimelineMode,
+};
 use crate::theme::{
     card_style, divider_h, divider_v, empty_state, fmt_hms, fmt_minutes, inner_card_style,
     stat_card,
@@ -56,7 +59,12 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
         aggregate_overview_items_with_prefs(&blocks_snap, &visible_dates, &color_prefs_snap);
 
     let mut start_quick_timer = false;
+    let mut tl_create_proj_req: Option<String> = None;
     let mut open_gap_create = false;
+    let ctx = crate::views::short_syntax_ui::local_parse_context();
+    let projects_snap = app.snap.projects.clone();
+    let known_tags = crate::views::short_syntax_ui::collect_known_tags_from_snap(&app.snap);
+    let focus_tl_inp = std::mem::take(&mut app.timeline_timer_focus_req);
     let mut open_colors_modal: Option<(TimelineColorTab, Option<String>)> = None;
     let mut clear_tag_color: Option<String> = None;
     let mut shift_delta = 0i64;
@@ -72,9 +80,9 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let accent = t.accent;
 
     ui.column().w_fill().gap(10).children(|ui| {
-        // 顶工具条：日期导航 + 日/周切换 + 缩放预设 + 命名快速开表/补录
+        // 顶工具条：日期导航 + 日/周切换 + 缩放预设 + 命名快速开表/补录（窄屏自动换行）
         ui.container(card_style(&t).p(12).gap(8)).children(|ui| {
-            ui.row()
+            ui.flow()
                 .w_fill()
                 .items_center()
                 .justify_between()
@@ -140,7 +148,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                 zoom_op = Some("workday");
                             }
                             if ui
-                                .button("24h")
+                                .button("全天")
                                 .ghost()
                                 .small()
                                 .tooltip("显示全天 00:00–24:00")
@@ -176,6 +184,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                     });
                 });
 
+            let mut tl_inp_resp: Option<cpui::Response> = None;
             ui.row()
                 .w_fill()
                 .items_center()
@@ -189,14 +198,18 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         .children(|ui| {
                             let inp = ui
                                 .text_input(&mut app.timeline_timer_draft)
-                                .placeholder("输入计时内容，支持 #标签 与 +项目…")
+                                .placeholder("输入计时内容，支持 #标签 +项目 @时间…")
                                 .small()
                                 .w(280)
                                 .response();
+                            if focus_tl_inp {
+                                ui.focus(&inp);
+                            }
                             timeline_input_focused = inp.focused();
                             if inp.submitted() {
                                 start_quick_timer = true;
                             }
+                            tl_inp_resp = Some(inp);
                             if ui
                                 .button("新建计时")
                                 .primary()
@@ -209,11 +222,40 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             }
                             ui.badge("多泳道并行").success();
                         });
-                    ui.text("拖轨道/空白建立区间 · 拖边缘调时 · 双击填缝/编辑 · Shift 1m微调")
+                    ui.text("拖轨道/空白建立区间 · 拖边缘调时 · 双击填缝/编辑 · 按住 Shift 按 1 分钟微调")
                         .text_sm()
                         .muted()
                         .truncate();
                 });
+
+            if !app.timeline_timer_draft.trim().is_empty() {
+                let parsed_tl =
+                    kejian_core::short_syntax::parse_rich(&app.timeline_timer_draft, &ctx);
+                crate::views::short_syntax_ui::render_parsed_preview_strip(
+                    ui,
+                    &parsed_tl,
+                    &projects_snap,
+                    false,
+                );
+            }
+            if let Some(tl_resp) = tl_inp_resp {
+                let tl_ac = crate::views::short_syntax_ui::render_autocomplete_popup(
+                    ui,
+                    "tl-ac",
+                    &tl_resp,
+                    &app.timeline_timer_draft,
+                    &projects_snap,
+                    &known_tags,
+                    true,
+                    &ctx,
+                );
+                if let Some(new_name) = tl_ac.create_project_name {
+                    tl_create_proj_req = Some(new_name);
+                }
+                if tl_ac.refocus_input {
+                    app.timeline_timer_focus_req = true;
+                }
+            }
         });
 
         // 双口径 + 并行状态 KPI 条
@@ -687,16 +729,478 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
         let (s, e) = find_gap_around(&app.snap.timeline_blocks, date, now_min_actual, now_opt);
         app.open_create_time_record_modal(date, s, e, false);
     }
+    if let Some(new_name) = tl_create_proj_req {
+        let _ = app.create_project_inline(&new_name);
+        app.timeline_timer_focus_req = true;
+    }
     if start_quick_timer {
-        let draft = std::mem::take(&mut app.timeline_timer_draft);
-        let title = if draft.trim().is_empty() {
-            "专注开发"
+        let trimmed = app.timeline_timer_draft.trim().to_string();
+        if trimmed.is_empty() {
+            app.timeline_timer_focus_req = true;
+            app.push_toast(
+                crate::bus::ToastTone::Warning,
+                "请输入计时内容后再开始计时",
+            );
         } else {
-            draft.trim()
-        };
-        app.start_quick_timer(title);
+            app.timeline_timer_draft.clear();
+            app.start_quick_timer(&trimmed);
+        }
     }
 
+    dispatch_canvas_and_ctx_actions(
+        app,
+        today,
+        now_min_actual,
+        canvas_actions,
+        ctx_menu_action,
+    );
+}
+
+/// 工作台右侧常驻时间轴抽屉（无外层 scroll，画布弹性填满，支持拖拽任务排块与单/双日自动切换）。
+pub fn render_workbench_pane(app: &mut KejianApp, ui: &mut Ui<'_>, layout: AdaptiveLayout) {
+    let t = ui.theme();
+    let border = t.border;
+    let danger = t.danger;
+    let accent = t.accent;
+    let warning = t.warning;
+    let success = t.success;
+    let radius_sm = t.radius_sm;
+    let unassigned_legend = Color::hex(app.snap.timeline_color_prefs.unassigned_color);
+    let planned_legend = Color::hex(app.snap.timeline_color_prefs.planned_color).alpha(0.6);
+    let fixed_legend = Color::hex(app.snap.timeline_color_prefs.fixed_color).alpha(0.55);
+
+    app.timeline_canvas
+        .sync_color_prefs(&app.snap.timeline_color_prefs);
+
+    let local_now = chrono::Local::now();
+    let today = local_now.date_naive();
+    let now_min_actual = (local_now.hour() * 60 + local_now.minute()) as i32;
+    let now_hhmm = local_now.format("%H:%M").to_string();
+
+    let dual = layout.workbench_dual_day;
+    let visible_dates: Vec<chrono::NaiveDate> = if dual {
+        vec![
+            app.timeline_anchor_date,
+            app.timeline_anchor_date + chrono::Duration::days(1),
+        ]
+    } else {
+        vec![app.timeline_anchor_date]
+    };
+    let blocks_snap = app.snap.timeline_blocks.clone();
+
+    let mut shift_delta = 0i64;
+    let mut jump_today = false;
+    let mut jump_now = false;
+    let mut zoom_op: Option<&'static str> = None;
+    let mut open_gap_create = false;
+    let mut open_fullscreen = false;
+    let mut req_tl_mode: Option<WorkbenchTimelineMode> = None;
+    let mut canvas_actions: Vec<TimelineCanvasAction> = Vec::new();
+    let mut ctx_menu_action: Option<TimelineCtxAction> = None;
+    let mut ctx_menu_active = false;
+    let mut dropped_task: Option<(DraggedTask, chrono::NaiveDate, i32)> = None;
+    let mut hover_preview: Option<(usize, i32, i32, String)> = None;
+    let mut ac_complete_timer: Option<(kejian_core::Id, Option<kejian_core::Id>)> = None;
+    let mut ac_stop_timer: Option<kejian_core::Id> = None;
+    let mut ac_start_next: Option<crate::state::TaskVm> = None;
+    let mut ac_schedule_next: Option<crate::state::TaskVm> = None;
+    let mut ac_checkin_habit: Option<kejian_core::Id> = None;
+    let mut ac_open_habits = false;
+
+    let running_first = app.snap.running_timers.first().cloned();
+    let next_task = app
+        .snap
+        .tasks
+        .iter()
+        .filter(|tk| !matches!(tk.status, kejian_core::TaskStatus::Done | kejian_core::TaskStatus::Dropped))
+        .min_by_key(|tk| match classify_task_msw(tk) {
+            MswBucket::Must => (0u8, -tk.priority),
+            MswBucket::Should => (1u8, -tk.priority),
+            MswBucket::Want => (2u8, -tk.priority),
+            MswBucket::Later => (3u8, -tk.priority),
+        })
+        .cloned();
+    let running_task_id = running_first.as_ref().and_then(|rt| {
+        app.snap
+            .timeline_blocks
+            .iter()
+            .find(|b| b.id == rt.id)
+            .and_then(|b| b.task_id)
+    });
+
+    ui.column().fill().bg(t.surface).children(|ui| {
+        // 顶栏：标题 + 现在胶囊 + 单/双日 + 补录 + 全屏展开
+        ui.row()
+            .w_fill()
+            .px(10)
+            .py(8)
+            .gap(6)
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                ui.row().gap(6).items_center().children(|ui| {
+                    ui.text("时间轴").text_size(13).font_bold();
+                    if now_jump_pill(ui, danger, radius_sm, &now_hhmm) {
+                        jump_now = true;
+                    }
+                });
+                ui.row().gap(3).items_center().children(|ui| {
+                    let cur_dual = dual;
+                    if ui
+                        .button(if cur_dual { "双日" } else { "单日" })
+                        .outline()
+                        .small()
+                        .tooltip("切换今日单列 / 今日+明日双列（拉宽分隔条亦自动展开）")
+                        .clicked()
+                    {
+                        req_tl_mode = Some(if cur_dual {
+                            WorkbenchTimelineMode::SingleDay
+                        } else {
+                            WorkbenchTimelineMode::DualDay
+                        });
+                    }
+                    if ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Plus)
+                        .icon_only()
+                        .tooltip("补录时间块 (N)")
+                        .clicked()
+                    {
+                        open_gap_create = true;
+                    }
+                    if ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Expand)
+                        .icon_only()
+                        .tooltip("全屏 7 日周视图与统计总览 (Alt+1)")
+                        .clicked()
+                    {
+                        open_fullscreen = true;
+                    }
+                });
+            });
+
+        // 次条：日期切换 + 图例 + 缩放
+        ui.row()
+            .w_fill()
+            .px(10)
+            .pb(6)
+            .gap(6)
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                ui.row().gap(2).items_center().children(|ui| {
+                    if ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ChevronLeft)
+                        .icon_only()
+                        .tooltip("前一天")
+                        .clicked()
+                    {
+                        shift_delta = -1;
+                    }
+                    if ui.button("今天").ghost().small().clicked() {
+                        jump_today = true;
+                    }
+                    if ui
+                        .button("")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ChevronRight)
+                        .icon_only()
+                        .tooltip("后一天")
+                        .clicked()
+                    {
+                        shift_delta = 1;
+                    }
+                });
+                ui.row().gap(8).items_center().children(|ui| {
+                    legend_dot(ui, unassigned_legend, "实");
+                    legend_dot(ui, planned_legend, "计");
+                    legend_dot(ui, fixed_legend, "固");
+                    if ui.button("−").ghost().small().tooltip("缩小").clicked() {
+                        zoom_op = Some("out");
+                    }
+                    if ui.button("+").ghost().small().tooltip("放大").clicked() {
+                        zoom_op = Some("in");
+                    }
+                });
+            });
+
+        divider_h(ui, border);
+
+        // 弹性主画布（严禁外包 scroll，保证坐标与命中 1:1）
+        let rev = app.timeline_canvas.paint_revision(
+            &blocks_snap,
+            &visible_dates,
+            now_min_actual,
+            app.settings.dark_mode,
+            app.settings.accent_seed,
+        );
+        let resp = ui
+            .custom_area(TIMELINE_CANVAS_TAG, Sizing::FILL, Sizing::FILL)
+            .focusable()
+            .track_pointer()
+            .opaque()
+            .revision(rev)
+            .response();
+
+        let rect = resp.rect();
+        let allow_kb = resp.focused() && !app.header_text_focused;
+        canvas_actions = app.timeline_canvas.handle_ui(
+            ui,
+            &resp,
+            &blocks_snap,
+            &visible_dates,
+            today,
+            now_min_actual,
+            allow_kb,
+        );
+
+        let mut drop_tgt = ui.drop_target::<DraggedTask>(&resp);
+        if drop_tgt.hovered()
+            && let Some((rx, ry)) = drop_tgt.pointer_relative()
+            && let Some((col, date, start_min)) = app
+                .timeline_canvas
+                .drop_slot_from_relative(rect.w, rect.h, &visible_dates, rx, ry)
+            && let Some(payload) = drop_tgt.payload().cloned()
+        {
+            let dur = payload.estimate_minutes.clamp(15, 180);
+            hover_preview = Some((col, start_min, (start_min + dur).min(1440), payload.title));
+            if let Some(dropped) = drop_tgt.drop() {
+                dropped_task = Some((dropped, date, start_min));
+            }
+        }
+
+        render_canvas_context_menu(
+            ui,
+            &resp,
+            app.timeline_canvas.context_target().cloned(),
+            &blocks_snap,
+            &mut ctx_menu_action,
+            &mut open_gap_create,
+            &mut zoom_op,
+            &mut ctx_menu_active,
+        );
+
+        divider_h(ui, border);
+
+        // 底部常驻行动卡（借鉴 Lunatask NEXT HABIT：计时中 / 下一步建议 / 今日功课微入口）
+        let due_habit = if app.snap.gamification.enabled {
+            app.snap
+                .habits
+                .iter()
+                .find(|h| h.due_today && !h.done_today)
+                .map(|h| (h.id, h.title.clone(), h.streak))
+        } else {
+            None
+        };
+
+        ui.container(Style::column().w_fill().p(10).gap(6).bg(t.muted.alpha(0.55)))
+            .children(|ui| {
+                if let Some(ref rt) = running_first {
+                    ui.row()
+                        .w_fill()
+                        .gap(6)
+                        .items_center()
+                        .justify_between()
+                        .children(|ui| {
+                            ui.badge("计时中").danger();
+                            ui.text(&rt.title).text_sm().font_semibold().w(Sizing::FILL).truncate();
+                            ui.text(fmt_hms(rt.elapsed_secs)).text_sm().font_bold().mono();
+                        });
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        if ui
+                            .button("完成并停表")
+                            .primary()
+                            .small()
+                            .w_fill()
+                            .icon(IconName::Check)
+                            .clicked()
+                        {
+                            ac_complete_timer = Some((rt.id, running_task_id));
+                        }
+                        if ui
+                            .button("停止")
+                            .outline()
+                            .small()
+                            .w_fill()
+                            .clicked()
+                        {
+                            ac_stop_timer = Some(rt.id);
+                        }
+                    });
+                } else if let Some(ref nt) = next_task {
+                    ui.row()
+                        .w_fill()
+                        .gap(6)
+                        .items_center()
+                        .justify_between()
+                        .children(|ui| {
+                            ui.badge("下一步").tone(Tone::Warning);
+                            ui.text(&nt.title).text_sm().font_semibold().w(Sizing::FILL).truncate();
+                            ui.text(fmt_minutes(nt.estimate_minutes))
+                                .text_sm()
+                                .muted()
+                                .mono();
+                        });
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        if ui
+                            .button("开始计时")
+                            .primary()
+                            .small()
+                            .w_fill()
+                            .icon(IconName::Play)
+                            .clicked()
+                        {
+                            ac_start_next = Some(nt.clone());
+                        }
+                        if ui
+                            .button("排入今日")
+                            .outline()
+                            .small()
+                            .w_fill()
+                            .icon(IconName::Calendar)
+                            .clicked()
+                        {
+                            ac_schedule_next = Some(nt.clone());
+                        }
+                    });
+                } else {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.icon(IconName::Check).size(14).text_color(success);
+                        ui.text("当前待办已清空，享受专注或休息吧").text_sm().muted();
+                    });
+                }
+                if running_first.is_none()
+                    && let Some((hid, ref htitle, hstreak)) = due_habit
+                {
+                    ui.row()
+                        .w_fill()
+                        .gap(6)
+                        .items_center()
+                        .justify_between()
+                        .children(|ui| {
+                            ui.badge(format!("功课 · {hstreak}日")).tone(Tone::Success);
+                            ui.text(htitle).text_sm().muted().w(Sizing::FILL).truncate();
+                            if ui
+                                .button("打卡")
+                                .outline()
+                                .small()
+                                .icon(IconName::Check)
+                                .clicked()
+                            {
+                                ac_checkin_habit = Some(hid);
+                            }
+                            if ui.button("全部").ghost().small().clicked() {
+                                ac_open_habits = true;
+                            }
+                        });
+                }
+            });
+    });
+
+    app.timeline_canvas.drop_preview = hover_preview;
+    app.context_menu_open_this_frame |= ctx_menu_active;
+    let _ = (accent, warning);
+
+    if let Some((dragged, date, start_min)) = dropped_task {
+        app.timeline_canvas.drop_preview = None;
+        app.schedule_task_on_timeline(dragged, date, start_min);
+    }
+    if shift_delta != 0 {
+        app.timeline_shift_period(shift_delta);
+    }
+    if jump_today {
+        app.timeline_jump_today();
+    }
+    if jump_now {
+        app.timeline_jump_today();
+        app.timeline_canvas.focus_minute(now_min_actual as f32);
+    }
+    if let Some(op) = zoom_op {
+        match op {
+            "in" => app.timeline_canvas.zoom_around(1.25, 0.5),
+            "out" => app.timeline_canvas.zoom_around(0.8, 0.5),
+            "workday" => app.timeline_canvas.fit_workday(),
+            "fullday" => app.timeline_canvas.fit_full_day(),
+            _ => {}
+        }
+    }
+    if let Some(mode) = req_tl_mode {
+        app.workbench_tl_mode = mode;
+        if mode == WorkbenchTimelineMode::DualDay && app.settings.workbench_right_w < 500.0 {
+            app.settings.workbench_right_w = 520.0;
+            app.persist_settings();
+        } else if mode == WorkbenchTimelineMode::SingleDay && app.settings.workbench_right_w > 460.0
+        {
+            app.settings.workbench_right_w = 368.0;
+            app.persist_settings();
+        }
+    }
+    if open_fullscreen {
+        app.active_tab = Tab::Timeline;
+        app.timeline_range = TimelineRange::Week;
+    }
+    if open_gap_create {
+        let date = app.timeline_anchor_date;
+        let now_opt = (date == today).then_some(now_min_actual);
+        let (s, e) = find_gap_around(&app.snap.timeline_blocks, date, now_min_actual, now_opt);
+        app.open_create_time_record_modal(date, s, e, false);
+    }
+    if let Some((entry_id, tid_opt)) = ac_complete_timer {
+        app.stop_timer(entry_id);
+        if let Some(tid) = tid_opt {
+            app.set_task_status(tid, kejian_core::TaskStatus::Done);
+        }
+    } else if let Some(entry_id) = ac_stop_timer {
+        app.stop_timer(entry_id);
+    } else if let Some(hid) = ac_checkin_habit {
+        app.checkin_habit(hid, "pos");
+    } else if ac_open_habits {
+        app.active_tab = Tab::Tasks;
+        app.workbench_center_view = crate::state::WorkbenchCenterView::HabitsRewards;
+    } else if let Some(nt) = ac_start_next {
+        app.start_task_timer(&nt);
+    } else if let Some(nt) = ac_schedule_next {
+        let rounded = ((now_min_actual + 14) / 15) * 15;
+        let (target_date, start_min) = if rounded >= 23 * 60 {
+            (today + chrono::Duration::days(1), 9 * 60)
+        } else {
+            (today, rounded)
+        };
+        let dragged = DraggedTask {
+            task_id: nt.id,
+            title: nt.title,
+            estimate_minutes: nt.estimate_minutes,
+            project_id: nt.project_id,
+            project_name: nt.project_name,
+        };
+        app.schedule_task_on_timeline(dragged, target_date, start_min);
+    }
+
+    dispatch_canvas_and_ctx_actions(
+        app,
+        today,
+        now_min_actual,
+        canvas_actions,
+        ctx_menu_action,
+    );
+}
+
+fn dispatch_canvas_and_ctx_actions(
+    app: &mut KejianApp,
+    today: chrono::NaiveDate,
+    now_min_actual: i32,
+    canvas_actions: Vec<TimelineCanvasAction>,
+    ctx_menu_action: Option<TimelineCtxAction>,
+) {
     for act in canvas_actions {
         match act {
             TimelineCanvasAction::OpenCreateDialog {
@@ -715,7 +1219,22 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                 end_min,
             } => app.commit_timeline_block_time(block_id, date, start_min, end_min),
             TimelineCanvasAction::DeleteBlock { block_id } => {
-                app.delete_timeline_block(block_id);
+                let confirmed = app
+                    .pending_delete_timeline_block
+                    .is_some_and(|(id, at)| {
+                        id == block_id && at.elapsed() < std::time::Duration::from_secs(5)
+                    });
+                if confirmed {
+                    app.pending_delete_timeline_block = None;
+                    app.delete_timeline_block(block_id);
+                } else {
+                    app.pending_delete_timeline_block =
+                        Some((block_id, std::time::Instant::now()));
+                    app.push_toast(
+                        crate::bus::ToastTone::Warning,
+                        "再按一次 Delete/Backspace 确认删除该时间记录（Esc 取消）",
+                    );
+                }
             }
             TimelineCanvasAction::JumpToTask { task_id } => app.jump_to_task(task_id),
         }
@@ -730,7 +1249,10 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
             TimelineCtxAction::Duplicate(id) => app.duplicate_timeline_block(id),
             TimelineCtxAction::SnapPrev(id) => app.snap_timeline_block_to_neighbor(id, true),
             TimelineCtxAction::SnapNext(id) => app.snap_timeline_block_to_neighbor(id, false),
-            TimelineCtxAction::Delete(id) => app.delete_timeline_block(id),
+            TimelineCtxAction::Delete(id) => {
+                app.pending_delete_timeline_block = None;
+                app.delete_timeline_block(id);
+            }
             TimelineCtxAction::ClearEntryColor(id) => app.set_entry_color_override(id, None),
             TimelineCtxAction::EditTagColor(tg) => {
                 app.open_timeline_colors_modal(TimelineColorTab::Tags, Some(tg));
@@ -831,7 +1353,7 @@ fn render_canvas_context_menu(
                             }
                         }
                         BlockKind::Fixed => {
-                            let _ = ui.menu_item("固定日程（不可拖拽）");
+                            let _ = ui.menu_item("固定日程（不可拖拽）").disabled(true);
                         }
                     }
                 }
@@ -851,7 +1373,7 @@ fn render_canvas_context_menu(
                 if ui.menu_item("聚焦工作时段 (08:00–19:00)").clicked() {
                     *zoom_op = Some("workday");
                 }
-                if ui.menu_item("显示全天 (24h)").clicked() {
+                if ui.menu_item("显示全天").clicked() {
                     *zoom_op = Some("fullday");
                 }
             }

@@ -77,7 +77,7 @@ async fn export_import_export_is_byte_identical() {
         .save_body(
             org,
             a.id,
-            "- [ ] 写周报 +sjgl #周报 ^t_abcd1234\n- @time 09:00-10:30 晨会 ^e_abcd5678\n\n[[另一篇 笔记]]",
+            "- [ ] 写周报 +kejian #周报 ^t_abcd1234\n- @time 09:00-10:30 晨会 ^e_abcd5678\n\n[[另一篇 笔记]]",
             "加任务",
             alice,
             None,
@@ -140,7 +140,7 @@ async fn export_import_export_is_byte_identical() {
     assert!(!c2.auto_extract_tasks);
     assert!(c2.pinned && c2.archived);
 
-    // 同库幂等重导入（upsert 已有 sjgl_id → 更新而非新建）
+    // 同库幂等重导入（upsert 已有 kejian_id → 更新而非新建）
     let before = svc2.list_notes(org2, alice2, true).await.unwrap().len();
     for i in &imported {
         svc2.upsert_imported_note(i, org2, alice2).await.unwrap();

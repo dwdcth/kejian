@@ -14,11 +14,14 @@
 //! - [`fs_sync`]：`.md` 目录导出/导入（YAML frontmatter 往返）。
 //! - [`fence`]：围栏代码块感知的行遍历器（directives 与 wiki_links 共用）。
 
-/// 上游文档引擎的再导出：sjgl 其余 crate 一律经此处使用 fdl_core，
+/// 上游文档引擎的再导出：kejian 其余 crate 一律经此处使用 fdl_core，
 /// 不直接依赖 upstream 快照（单一上游边界，便于升级与审计）。
 pub use fdl_core;
 
+pub mod chart_adapters;
+pub mod code_highlight;
 pub mod database;
+pub mod diagram_render;
 pub mod directives;
 pub mod engine;
 pub mod entities;
@@ -29,12 +32,28 @@ pub mod math_render;
 pub mod rich_editor;
 pub mod sanitize;
 pub mod service;
+#[cfg(feature = "raster")]
+pub mod svg_raster;
 
+pub use code_highlight::{
+    code_lang_display_label, detect_code_lang, highlight_code_spans, highlight_code_to_safe_html,
+    is_auto_code_lang, is_explicit_plain_lang, resolve_code_lang_token,
+    resolve_effective_code_lang, CodeHighlightSpan, CodeLangOption, ResolvedCodeLang,
+    CODE_LANG_OPTIONS,
+};
 pub use database::{
     default_notion_db, is_inline_db_tag, is_inline_toc_tag, parse_inline_db, serialize_inline_db,
-    INLINE_DB_TAG, INLINE_TOC_TAG, LEGACY_INLINE_DB_TAG, LEGACY_INLINE_TOC_TAG,
+    INLINE_DB_TAG, INLINE_TOC_TAG,
 };
-pub use math_render::render_latex_unicode;
+pub use diagram_render::{
+    detect_diagram_kind, diagram_kind_label, diagram_kind_slug, render_diagram_svg, DiagramKind,
+    RenderedDiagramSvg,
+};
+pub use math_render::{render_latex_svg, render_latex_unicode, RenderedMathSvg};
+#[cfg(feature = "raster")]
+pub use svg_raster::{
+    rasterize_math_to_rgba, rasterize_svg_to_rgba, RasterizedBitmap, RasterizedMathBitmap,
+};
 
 pub use directives::{
     anchor_for, line_hash, parse_note_directives, sync_docxml_directives, sync_note_directives,

@@ -1,6 +1,6 @@
 //! 统一错误与结果类型（跨 crate 冻结契约，M0 定稿）。
 //!
-//! 所有 sjgl crate 的 `Result` 一律 `KejianResult<T>`；错误在 crate 边界
+//! 所有 kejian crate 的 `Result` 一律 `KejianResult<T>`；错误在 crate 边界
 //! 透传（`#[from]` 各底层错误），到 `kejian-server`/`kejian-ui` 层再映射
 //! HTTP 状态 / 用户文案。**Wave 1 子代理不得修改本文件。**
 

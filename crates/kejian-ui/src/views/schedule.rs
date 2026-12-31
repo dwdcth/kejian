@@ -21,7 +21,6 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
 
     let mut do_preview = false;
     let mut do_apply = false;
-    let mut do_export_proj = false;
     let mut jump_task: Option<kejian_core::Id> = None;
     let mut toggle_pin: Option<kejian_core::Id> = None;
     let mut start_task_timer: Option<kejian_core::Id> = None;
@@ -29,7 +28,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
 
     ui.column().w_fill().gap(12).children(|ui| {
         ui.container(card_style(&t).p(12)).children(|ui| {
-            ui.row()
+            ui.flow()
                 .w_fill()
                 .items_center()
                 .justify_between()
@@ -37,7 +36,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                 .children(|ui| {
                     ui.row().gap(8).items_center().children(|ui| {
                         ui.text("自动排班与甘特图").text_size(18).font_bold();
-                        ui.badge("utf8proj CPM + 15min 装箱").primary();
+                        ui.badge("关键路径自动排班 · 15 分钟步长").primary();
                     });
                     ui.row().gap(8).items_center().children(|ui| {
                         if ui.button("预览排班").outline().small().icon(IconName::Refresh).clicked() {
@@ -45,9 +44,6 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         }
                         if ui.button("应用排班").primary().small().icon(IconName::Check).clicked() {
                             do_apply = true;
-                        }
-                        if ui.button("导出 .proj").ghost().small().icon(IconName::Download).clicked() {
-                            do_export_proj = true;
                         }
                     });
                 });
@@ -69,6 +65,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
             let canvas_h = (header_h + (sched.bars.len().max(4) as f32) * row_h + 16.0).max(220.0);
 
             ui.canvas(Sizing::FILL, Sizing::Fixed(canvas_h))
+                .pointer_events_none()
                 .paint(move |p| {
                     let (w, h) = p.size();
                     if w < 20.0 || h < 20.0 {
@@ -89,10 +86,11 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             p.rect(Rect::new(x, 0.0, day_w, h), pt.muted.alpha(0.5));
                         }
                     }
+                    let label_step = if day_w < 56.0 { 2 } else { 1 };
                     for d in 0..=days as usize {
                         let x = label_w + d as f32 * day_w;
                         p.line((x, 0.0), (x, h), 1.0, pt.border.alpha(0.65));
-                        if d < days as usize {
+                        if d < days as usize && d % label_step == 0 {
                             p.text(
                                 Font::mono(10.0),
                                 (x + 5.0, 7.0),
@@ -156,10 +154,10 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
         // 预览 diff 列表
         ui.container(card_style(&t)).children(|ui| {
             ui.row().w_fill().items_center().justify_between().children(|ui| {
-                ui.text(format!("排班变更预览 diff ({})", sched.preview_changes.len()))
+                ui.text(format!("排班变更预览 ({})", sched.preview_changes.len()))
                     .text_size(14)
                     .font_semibold();
-                ui.text("默认保护手动锁定块（schedule_pinned）")
+                ui.text("默认保护手动锁定的排班块")
                     .text_sm()
                     .muted();
             });
@@ -273,9 +271,6 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
     if do_apply {
         app.apply_schedule();
     }
-    if do_export_proj {
-        app.request_export_dialog(crate::bus::ExportKind::Proj);
-    }
     if let Some(tid) = jump_task {
         app.jump_to_task(tid);
     }
@@ -313,7 +308,9 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
                     ui.container(inner_card_style(&t).p(10).gap(4)).children(|ui| {
                         ui.row().gap(6).items_center().children(|ui| {
                             ui.badge(&diag.code).tone(tone);
-                            ui.text(diag.severity.as_str()).text_sm().muted().mono();
+                            ui.text(crate::theme::severity_label_zh(diag.severity))
+                                .text_sm()
+                                .muted();
                         });
                         ui.text(&diag.message).text_sm();
                     });

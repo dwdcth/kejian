@@ -10,7 +10,7 @@
 //! - 所见即所得模式下支持 Word 风格格式栏、选区悬浮条、`/` 斜杠菜单与块级菜单。
 
 use cpui::{Color, IconName, Sizing, Style, Tone, Ui};
-use kejian_notes::{database, render_latex_unicode, RichBlockKind};
+use kejian_notes::{database, RichBlockKind};
 
 use crate::app::KejianApp;
 use crate::rich_canvas::{CanvasAction, NOTE_CANVAS_TAG};
@@ -33,6 +33,7 @@ enum ToolbarOp {
     ExitContainer,
     InsertDatabase,
     InsertEquation,
+    InsertInlineEquation,
     InsertImage,
     InsertTimeEntry,
     ToggleBold,
@@ -263,7 +264,8 @@ pub fn render_left_sidebar(app: &mut KejianApp, ui: &mut Ui<'_>) {
             divider_h(ui, border);
 
             // 可滚动内容区：目录树 或 标签视图
-            ui.scroll().fill().children(|ui| match sidebar_mode {
+            ui.key(("note-sidebar-scroll", sidebar_mode as u8), |ui| {
+                ui.scroll().fill().children(|ui| match sidebar_mode {
                 NotesSidebarMode::Tree => {
                     ui.column().w_fill().p(6).gap(2).children(|ui| {
                         if rows.is_empty() {
@@ -513,6 +515,7 @@ pub fn render_left_sidebar(app: &mut KejianApp, ui: &mut Ui<'_>) {
                     });
                 }
             });
+            });
 
             // 底部当前选中项管理栏（重命名 / 删除 / 移至）
             if let Some((tid, ttitle, is_folder, cur_parent)) = active_target_info {
@@ -682,9 +685,6 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let mut toggle_style_picker = false;
     let mut pending_icon: Option<Option<&'static str>> = None;
     let mut pending_cover: Option<Option<&'static str>> = None;
-    let mut apply_eq = false;
-    let mut cancel_eq = false;
-    let mut append_eq_sym: Option<&'static str> = None;
     let mut apply_db_cell = false;
     let mut delete_db_row = false;
     let mut cancel_db_cell = false;
@@ -717,7 +717,6 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let mut ctx_menu_active = false;
     let mut click_save = false;
     let mut click_timer_note = false;
-    let mut click_export_md = false;
     let mut toggle_auto_extract: Option<bool> = None;
     let mut switch_mode: Option<NoteEditorMode> = None;
     let mut start_directive_timer: Option<(String, Option<String>)> = None;
@@ -1049,9 +1048,6 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                         {
                                             tab_copy_wl = Some(n_title.clone());
                                         }
-                                        if ui.menu_item("导出 .md").clicked() {
-                                            click_export_md = true;
-                                        }
                                         ui.menu_separator();
                                         if ui
                                             .menu_item("设置图标与封面")
@@ -1082,7 +1078,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             if if app.show_page_style_picker {
                                 style_btn.primary().small().tooltip("收起页面图标与封面设置").clicked()
                             } else {
-                                style_btn.ghost().small().tooltip("设置 Notion 风格页面图标与封面").clicked()
+                                style_btn.ghost().small().tooltip("设置页面图标与封面").clicked()
                             } {
                                 toggle_style_picker = true;
                             }
@@ -1133,7 +1129,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             let mut auto_ext = note.auto_extract_tasks;
                             if ui
                                 .switch(&mut auto_ext, "自动提取任务")
-                                .tooltip("D13：保存时提取 - [ ] 与 - @time 行并附加行尾短锚点")
+                                .tooltip("保存时自动提取 - [ ] 待办与 - @time 工时行")
                                 .changed()
                             {
                                 toggle_auto_extract = Some(auto_ext);
@@ -1163,15 +1159,6 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             .clicked()
                         {
                             click_save = true;
-                        }
-                        if ui
-                            .button("导出 .md")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Download)
-                            .clicked()
-                        {
-                            click_export_md = true;
                         }
                     });
                 });
@@ -1250,9 +1237,32 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
         if let Some(ref note) = active_note {
             match editor_mode {
                 NoteEditorMode::Wysiwyg => {
-                    // Word 风格紧凑格式工具栏（单行紧凑排布，窄窗自动折行）
+                    // Word 风格紧凑格式工具栏（只读模式下收敛为说明条 + 查找按钮，避免点击无效）
                     ui.container(card_style(&t).p(6).gap(4)).children(|ui| {
-                        ui.flow().w_fill().gap(2).items_center().children(|ui| {
+                        if read_only {
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .justify_between()
+                                .gap(8)
+                                .children(|ui| {
+                                    ui.row().gap(8).items_center().children(|ui| {
+                                        ui.badge("只读阅读模式").tone(Tone::Neutral);
+                                        ui.text("点击右上角「编辑」可修改文档内容")
+                                            .text_sm()
+                                            .muted();
+                                    });
+                                    if toolbar_btn_tip(
+                                        ui,
+                                        "查找",
+                                        "文内查找 (Ctrl/Cmd+F)",
+                                        app.note_find_open,
+                                    ) {
+                                        toggle_find = true;
+                                    }
+                                });
+                        } else {
+                            ui.flow().w_fill().gap(2).items_center().children(|ui| {
                             if toolbar_btn(
                                 ui,
                                 "正文",
@@ -1325,11 +1335,24 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             ) {
                                 toolbar_op = Some(ToolbarOp::InsertOrAddColumn);
                             }
-                            if toolbar_btn_tip(ui, "数据库", "插入 Notion 内联数据库（表格/看板/公式）", false) {
+                            if toolbar_btn_tip(ui, "数据库", "插入内联数据库（表格 / 看板 / 公式）", false) {
                                 toolbar_op = Some(ToolbarOp::InsertDatabase);
                             }
-                            if toolbar_btn_tip(ui, "∑ 公式", "插入块级 LaTeX 公式卡片", false) {
+                            if toolbar_btn_tip(
+                                ui,
+                                "∑ 公式",
+                                "插入块级 LaTeX 公式卡片（也可空行输入 $$ 回车）",
+                                false,
+                            ) {
                                 toolbar_op = Some(ToolbarOp::InsertEquation);
+                            }
+                            if toolbar_btn_tip(
+                                ui,
+                                "ƒx 行内",
+                                "插入行内 LaTeX 公式（也可直接输入 $公式$ 或 /行内公式）",
+                                false,
+                            ) {
+                                toolbar_op = Some(ToolbarOp::InsertInlineEquation);
                             }
                             if toolbar_btn(ui, "插图", false) {
                                 toolbar_op = Some(ToolbarOp::InsertImage);
@@ -1373,6 +1396,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                 toggle_find = true;
                             }
                         });
+                        }
 
                         if app.note_find_open {
                             if ui.shortcut_pressed(cpui::Shortcut::new(cpui::Key::F3).shift()) {
@@ -1544,57 +1568,6 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         }
                     });
 
-                    // 内联 LaTeX 公式编辑条（点击公式卡片或行内公式胶囊唤起）
-                    if !read_only && let Some((_pos, ref mut eq_src)) = app.editing_equation {
-                        let preview = render_latex_unicode(eq_src);
-                        ui.container(card_style(&t).p(8).gap(6)).children(|ui| {
-                            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                ui.badge("∑ 公式编辑").tone(Tone::Accent);
-                                let inp = ui
-                                    .text_input(eq_src)
-                                    .placeholder(r"输入 LaTeX 公式，例如 \frac{a+b}{c} = \sqrt{x}")
-                                    .small()
-                                    .w_fill();
-                                if inp.submitted() {
-                                    apply_eq = true;
-                                }
-                                if ui.button("应用").primary().small().clicked() {
-                                    apply_eq = true;
-                                }
-                                if ui.button("取消").ghost().small().clicked() {
-                                    cancel_eq = true;
-                                }
-                            });
-                            ui.row()
-                                .w_fill()
-                                .gap(8)
-                                .items_center()
-                                .justify_between()
-                                .children(|ui| {
-                                    ui.flow().gap(3).items_center().children(|ui| {
-                                        for (lbl, sym) in [
-                                            ("分式", r"\frac{a}{b}"),
-                                            ("求和", r"\sum_{i=1}^n"),
-                                            ("根号", r"\sqrt{x}"),
-                                            ("α", r"\alpha"),
-                                            ("β", r"\beta"),
-                                            ("≤", r"\le"),
-                                        ] {
-                                            ui.key(format!("eq-sym-{lbl}"), |ui| {
-                                                if ui.button(lbl).outline().small().clicked() {
-                                                    append_eq_sym = Some(sym);
-                                                }
-                                            });
-                                        }
-                                    });
-                                    ui.text(format!("预览：{preview}"))
-                                        .text_sm()
-                                        .font_semibold()
-                                        .truncate();
-                                });
-                        });
-                    }
-
                     // 内联数据库单元格编辑条
                     if !read_only
                         && let Some((_bid, _rid, _fid, ref fname, ref mut val_buf)) =
@@ -1759,53 +1732,122 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                     }
 
                     // 单一原生所见即所得文档画布（`/` 命令、`[[` 双链下拉、块菜单、图片尺寸条与选区气泡均画布内浮渲染）
-                    ui.container(card_style(&t).p(6)).children(|ui| {
-                        let (_, win_h) = ui.window_size();
-                        let canvas_vp_h =
-                            (win_h - if focus_mode { 280.0 } else { 368.0 }).max(432.0);
-                        active_canvas_vp_h = canvas_vp_h;
-                        let mut canvas_rect_opt = None;
-                        let ((), scroll_resp) =
-                            ui.scroll().w_fill().h(canvas_vp_h).children_with_response(|ui| {
-                                let resp = ui
-                                    .custom_area(
-                                        NOTE_CANVAS_TAG,
-                                        Sizing::FILL,
-                                        app.note_canvas.content_height().max(canvas_vp_h),
-                                    )
-                                    .ime()
-                                    .keys(&[
-                                        cpui::Key::Tab,
-                                        cpui::Key::Escape,
-                                        cpui::Key::PageUp,
-                                        cpui::Key::PageDown,
-                                    ])
-                                    .track_pointer()
-                                    .opaque()
-                                    .rounded(radius_sm)
-                                    .revision(app.note_canvas.paint_rev(dark))
-                                    .response();
-                                canvas_rect_opt = Some(resp.rect());
-                                canvas_actions = app.note_canvas.handle_ui(ui, &resp);
-                            });
-                        if let Some(target_y) = app.pending_note_scroll_y.take() {
-                            let y = target_y.max(0.0);
-                            ui.set_scroll_offset(&scroll_resp, y);
-                            app.last_notes_scroll_y = y;
-                        } else if app.note_canvas.consumed_wheel_this_frame() {
-                            ui.set_scroll_offset(&scroll_resp, app.last_notes_scroll_y);
-                        } else {
-                            app.last_notes_scroll_y = ui.scroll_offset(&scroll_resp);
-                        }
-                        if let Some(cr) = canvas_rect_opt {
-                            let sr = scroll_resp.rect();
-                            if sr.h > 1.0 && cr.w > 1.0 {
-                                let top = (sr.y - cr.y).max(0.0);
-                                let bottom = (sr.y + sr.h - cr.y).min(cr.h).max(top + 80.0);
-                                active_vis_range = (top, bottom);
-                                app.note_canvas.set_visible_viewport(top, bottom);
+                    ui.key("note-wysiwyg-canvas", |ui| {
+                        ui.container(card_style(&t).p(6)).children(|ui| {
+                            let (_, win_h) = ui.window_size();
+                            let canvas_vp_h =
+                                (win_h - if focus_mode { 280.0 } else { 368.0 }).max(432.0);
+                            active_canvas_vp_h = canvas_vp_h;
+                            // 在 custom_area.revision() 计算与 paint() 之前先同步预估滚动视口，防止快速跳转/滚轮后首帧裁空
+                            let pre_scroll = app
+                                .pending_note_scroll_y
+                                .or(app.note_scroll_guard.map(|(y, _)| y))
+                                .unwrap_or(app.last_notes_scroll_y)
+                                .max(0.0);
+                            app.note_canvas
+                                .set_visible_viewport(pre_scroll, pre_scroll + canvas_vp_h);
+                            let canvas_was_focused = app.note_canvas.is_focused();
+                            let mut canvas_rect_opt = None;
+                            let mut canvas_focused_now = false;
+                            let mut canvas_pressed_now = false;
+                            let ((), scroll_resp) =
+                                ui.scroll().w_fill().h(canvas_vp_h).children_with_response(|ui| {
+                                    let resp = ui
+                                        .custom_area(
+                                            NOTE_CANVAS_TAG,
+                                            Sizing::FILL,
+                                            app.note_canvas.content_height().max(canvas_vp_h),
+                                        )
+                                        .ime()
+                                        .keys(&[
+                                            cpui::Key::Tab,
+                                            cpui::Key::Escape,
+                                            cpui::Key::PageUp,
+                                            cpui::Key::PageDown,
+                                        ])
+                                        .track_pointer()
+                                        .opaque()
+                                        .rounded(radius_sm)
+                                        .revision(app.note_canvas.paint_rev(dark))
+                                        .response();
+                                    canvas_rect_opt = Some(resp.rect());
+                                    canvas_focused_now = resp.focused();
+                                    canvas_pressed_now = resp.pressed();
+                                    canvas_actions = app.note_canvas.handle_ui(ui, &resp);
+                                });
+                            let current_scroll_y = ui.scroll_offset(&scroll_resp);
+                            let wheel_active = ui.input().scroll.abs() > 0.01
+                                && !app.note_canvas.consumed_wheel_this_frame();
+                            let applied_pending =
+                                if let Some(target_y) = app.pending_note_scroll_y.take() {
+                                    let y = target_y.max(0.0);
+                                    ui.set_scroll_offset(&scroll_resp, y);
+                                    app.last_notes_scroll_y = y;
+                                    true
+                                } else if app.note_canvas.consumed_wheel_this_frame() {
+                                    ui.set_scroll_offset(&scroll_resp, app.last_notes_scroll_y);
+                                    false
+                                } else if let Some((guard_y, rem)) = app.note_scroll_guard {
+                                    if wheel_active || ui.input().down {
+                                        app.note_scroll_guard = None;
+                                        app.last_notes_scroll_y = current_scroll_y;
+                                        false
+                                    } else if (current_scroll_y - guard_y).abs() <= 1.5 {
+                                        app.note_scroll_guard = None;
+                                        app.last_notes_scroll_y = current_scroll_y;
+                                        false
+                                    } else {
+                                        ui.set_scroll_offset(&scroll_resp, guard_y);
+                                        if rem > 1 {
+                                            app.last_notes_scroll_y = guard_y;
+                                            app.note_scroll_guard = Some((guard_y, rem - 1));
+                                            ui.request_repaint();
+                                        } else {
+                                            app.note_scroll_guard = None;
+                                            app.last_notes_scroll_y = if current_scroll_y > 1.0 {
+                                                current_scroll_y
+                                            } else {
+                                                guard_y
+                                            };
+                                        }
+                                        true
+                                    }
+                                } else if !canvas_was_focused
+                                    && canvas_focused_now
+                                    && !canvas_pressed_now
+                                    && !ui.input().down
+                                    && !wheel_active
+                                    && app.last_notes_scroll_y > 1.0
+                                    && current_scroll_y < 1.0
+                                {
+                                    // 非指针获焦（Tab / 弹窗 Esc 恢复焦点）触发 CPUI reveal_focused 将长画布归零时兜底恢复
+                                    let saved_y = app.last_notes_scroll_y;
+                                    ui.set_scroll_offset(&scroll_resp, saved_y);
+                                    app.note_scroll_guard = Some((saved_y, 4));
+                                    ui.request_repaint();
+                                    true
+                                } else {
+                                    app.last_notes_scroll_y = current_scroll_y;
+                                    false
+                                };
+                            if let Some(cr) = canvas_rect_opt {
+                                let sr = scroll_resp.rect();
+                                if sr.h > 1.0 && cr.w > 1.0 {
+                                    let post_top = if applied_pending {
+                                        app.last_notes_scroll_y
+                                    } else {
+                                        app.last_notes_scroll_y.max((sr.y - cr.y).max(0.0))
+                                    };
+                                    let post_bottom =
+                                        (post_top + sr.h.max(canvas_vp_h)).max(post_top + 80.0);
+                                    active_vis_range = (post_top, post_bottom);
+                                    app.note_canvas.set_visible_viewport(post_top, post_bottom);
+                                    if (post_top - pre_scroll).abs() > 1.0 {
+                                        ui.request_repaint();
+                                    }
+                                }
                             }
-                        }
+                        });
                     });
 
                     // 底部思源风格状态栏（字数 / 块数 / 待办完成度 / 双链数）
@@ -1832,7 +1874,8 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         });
                 }
                 NoteEditorMode::SourceSplit => {
-                    ui.row().w_fill().gap(10).items_stretch().children(|ui| {
+                    ui.key("note-source-split", |ui| {
+                        ui.row().w_fill().gap(10).items_stretch().children(|ui| {
                         // 左：源码编辑（增加底部留白，避免末行贴边框）
                         ui.container(card_style(&t).p(12).pb(16).gap(8).w_fill())
                             .children(|ui| {
@@ -1889,9 +1932,9 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                                 .font_semibold();
                                         });
                                         ui.badge(if note.auto_extract_tasks {
-                                            "D13 已开启"
+                                            "自动提取已开启"
                                         } else {
-                                            "D13 已关闭"
+                                            "自动提取已关闭"
                                         })
                                         .tone(if note.auto_extract_tasks {
                                             Tone::Success
@@ -2058,6 +2101,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                 });
                             });
                     });
+                    });
                 }
             }
         } else {
@@ -2122,9 +2166,21 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         .session
                         .equation_at(pos)
                         .unwrap_or_default();
-                    app.editing_equation = Some((pos, src));
-                    app.editing_db_cell = None;
-                    app.inspecting_db_block = None;
+                    app.open_equation_modal(pos, src);
+                }
+            }
+            ToolbarOp::InsertInlineEquation => {
+                if let Some(pos) = app
+                    .note_canvas
+                    .session
+                    .insert_inline_equation("E = mc^2")
+                {
+                    let src = app
+                        .note_canvas
+                        .session
+                        .equation_at(pos)
+                        .unwrap_or_default();
+                    app.open_equation_modal(pos, src);
                 }
             }
             ToolbarOp::InsertImage => {
@@ -2218,9 +2274,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
             }
             CanvasAction::EditEquation { pos, source } => {
                 if !app.note_read_only {
-                    app.editing_equation = Some((pos, source));
-                    app.editing_db_cell = None;
-                    app.inspecting_db_block = None;
+                    app.open_equation_modal(pos, source);
                 }
             }
             CanvasAction::EditDatabaseCell {
@@ -2248,15 +2302,21 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
             }
             CanvasAction::JumpToBlock { block_id } => {
                 if let Some(y) = app.note_canvas.focus_block_y(block_id) {
+                    app.note_scroll_guard = None;
                     app.pending_note_scroll_y = Some((y - 24.0).max(0.0));
                 }
             }
             CanvasAction::EnsureCaretVisible { top, bottom } => {
                 let (vis_top, vis_bottom) = active_vis_range;
-                if top < vis_top + 24.0 {
-                    app.pending_note_scroll_y = Some((top - 28.0).max(0.0));
-                } else if bottom > vis_bottom - 24.0 {
-                    app.pending_note_scroll_y = Some((bottom - active_canvas_vp_h + 36.0).max(0.0));
+                if vis_bottom > vis_top + 1.0 {
+                    if top < vis_top + 24.0 {
+                        app.note_scroll_guard = None;
+                        app.pending_note_scroll_y = Some((top - 28.0).max(0.0));
+                    } else if bottom > vis_bottom - 24.0 {
+                        app.note_scroll_guard = None;
+                        app.pending_note_scroll_y =
+                            Some((bottom - active_canvas_vp_h + 36.0).max(0.0));
+                    }
                 }
             }
             CanvasAction::OpenBlockMenu { .. } => {}
@@ -2278,25 +2338,6 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
             app.note_canvas.dirty = true;
             app.note_canvas.invalidate_layout();
             app.note_body_draft = app.note_canvas.to_markdown();
-        }
-        if let Some(sym) = append_eq_sym
-            && let Some((_, ref mut src)) = app.editing_equation
-        {
-            if !src.is_empty() && !src.ends_with(' ') {
-                src.push(' ');
-            }
-            src.push_str(sym);
-        }
-        if apply_eq
-            && let Some((pos, src)) = app.editing_equation.take()
-        {
-            app.note_canvas.session.set_equation_at(pos, &src);
-            app.note_canvas.dirty = true;
-            app.note_canvas.invalidate_layout();
-            app.note_body_draft = app.note_canvas.to_markdown();
-        }
-        if cancel_eq {
-            app.editing_equation = None;
         }
         if apply_db_cell
             && let Some((bid, rid, fid, _fname, val)) = app.editing_db_cell.take()
@@ -2438,8 +2479,9 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
             } else {
                 cur - 1
             };
-            let target_bid = find_matches[app.note_find_idx].0;
-            if let Some(y) = app.note_canvas.focus_block_y(target_bid) {
+            let (target_bid, byte_start, _) = find_matches[app.note_find_idx];
+            if let Some(y) = app.note_canvas.focus_match_y(target_bid, byte_start) {
+                app.note_scroll_guard = None;
                 app.pending_note_scroll_y = Some((y - 60.0).max(0.0));
             }
         }
@@ -2533,9 +2575,6 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
         && let Some(ref note) = active_note
     {
         app.start_note_timer(note);
-    }
-    if click_export_md {
-        app.request_export_dialog(crate::bus::ExportKind::MdDir);
     }
     if let Some(auto_ext) = toggle_auto_extract
         && let Some(ref note) = active_note
@@ -2865,6 +2904,7 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
     if let Some(bid) = jump_heading
         && let Some(y) = app.note_canvas.focus_block_y(bid)
     {
+        app.note_scroll_guard = None;
         app.pending_note_scroll_y = Some((y - 16.0).max(0.0));
     }
     if let Some(sid) = open_note_id {

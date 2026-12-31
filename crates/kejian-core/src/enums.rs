@@ -84,6 +84,10 @@ pub enum EntityType {
     AiMessage,
     AiPendingAction,
     Setting,
+    Habit,
+    HabitLog,
+    Reward,
+    GamificationProfile,
 }
 
 impl EntityType {
@@ -110,6 +114,10 @@ impl EntityType {
         Self::AiMessage,
         Self::AiPendingAction,
         Self::Setting,
+        Self::Habit,
+        Self::HabitLog,
+        Self::Reward,
+        Self::GamificationProfile,
     ];
 
     pub const fn as_str(&self) -> &'static str {
@@ -135,6 +143,10 @@ impl EntityType {
             Self::AiMessage => "ai_message",
             Self::AiPendingAction => "ai_pending_action",
             Self::Setting => "setting",
+            Self::Habit => "habit",
+            Self::HabitLog => "habit_log",
+            Self::Reward => "reward",
+            Self::GamificationProfile => "gamification_profile",
         }
     }
 
@@ -161,6 +173,10 @@ impl EntityType {
             "ai_message" => Some(Self::AiMessage),
             "ai_pending_action" => Some(Self::AiPendingAction),
             "setting" => Some(Self::Setting),
+            "habit" => Some(Self::Habit),
+            "habit_log" => Some(Self::HabitLog),
+            "reward" => Some(Self::Reward),
+            "gamification_profile" => Some(Self::GamificationProfile),
             _ => None,
         }
     }
@@ -181,7 +197,11 @@ impl EntityType {
             | Self::NoteEntityRef
             | Self::AiProvider
             | Self::AiPendingAction
-            | Self::Setting => true,
+            | Self::Setting
+            | Self::Habit
+            | Self::HabitLog
+            | Self::Reward
+            | Self::GamificationProfile => true,
             Self::Organization
             | Self::Member
             | Self::Role

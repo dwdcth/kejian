@@ -24,18 +24,42 @@ pub enum ToastTone {
     Danger,
 }
 
+/// 工作台快速添加任务栏提交参数（聚合快捷语法与工具栏覆盖项）。
+#[derive(Debug, Clone)]
+pub struct QuickTaskInput {
+    pub title: String,
+    pub project_id: Option<Id>,
+    pub project_name_hint: Option<String>,
+    pub scheduled_date: Option<chrono::NaiveDate>,
+    pub scheduled_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub deadline: Option<chrono::NaiveDate>,
+    pub priority: Option<i32>,
+    pub estimate_minutes: Option<i32>,
+    pub spent_minutes: Option<i32>,
+    pub recurrence_rule: Option<String>,
+    pub note_body: Option<String>,
+    pub add_to_top: bool,
+    pub time_range: Option<kejian_core::TimeRange>,
+    pub tags: Vec<String>,
+}
+
 /// UI 线程 → 后台 Tokio worker 线程的异步指令。
 pub enum WorkerCmd {
     ConnectAndLoad {
         database_url: String,
         active_org_id: Option<Id>,
     },
+    BackupAndResetDb {
+        database_url: String,
+    },
     SwitchOrg(Id),
     QuickCapture(String),
+    CreateTaskQuick(QuickTaskInput),
     StartTimer {
         title: String,
         project_id: Option<Id>,
         task_id: Option<Id>,
+        project_name_hint: Option<String>,
     },
     StartDirectiveTimer {
         note_id: Id,
@@ -52,6 +76,7 @@ pub enum WorkerCmd {
         start: chrono::DateTime<chrono::Utc>,
         end: Option<chrono::DateTime<chrono::Utc>>,
         color_override: Option<u32>,
+        project_name_hint: Option<String>,
     },
     UpdateTimeEntry {
         entry_id: Id,
@@ -60,6 +85,10 @@ pub enum WorkerCmd {
         start: Option<chrono::DateTime<chrono::Utc>>,
         end: Option<Option<chrono::DateTime<chrono::Utc>>>,
         color_override: Option<Option<u32>>,
+        project_name_hint: Option<String>,
+    },
+    CreateProject {
+        name: String,
     },
     DeleteTimeEntry(Id),
     SplitTimeEntry {
@@ -76,6 +105,44 @@ pub enum WorkerCmd {
         title: String,
         project_id: Option<Id>,
         estimate_minutes: Option<i32>,
+    },
+    CreateTaskExtended {
+        title: String,
+        project_id: Option<Id>,
+        estimate_minutes: Option<i32>,
+        recurrence_rule: Option<String>,
+        difficulty: Option<String>,
+    },
+    UpdateTaskMeta {
+        task_id: Id,
+        recurrence_rule: Option<Option<String>>,
+        difficulty: Option<String>,
+    },
+    CreateHabit {
+        title: String,
+        kind: String,
+        cadence_rule: String,
+        difficulty: String,
+    },
+    CheckinHabit {
+        habit_id: Id,
+        direction: String,
+    },
+    DeleteHabit(Id),
+    CreateReward {
+        title: String,
+        description: String,
+        cost_coins: i32,
+    },
+    RedeemReward(Id),
+    DeleteReward(Id),
+    UpdateGamificationSettings {
+        enabled: Option<bool>,
+        forgiving_mode: Option<bool>,
+    },
+    ApplyGamifiedPlan {
+        project_id: Option<Id>,
+        plan: kejian_core::gamification::GamifiedPlanDraft,
     },
     SetTaskStatus {
         task_id: Id,
@@ -109,6 +176,12 @@ pub enum WorkerCmd {
         parent_note_id: Option<Id>,
         is_folder: bool,
     },
+    CreateLinkedTaskNote {
+        task_id: Id,
+        title: String,
+        project_id: Option<Id>,
+        parent_note_id: Option<Id>,
+    },
     CreateNoteWithBody {
         title: String,
         body_md: String,
@@ -133,6 +206,10 @@ pub enum WorkerCmd {
     },
     OpenOrCreateDailyNote {
         date_str: String,
+    },
+    AppendDailyNote {
+        date_str: String,
+        text: String,
     },
     UpdateNoteMeta {
         note_id: Id,
@@ -183,6 +260,17 @@ pub enum WorkerCmd {
         allow_multiple: bool,
         allow_overlapping: bool,
     },
+    UpdateOrgCurrency {
+        /// `None` 表示跟随系统语言自动确定币种。
+        currency: Option<String>,
+    },
+    CreateApiToken {
+        name: String,
+        scopes: Vec<String>,
+    },
+    RevokeApiToken {
+        token_id: String,
+    },
     SaveToolAllowlist {
         allowed_tools: Vec<String>,
     },
@@ -201,12 +289,24 @@ pub enum WorkerCmd {
         api_key: Option<String>,
         enabled: bool,
     },
+    RenderDiagram {
+        key: u64,
+        kind: kejian_notes::DiagramKind,
+        source: String,
+        dark: bool,
+        max_w: f32,
+        dpr: f32,
+    },
+    DecodeNoteImage {
+        url: String,
+    },
     Shutdown,
 }
 
 /// 后台 Tokio worker 线程 → UI 线程的回传事件。
 pub enum AppMsg {
     SnapshotLoaded(Box<WorkspaceSnapshot>),
+    ConnectFailed { db_path: String, error: String },
     Toast { tone: ToastTone, text: String },
     ImportFinished(ImportSummary),
     ExportFinished { path: String, summary: String },
@@ -227,7 +327,20 @@ pub enum AppMsg {
     },
     NoteCreated { note_id: Id, is_folder: bool },
     NoteImageSaved { url: String, caption: Option<String> },
+    DiagramRendered {
+        key: u64,
+        result: Result<(kejian_notes::RasterizedBitmap, bool), String>,
+    },
+    NoteImageDecoded {
+        url: String,
+        decoded: Option<(u32, u32, Vec<u8>)>,
+    },
     AiReply { text: String },
+    ApiTokenIssued {
+        name: String,
+        access_token: String,
+        expires_at: String,
+    },
     Error(String),
 }
 

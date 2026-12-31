@@ -16,6 +16,49 @@ pub const APP_DISPLAY_NAME: &str = "刻简";
 /// 英文标识名（用于内部/回退）。
 pub const APP_EN_NAME: &str = "Kejian";
 
+/// 探测操作系统首选语言区域（macOS 优先读取 `NSLocale.preferredLanguages`，
+/// 避免 Finder 启动 `.app` 时环境变量 `LANG` 为空；其余环境回退环境变量与 `"zh-CN"`）。
+pub fn detect_system_locale() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CStr;
+        use std::os::raw::c_char;
+
+        use objc2::rc::autoreleasepool;
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+
+        if let Some(lang) = autoreleasepool(|_| unsafe {
+            let langs: *mut AnyObject = msg_send![class!(NSLocale), preferredLanguages];
+            if langs.is_null() {
+                return None;
+            }
+            let count: usize = msg_send![langs, count];
+            if count == 0 {
+                return None;
+            }
+            let first: *mut AnyObject = msg_send![langs, objectAtIndex: 0_usize];
+            if first.is_null() {
+                return None;
+            }
+            let utf8: *const c_char = msg_send![first, UTF8String];
+            if utf8.is_null() {
+                return None;
+            }
+            CStr::from_ptr(utf8).to_str().ok().map(str::to_string)
+        }) && !lang.trim().is_empty()
+        {
+            return lang;
+        }
+    }
+    kejian_core::permissions::detect_env_locale().unwrap_or_else(|| "zh-CN".to_string())
+}
+
+/// 根据当前操作系统语言返回默认 ISO-4217 币种代码（简体中文默认 `"CNY"`）。
+pub fn default_currency_for_system() -> &'static str {
+    kejian_core::permissions::currency_for_locale(&detect_system_locale())
+}
+
 /// 运行时统一显示名入口。
 #[inline]
 pub fn app_display_name() -> &'static str {
@@ -226,6 +269,81 @@ pub fn handle_close_window_shortcut(ui: &mut Ui<'_>) -> bool {
         false
     }
 }
+
+/// Windows 运行期绑定 `.rsrc` 嵌入的多尺寸 `appicon.ico` 到任务栏（`ICON_BIG`）与标题栏（`ICON_SMALL`）。
+/// 按 `hwnd` 原子缓存避免每帧重复调用 Win32 API；使用 `LR_SHARED` 零泄漏。
+#[cfg(windows)]
+pub fn apply_windows_window_icon(ui: &Ui<'_>) {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    const IMAGE_ICON: u32 = 1;
+    const LR_SHARED: u32 = 0x8000;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const SM_CXICON: i32 = 11;
+    const SM_CYICON: i32 = 12;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
+
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut std::ffi::c_void;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn LoadImageW(
+            h_inst: *mut std::ffi::c_void,
+            name: *const u16,
+            r#type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> *mut std::ffi::c_void;
+        fn SendMessageW(
+            hwnd: isize,
+            msg: u32,
+            w_param: usize,
+            l_param: isize,
+        ) -> isize;
+    }
+
+    static LAST_HWND: AtomicIsize = AtomicIsize::new(0);
+    let Ok(handle) = ui.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win.hwnd.get();
+    if hwnd == 0 || LAST_HWND.load(Ordering::Relaxed) == hwnd {
+        return;
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        if hinst.is_null() {
+            return;
+        }
+        let big_w = GetSystemMetrics(SM_CXICON);
+        let big_h = GetSystemMetrics(SM_CYICON);
+        let sm_w = GetSystemMetrics(SM_CXSMICON);
+        let sm_h = GetSystemMetrics(SM_CYSMICON);
+        let big_icon = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, big_w, big_h, LR_SHARED);
+        let sm_icon = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
+        if !big_icon.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, big_icon as isize);
+        }
+        if !sm_icon.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, sm_icon as isize);
+        }
+        if !big_icon.is_null() || !sm_icon.is_null() {
+            LAST_HWND.store(hwnd, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 非 Windows 平台空实现。
+#[cfg(not(windows))]
+pub fn apply_windows_window_icon(_ui: &Ui<'_>) {}
 
 /// 启动参数是否显式请求后台静默驻留。
 pub fn has_background_flag<S: AsRef<str>>(args: &[S]) -> bool {

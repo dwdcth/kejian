@@ -297,7 +297,10 @@ impl NotesService {
         auto_extract_tasks: Option<bool>,
         tags: Option<Vec<String>>,
     ) -> KejianResult<notes::Model> {
-        let note = Self::find_active_note(&self.db, org, id).await?;
+        let tx = self.db.begin().await?;
+        let note = Self::find_active_note(&tx, org, id).await?;
+        let disabling_extract =
+            auto_extract_tasks == Some(false) && note.auto_extract_tasks;
         let mut am: notes::ActiveModel = note.clone().into();
         if let Some(t) = title {
             am.title = Set(t.clone());
@@ -318,7 +321,12 @@ impl NotesService {
         am.updated_at = Set(Some(now_naive()));
         am.sync_seq = Set(0);
         am.sync_version = Set(note.sync_version + 1);
-        Ok(am.update(&self.db).await?)
+        let saved = am.update(&tx).await?;
+        if disabling_extract {
+            Self::soft_delete_refs_for_note(&tx, org, id).await?;
+        }
+        tx.commit().await?;
+        Ok(saved)
     }
 
     /// 移动笔记或文件夹到目标父节点（`None` 表示根目录）；拒绝自身或后代成环。
@@ -382,34 +390,44 @@ impl NotesService {
         am.sync_seq = Set(0);
         am.sync_version = Set(next_ver);
         am.update(&tx).await?;
+        Self::soft_delete_refs_for_note(&tx, org, id).await?;
         tx.commit().await?;
         Ok(())
     }
 
     /// 软删（墓碑）：列表/读取立即不可见，同步层可见。
     pub async fn soft_delete_note(&self, org: Id, id: Id) -> KejianResult<()> {
-        let note = Self::find_active_note(&self.db, org, id).await?;
+        let tx = self.db.begin().await?;
+        let note = Self::find_active_note(&tx, org, id).await?;
+        let now = Some(now_naive());
         let mut am: notes::ActiveModel = note.into();
-        am.deleted_at = Set(Some(now_naive()));
-        am.updated_at = Set(Some(now_naive()));
+        am.deleted_at = Set(now);
+        am.updated_at = Set(now);
         am.sync_seq = Set(0);
-        am.update(&self.db).await?;
+        am.update(&tx).await?;
+        Self::soft_delete_refs_for_note(&tx, org, id).await?;
+        tx.commit().await?;
         Ok(())
     }
 
-    /// 恢复软删笔记。
+    /// 恢复软删笔记，并复活未被其他活跃笔记占用的关联锚点。
     pub async fn restore_note(&self, org: Id, id: Id) -> KejianResult<notes::Model> {
+        let tx = self.db.begin().await?;
         let note = notes::Entity::find_by_id(id)
             .filter(notes::Column::OrganizationId.eq(org))
             .filter(notes::Column::DeletedAt.is_not_null())
-            .one(&self.db)
+            .one(&tx)
             .await?
             .ok_or_else(|| KejianError::NotFound(format!("note {id} 无墓碑可恢复")))?;
+        let now = Some(now_naive());
         let mut am: notes::ActiveModel = note.into();
         am.deleted_at = Set(None);
-        am.updated_at = Set(Some(now_naive()));
+        am.updated_at = Set(now);
         am.sync_seq = Set(0);
-        Ok(am.update(&self.db).await?)
+        let saved = am.update(&tx).await?;
+        Self::restore_refs_for_note(&tx, org, id).await?;
+        tx.commit().await?;
+        Ok(saved)
     }
 
     // ------------------------------------------------------------------ 修订
@@ -689,6 +707,63 @@ impl NotesService {
         Ok(())
     }
 
+    async fn soft_delete_refs_for_note<C: ConnectionTrait>(
+        db: &C,
+        org: Id,
+        note_id: Id,
+    ) -> KejianResult<()> {
+        use sea_orm::sea_query::Expr;
+        let now = now_naive();
+        note_entity_refs::Entity::update_many()
+            .col_expr(
+                note_entity_refs::Column::DeletedAt,
+                Expr::value(Some(now)),
+            )
+            .col_expr(
+                note_entity_refs::Column::UpdatedAt,
+                Expr::value(Some(now)),
+            )
+            .col_expr(note_entity_refs::Column::SyncSeq, Expr::value(0i64))
+            .filter(note_entity_refs::Column::OrganizationId.eq(org))
+            .filter(note_entity_refs::Column::NoteId.eq(note_id))
+            .filter(note_entity_refs::Column::DeletedAt.is_null())
+            .exec(db)
+            .await?;
+        Ok(())
+    }
+
+    async fn restore_refs_for_note<C: ConnectionTrait>(
+        db: &C,
+        org: Id,
+        note_id: Id,
+    ) -> KejianResult<()> {
+        let deleted = note_entity_refs::Entity::find()
+            .filter(note_entity_refs::Column::OrganizationId.eq(org))
+            .filter(note_entity_refs::Column::NoteId.eq(note_id))
+            .filter(note_entity_refs::Column::DeletedAt.is_not_null())
+            .all(db)
+            .await?;
+        let now = Some(now_naive());
+        for row in deleted {
+            let taken = note_entity_refs::Entity::find()
+                .filter(note_entity_refs::Column::OrganizationId.eq(org))
+                .filter(note_entity_refs::Column::AnchorId.eq(row.anchor_id.clone()))
+                .filter(note_entity_refs::Column::NoteId.ne(note_id))
+                .filter(note_entity_refs::Column::DeletedAt.is_null())
+                .one(db)
+                .await?
+                .is_some();
+            if !taken {
+                let mut am: note_entity_refs::ActiveModel = row.into();
+                am.deleted_at = Set(None);
+                am.updated_at = Set(now);
+                am.sync_seq = Set(0);
+                am.update(db).await?;
+            }
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------------ 搜索
 
     /// 拼音 + 关键词搜索：标题/正文纯文本命中（多词 AND、大小写不敏感）、
@@ -749,7 +824,7 @@ impl NotesService {
 
     // ------------------------------------------------------------------ 导入
 
-    /// `.md` 目录导入的单条 upsert（幂等：frontmatter 带 `sjgl_id` 且库中
+    /// `.md` 目录导入的单条 upsert（幂等：frontmatter 带 `kejian_id` 且库中
     /// 存在则更新，否则新建）。
     pub async fn upsert_imported_note(
         &self,

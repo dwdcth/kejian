@@ -86,11 +86,21 @@ cpui-notify = "0.4.3"
 arboard = { version = "3", features = ["wayland-data-control"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
+# 笔记代码高亮、数学公式、统一图表与五线谱纯 Rust 渲染引擎（MIT / Apache-2.0）
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-default-fancy"] }
+latex-rust = "4.0"
+charts-rs = { version = "2.9", default-features = false, features = ["mermaid", "dot", "plantuml", "svgbob", "d2", "dbml", "wavedrom", "c4"] }
+acorde-io = { version = "3.7", default-features = false, features = ["abc"] }
+acorde-render-svg = "3.7"
+resvg = "0.51"
+
 # 序列化与基础（kejian-core 冻结契约消费）
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+whichtime-sys = "0.1.0"
 thiserror = "2"
 
 # 排班求解（kejian-sched 消费；版本决策与 0.9.1 缺口绕开记录见 docs/UPSTREAM.md §2）
@@ -98,7 +108,7 @@ utf8proj-core = "0.9.1"
 utf8proj-solver = "0.9.1"
 
 # 上游快照（patched fdl_core）：默认无 rusqlite/gix/keyring/ureq/tungstenite，
-# 数据表 .sqlite 支持在 `table-file` feature 后（sjgl 永不开启——单一 SQLite 红线）。
+# 数据表 .sqlite 支持在 `table-file` feature 后（kejian 永不开启——单一 SQLite 红线）。
 fdl_core = { path = "upstream/quiet-md/crates/core", default-features = false }
 
 [profile.release]

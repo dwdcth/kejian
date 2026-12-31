@@ -7,7 +7,7 @@ use kejian_core::{Id, Resolution};
 use crate::app::KejianApp;
 use crate::theme::{card_style, divider_h, empty_state, inner_card_style, stat_card};
 
-pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
+pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
     let t = ui.theme();
     let border = t.border;
     let danger = t.danger;
@@ -29,41 +29,27 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let open_count = app.snap.conflicts.len();
 
     ui.column().w_fill().gap(12).children(|ui| {
-        // KPI 状态条
-        ui.row().w_fill().gap(10).children(|ui| {
-            stat_card(
-                ui,
-                IconName::Sync,
-                "连接状态",
-                if st.connected { "已绑定" } else { "纯单机" },
-                &st.last_sync_at,
-                if st.connected { Tone::Success } else { Tone::Neutral },
-            );
-            stat_card(
-                ui,
-                IconName::Download,
-                "已拉取游标",
-                &st.last_pulled_seq.to_string(),
-                &st.device_id,
-                Tone::Accent,
-            );
-            stat_card(
-                ui,
-                IconName::Upload,
-                "已推送游标",
-                &st.last_pushed_seq.to_string(),
-                "按 org_id 单调递增",
-                Tone::Accent,
-            );
-            stat_card(
-                ui,
-                IconName::GitCompare,
-                "待裁决冲突",
-                &open_count.to_string(),
-                "3-way 字段级合并",
-                if open_count > 0 { Tone::Danger } else { Tone::Success },
-            );
-        });
+        // KPI 状态条（单一数据源驱动：来自 AdaptiveLayout::kpi_cols）
+        let compact_kpi = kpi_cols < 4;
+        if compact_kpi {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(10).children(|ui| {
+                    stat_card(ui, IconName::Sync, "连接状态", if st.connected { "已绑定" } else { "纯单机" }, &st.last_sync_at, if st.connected { Tone::Success } else { Tone::Neutral });
+                    stat_card(ui, IconName::Download, "已拉取游标", &st.last_pulled_seq.to_string(), &st.device_id, Tone::Accent);
+                });
+                ui.row().w_fill().gap(10).children(|ui| {
+                    stat_card(ui, IconName::Upload, "已推送游标", &st.last_pushed_seq.to_string(), "按当前空间单调递增", Tone::Accent);
+                    stat_card(ui, IconName::GitCompare, "待裁决冲突", &open_count.to_string(), "三方字段级自动合并", if open_count > 0 { Tone::Danger } else { Tone::Success });
+                });
+            });
+        } else {
+            ui.row().w_fill().gap(10).children(|ui| {
+                stat_card(ui, IconName::Sync, "连接状态", if st.connected { "已绑定" } else { "纯单机" }, &st.last_sync_at, if st.connected { Tone::Success } else { Tone::Neutral });
+                stat_card(ui, IconName::Download, "已拉取游标", &st.last_pulled_seq.to_string(), &st.device_id, Tone::Accent);
+                stat_card(ui, IconName::Upload, "已推送游标", &st.last_pushed_seq.to_string(), "按当前空间单调递增", Tone::Accent);
+                stat_card(ui, IconName::GitCompare, "待裁决冲突", &open_count.to_string(), "三方字段级自动合并", if open_count > 0 { Tone::Danger } else { Tone::Success });
+            });
+        }
 
         // Server 绑定与手动同步 bar
         ui.container(card_style(&t).p(12)).children(|ui| {
@@ -71,7 +57,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                 ui.icon(IconName::Server).size(16).text_color(accent);
                 if ui
                     .text_input(&mut app.settings.remote_url)
-                    .placeholder("远端 Server URL（如 https://sync.kejian.local:8787）")
+                    .placeholder("远端同步服务地址（如 https://sync.kejian.local:8787）")
                     .w_fill()
                     .small()
                     .submitted()
@@ -80,7 +66,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                 }
                 if ui
                     .text_input(&mut app.settings.remote_token)
-                    .placeholder("Bearer Token（仅存本地）")
+                    .placeholder("访问令牌（仅存本地）")
                     .password()
                     .revealable()
                     .w(210)
@@ -94,7 +80,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                     .outline()
                     .small()
                     .icon(IconName::Server)
-                    .tooltip("校验 Token 并同步远端账号与组织 ID")
+                    .tooltip("校验访问令牌并同步远端账号与空间")
                     .clicked()
                 {
                     do_pair = true;
@@ -146,9 +132,9 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         }
                     }
                     ui.spacer();
-                    ui.badge("Base（共同祖先）");
-                    ui.badge("Local（本机）").primary();
-                    ui.badge("Remote（远端）").warning();
+                    ui.badge("基准版本");
+                    ui.badge("本机版本").primary();
+                    ui.badge("远端版本").warning();
                 });
                 if let Some(pick_remote) = pick_all_opt {
                     for f in &mut app.snap.conflicts[idx].fields {
@@ -166,14 +152,16 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                 .children(|ui| {
                                     ui.row().gap(6).items_center().children(|ui| {
                                         ui.badge(&field.field).primary();
-                                        ui.text(&field.kind).text_sm().muted().mono();
+                                        ui.text(crate::theme::field_kind_zh(&field.kind))
+                                            .text_sm()
+                                            .muted();
                                     });
                                     ui.checkbox(&mut field.pick_remote, "合并时采用远端值");
                                 });
                             ui.row().w_fill().gap(8).items_stretch().children(|ui| {
-                                diff_box(ui, "BASE", &field.base, t.surface, border);
-                                diff_box(ui, "LOCAL", &field.local, accent.alpha(0.08), accent.alpha(0.35));
-                                diff_box(ui, "REMOTE", &field.remote, Color::hex(0xD97706).alpha(0.08), Color::hex(0xD97706).alpha(0.35));
+                                diff_box(ui, "基准版本", &field.base, t.surface, border);
+                                diff_box(ui, "本机版本", &field.local, accent.alpha(0.08), accent.alpha(0.35));
+                                diff_box(ui, "远端版本", &field.remote, Color::hex(0xD97706).alpha(0.08), Color::hex(0xD97706).alpha(0.35));
                             });
                             for (hi, h) in field.hunks.iter().enumerate() {
                                 if h.conflicted {
@@ -238,7 +226,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                     ui,
                     IconName::ShieldCheck,
                     "当前无同步冲突",
-                    "双端修改不同字段时会自动 3-way 合并；同字段双边修改会留在此处等待可视化裁决",
+                    "双端修改不同字段时会自动执行三方合并；同字段双边修改会留在此处等待可视化裁决",
                 );
                 let _ = success;
             });
@@ -303,7 +291,7 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
                     )
                     .children(|ui| {
                         ui.row().w_fill().items_center().justify_between().children(|ui| {
-                            ui.badge(&c.entity_type).danger();
+                            ui.badge(crate::theme::entity_type_zh(&c.entity_type)).danger();
                             ui.text(format!("{} 字段冲突", c.fields.len()))
                                 .text_sm()
                                 .muted();
@@ -318,7 +306,7 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
         divider_h(ui, border);
         ui.container(inner_card_style(&t)).children(|ui| {
             ui.text("安全同步保证").text_sm().font_semibold();
-            ui.text("• 墓碑软删传播，绝不复活已删记录\n• 私密笔记（private）仅作者可拉取与裁决\n• 不可变主键/组织字段禁止在 Merge 中篡改")
+            ui.text("• 墓碑软删传播，绝不复活已删记录\n• 私密笔记仅作者可拉取与裁决\n• 不可变主键与空间字段禁止在合并中篡改")
                 .text_sm()
                 .muted();
         });

@@ -644,3 +644,100 @@ async fn mcp_docxml_append_update_and_get_are_lossless() {
     assert_eq!(after.format_enum(), NoteFormat::Docxml);
     assert!(parse_docxml(&after.body).is_ok());
 }
+
+#[tokio::test]
+async fn mcp_gamification_tools_and_plan_approval_flow() {
+    kejian_ai::crypto::init_ephemeral_master_key();
+    let backend = KejianBackend::connect_memory().await.expect("memory db");
+    let (alice, org) = backend
+        .bootstrap_local_user("Alice", "alice-gam-mcp@example.com", "pw123456")
+        .await
+        .expect("alice");
+    let ctx = ToolContext {
+        organization_id: org.id,
+        user_id: alice.id,
+        db: backend.db().clone(),
+    };
+    let mcp = McpServer::new(ToolRegistry::with_default_tools())
+        .with_auto_allow(["create_habit", "checkin_habit"]);
+    let h_resp = mcp
+        .handle_json_rpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_habit",
+                    "arguments": { "title": "晨读古文", "kind": "positive", "cadence_rule": "daily", "difficulty": "normal" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h_resp["result"]["isError"], false);
+    let hid = h_resp["result"]["structuredContent"]["id"].as_str().unwrap().to_string();
+
+    let ck_resp = mcp
+        .handle_json_rpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "checkin_habit",
+                    "arguments": { "habit_id": hid, "direction": "pos" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ck_resp["result"]["isError"], false);
+    assert_eq!(ck_resp["result"]["structuredContent"]["profile"]["xp"], 14);
+
+    // 2. plan_gamified_goals (WriteHigh -> pending_confirmation -> approve)
+    let plan_resp = mcp
+        .handle_json_rpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "plan_gamified_goals",
+                    "arguments": {
+                        "goal_summary": "Rust 异步精进",
+                        "tasks": [{ "title": "每日精读 Tokio", "recurrence_rule": "weekdays", "difficulty": "hard", "estimate_minutes": 45 }],
+                        "habits": [{ "title": "记录学习简注", "kind": "positive", "cadence_rule": "daily", "difficulty": "easy" }],
+                        "rewards": [{ "title": "品茗小憩", "description": "歇息一刻", "cost_coins": 20 }]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan_resp["result"]["isError"], false);
+    assert_eq!(plan_resp["result"]["structuredContent"]["status"], "pending_confirmation");
+    let pid = uuid::Uuid::parse_str(
+        plan_resp["result"]["structuredContent"]["pending_action"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let approved = kejian_ai::pending::approve_pending(
+        backend.db(),
+        None,
+        org.id,
+        alice.id,
+        pid,
+        "mcp-test",
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved.action.status, "applied");
+    let habits = backend.list_habits(org.id, alice.id, false).await.unwrap();
+    assert_eq!(habits.len(), 2);
+    let rewards = backend.list_rewards(org.id, alice.id, false).await.unwrap();
+    assert_eq!(rewards.len(), 1);
+}

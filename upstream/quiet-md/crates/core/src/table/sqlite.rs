@@ -1,6 +1,6 @@
 //! 数据表 files (`.sqlite`): behind the `table-file` feature, backed by `rusqlite`
-//! (bundled SQLite — which collides with the sjgl workspace's single-SQLite rule,
-//! so sjgl never turns it on); without it, the same names answer "not available",
+//! (bundled SQLite — which collides with the kejian workspace's single-SQLite rule,
+//! so kejian never turns it on); without it, the same names answer "not available",
 //! the way the web build's `sqlite_remote.rs` always did.
 
 #[cfg(feature = "table-file")]
@@ -18,7 +18,7 @@ mod stub {
     use anyhow::{Result, bail};
     use std::path::Path;
 
-    const OFF: &str = "数据表 files need fdl_core's `table-file` feature (rusqlite: a second SQLite, off in sjgl)";
+    const OFF: &str = "数据表 files need fdl_core's `table-file` feature (rusqlite: a second SQLite, off in kejian)";
 
     pub const fn available() -> bool { false }
 

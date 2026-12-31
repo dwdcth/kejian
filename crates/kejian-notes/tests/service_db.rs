@@ -737,3 +737,55 @@ async fn autosave_revisions_dedup_within_60s_and_skip_identical_body() {
     let revs4 = svc.list_revisions(org, note.id).await.unwrap();
     assert_eq!(revs4.len(), 3);
 }
+
+#[tokio::test]
+async fn note_delete_restore_and_disable_auto_extract_manage_entity_refs() {
+    let (db, svc, org, alice, _bob) = setup().await;
+    let syntax = test_syntax();
+    let note = svc
+        .create_note(new_note(org, alice, "生命周期笔记", "初始"))
+        .await
+        .unwrap();
+    let mut sink = MemSink::new();
+    let (saved, out) = svc
+        .save_body(
+            org,
+            note.id,
+            "- [ ] 测试锚点回收 15m",
+            "加待办",
+            alice,
+            None,
+            &syntax,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.created_tasks, 1);
+    let refs = NotesService::load_ref_rows(&db, org).await.unwrap();
+    assert_eq!(refs.iter().filter(|r| r.active && r.note_id == note.id).count(), 1);
+    assert!(saved.body.contains("^t_"));
+
+    // 1. soft_delete_note 同步软删 note_entity_refs
+    svc.soft_delete_note(org, note.id).await.unwrap();
+    let refs_del = NotesService::load_ref_rows(&db, org).await.unwrap();
+    assert_eq!(refs_del.iter().filter(|r| r.active && r.note_id == note.id).count(), 0);
+
+    // 2. restore_note 复活未被其他活跃笔记占用的 refs
+    let _ = svc.restore_note(org, note.id).await.unwrap();
+    let refs_restored = NotesService::load_ref_rows(&db, org).await.unwrap();
+    assert_eq!(refs_restored.iter().filter(|r| r.active && r.note_id == note.id).count(), 1);
+
+    // 3. delete_note_or_folder 同样软删 refs
+    svc.delete_note_or_folder(org, note.id).await.unwrap();
+    let refs_del2 = NotesService::load_ref_rows(&db, org).await.unwrap();
+    assert_eq!(refs_del2.iter().filter(|r| r.active && r.note_id == note.id).count(), 0);
+
+    // 恢复后再关闭 auto_extract_tasks -> 立即软删活跃 refs
+    let _ = svc.restore_note(org, note.id).await.unwrap();
+    let _ = svc
+        .update_meta(org, note.id, None, None, None, Some(false), None)
+        .await
+        .unwrap();
+    let refs_off = NotesService::load_ref_rows(&db, org).await.unwrap();
+    assert_eq!(refs_off.iter().filter(|r| r.active && r.note_id == note.id).count(), 0);
+}

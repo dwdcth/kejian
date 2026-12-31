@@ -122,7 +122,8 @@ pub async fn reject_pending_action(
 }
 
 /// MCP JSON-RPC 2.0 处理器（严格从已认证 `user_id` 校验 `org_id` 成员身份）。
-pub async fn handle_mcp_json_rpc(state: &ServerState, user_id: Id, req_json: Value) -> Value {
+/// 通知类消息（如 `notifications/initialized`）返回 `None`，由 HTTP 层响应 `202 Accepted`。
+pub async fn handle_mcp_json_rpc(state: &ServerState, user_id: Id, req_json: Value) -> Option<Value> {
     let id = req_json.get("id").cloned().unwrap_or(Value::Null);
     let method = req_json.get("method").and_then(Value::as_str).unwrap_or("");
     let args = req_json
@@ -141,11 +142,11 @@ pub async fn handle_mcp_json_rpc(state: &ServerState, user_id: Id, req_json: Val
                     KejianError::BadRequest(_) => -32602,
                     _ => -32000,
                 };
-                return json!({
+                return Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": { "code": code, "message": e.to_string() }
-                });
+                }));
             }
             Uuid::nil()
         }
@@ -170,10 +171,7 @@ pub async fn handle_mcp_json_rpc(state: &ServerState, user_id: Id, req_json: Val
         user_id,
         db: state.db.clone(),
     };
-    server
-        .handle_json_rpc(&ctx, req_json)
-        .await
-        .unwrap_or_else(|| json!({ "jsonrpc": "2.0", "id": Value::Null, "result": Value::Null }))
+    server.handle_json_rpc(&ctx, req_json).await
 }
 
 async fn resolve_tool_org(db: &DatabaseConnection, user_id: Id, args: &Value) -> KejianResult<Id> {

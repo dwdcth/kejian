@@ -25,16 +25,16 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
         .find(|p| p.enabled)
         .map(|p| format!("{} · {}", p.name, p.model))
         .unwrap_or_else(|| "未启用提供商（可在设置中配置）".into());
+    let mut cancel_wait = false;
     let active_note_title = app
         .selected_note_id
         .and_then(|nid| app.snap.notes.iter().find(|n| n.id == nid && !n.is_folder))
         .map(|n| n.title.clone());
-    let chat_h = (ui.window_size().1 - 330.0).clamp(240.0, 560.0);
 
-    ui.column().w_fill().gap(12).children(|ui| {
-        // 顶条：模型状态 + 清空对话 + 确认弹窗入口
+    ui.column().fill().gap(12).children(|ui| {
+        // 顶条：模型状态 + 清空对话 + 确认弹窗入口（窄屏自动换行）
         ui.container(card_style(&t).p(12)).children(|ui| {
-            ui.row()
+            ui.flow()
                 .w_fill()
                 .items_center()
                 .justify_between()
@@ -42,7 +42,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                 .children(|ui| {
                     ui.row().gap(8).items_center().children(|ui| {
                         ui.icon(IconName::Sparkle).size(18).text_color(accent);
-                        ui.text("AI 助手 & MCP").text_size(18).font_bold();
+                        ui.text("AI 助手").text_size(18).font_bold();
                         ui.badge(&provider_name).primary();
                     });
                     ui.row().gap(6).items_center().children(|ui| {
@@ -69,119 +69,148 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                 });
         });
 
-        // 对话消息流
-        ui.container(card_style(&t).p(14).gap(10)).children(|ui| {
+        // 对话消息流（独立占满剩余高度，不嵌套外层 scroll）
+        ui.container(card_style(&t).p(14).gap(10).h_fill()).children(|ui| {
             if app.snap.ai_messages.is_empty() {
-                empty_state(
-                    ui,
-                    IconName::Sparkle,
-                    &format!("开始与{} AI 协作", crate::platform::app_display_name()),
-                    "可自然语言查询日程/统计、将会议纪要拆解为任务与估时，或发起排班调整（写操作默认弹出确认卡片）",
-                );
+                ui.column().w_fill().h_fill().justify_center().children(|ui| {
+                    empty_state(
+                        ui,
+                        IconName::Sparkle,
+                        &format!("开始与{} AI 协作", crate::platform::app_display_name()),
+                        "可自然语言查询日程/统计、将会议纪要拆解为任务与估时，或发起排班调整（写操作默认弹出确认卡片）",
+                    );
+                });
             } else {
-                ui.scroll().w_fill().h(chat_h).children(|ui| {
-                    ui.column().w_fill().gap(10).children(|ui| {
-                        for msg in &app.snap.ai_messages {
-                            let is_user = msg.role == "user";
-                            let is_tool = msg.role == "tool";
-                            let content = msg.content.clone();
-                            ui.key(msg.id, |ui| {
-                                if is_tool {
-                                    ui.container(
-                                        Style::row()
-                                            .w_fill()
-                                            .px(10)
-                                            .py(6)
-                                            .gap(6)
-                                            .items_center()
-                                            .bg(t.muted)
-                                            .rounded(t.radius_sm),
-                                    )
-                                    .children(|ui| {
-                                        ui.icon(IconName::Zap).size(13).text_color(accent);
-                                        ui.text(&msg.content).text_sm().muted().mono().truncate();
-                                    });
-                                } else {
-                                    let ((), resp) = ui
-                                        .container(
-                                            Style::column()
+                ui.key("ai-chat-scroll", |ui| {
+                    let ((), chat_resp) = ui.scroll().w_fill().h_fill().children_with_response(|ui| {
+                        ui.column().w_fill().gap(10).children(|ui| {
+                            for msg in &app.snap.ai_messages {
+                                let is_user = msg.role == "user";
+                                let is_tool = msg.role == "tool";
+                                let content = msg.content.clone();
+                                ui.key(msg.id, |ui| {
+                                    if is_tool {
+                                        ui.container(
+                                            Style::row()
                                                 .w_fill()
-                                                .p(12)
-                                                .gap(4)
-                                                .bg(if is_user {
-                                                    accent.alpha(0.10)
-                                                } else {
-                                                    t.muted
-                                                })
-                                                .border(
-                                                    1,
-                                                    if is_user {
-                                                        accent.alpha(0.35)
-                                                    } else {
-                                                        border
-                                                    },
-                                                )
-                                                .rounded(t.radius),
-                                        )
-                                        .children_with_response(|ui| {
-                                            ui.row()
-                                                .w_fill()
+                                                .px(10)
+                                                .py(6)
+                                                .gap(6)
                                                 .items_center()
-                                                .justify_between()
-                                                .children(|ui| {
-                                                    ui.badge(if is_user { "你" } else { "AI 助手" })
-                                                        .tone(if is_user {
-                                                            Tone::Accent
-                                                        } else {
-                                                            Tone::Success
-                                                        });
-                                                    ui.row().gap(4).items_center().children(|ui| {
-                                                        if !is_user {
-                                                            if ui
-                                                                .button("复制")
-                                                                .ghost()
-                                                                .small()
-                                                                .icon(IconName::Copy)
-                                                                .clicked()
-                                                            {
-                                                                copy_msg = Some(content.clone());
-                                                            }
-                                                            if ui
-                                                                .button("存为笔记")
-                                                                .ghost()
-                                                                .small()
-                                                                .icon(IconName::FilePlus)
-                                                                .clicked()
-                                                            {
-                                                                save_msg_note =
-                                                                    Some(content.clone());
-                                                            }
-                                                        }
-                                                        ui.text(&msg.timestamp)
-                                                            .text_sm()
-                                                            .muted()
-                                                            .mono();
-                                                    });
-                                                });
-                                            ui.text(&msg.content).text_sm();
+                                                .bg(t.muted)
+                                                .rounded(t.radius_sm),
+                                        )
+                                        .children(|ui| {
+                                            ui.icon(IconName::Zap).size(13).text_color(accent);
+                                            ui.text(&msg.content).text_sm().muted().mono().truncate();
                                         });
-                                    ui.context_menu(&resp).children(|ui| {
-                                        ctx_menu_active = true;
-                                        if ui.menu_item("复制全文").clicked() {
-                                            copy_msg = Some(content.clone());
-                                        }
-                                        if ui.menu_item("存为新笔记").clicked() {
-                                            save_msg_note = Some(content.clone());
-                                        }
-                                        if ui.menu_item("引用到输入框").clicked() {
-                                            quote_msg = Some(content.clone());
-                                        }
-                                    });
-                                }
-                            });
+                                    } else {
+                                        let ((), resp) = ui
+                                            .container(
+                                                Style::column()
+                                                    .w_fill()
+                                                    .p(12)
+                                                    .gap(4)
+                                                    .bg(if is_user {
+                                                        accent.alpha(0.10)
+                                                    } else {
+                                                        t.muted
+                                                    })
+                                                    .border(
+                                                        1,
+                                                        if is_user {
+                                                            accent.alpha(0.35)
+                                                        } else {
+                                                            border
+                                                        },
+                                                    )
+                                                    .rounded(t.radius),
+                                            )
+                                            .children_with_response(|ui| {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .children(|ui| {
+                                                        ui.badge(if is_user { "你" } else { "AI 助手" })
+                                                            .tone(if is_user {
+                                                                Tone::Accent
+                                                            } else {
+                                                                Tone::Success
+                                                            });
+                                                        ui.row().gap(4).items_center().children(|ui| {
+                                                            if !is_user {
+                                                                if ui
+                                                                    .button("复制")
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .icon(IconName::Copy)
+                                                                    .clicked()
+                                                                {
+                                                                    copy_msg = Some(content.clone());
+                                                                }
+                                                                if ui
+                                                                    .button("存为笔记")
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .icon(IconName::FilePlus)
+                                                                    .clicked()
+                                                                {
+                                                                    save_msg_note =
+                                                                        Some(content.clone());
+                                                                }
+                                                            }
+                                                            ui.text(&msg.timestamp)
+                                                                .text_sm()
+                                                                .muted()
+                                                                .mono();
+                                                        });
+                                                    });
+                                                ui.text(&msg.content).text_sm();
+                                            });
+                                        ui.context_menu(&resp).children(|ui| {
+                                            ctx_menu_active = true;
+                                            if ui.menu_item("复制全文").clicked() {
+                                                copy_msg = Some(content.clone());
+                                            }
+                                            if ui.menu_item("存为新笔记").clicked() {
+                                                save_msg_note = Some(content.clone());
+                                            }
+                                            if ui.menu_item("引用到输入框").clicked() {
+                                                quote_msg = Some(content.clone());
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                    });
+                    if std::mem::take(&mut app.pending_ai_chat_scroll_bottom) {
+                        ui.set_scroll_offset(&chat_resp, 1_000_000.0);
+                        ui.request_repaint();
+                    } else {
+                        let y = ui.scroll_offset(&chat_resp);
+                        app.ai_chat_scroll_y = y;
+                        app.ai_chat_max_scroll_y = app.ai_chat_max_scroll_y.max(y);
+                    }
+                });
+            }
+
+            if app.ai_busy {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.row().gap(6).items_center().children(|ui| {
+                            ui.spinner().size(14);
+                            ui.text("AI 正在思考并检索工作区…").text_sm().muted();
+                        });
+                        if ui.button("取消等待").ghost().small().clicked() {
+                            cancel_wait = true;
                         }
                     });
-                });
             }
 
             divider_h(ui, border);
@@ -220,18 +249,49 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             .into(),
                     );
                 }
+                if ui
+                    .button("规划国风习惯与目标")
+                    .outline()
+                    .small()
+                    .icon(IconName::Sparkle)
+                    .clicked()
+                {
+                    app.show_ai_goal_planner_modal = true;
+                }
+                if ui.button("复盘连击与心力").outline().small().clicked() {
+                    set_preset = Some(
+                        "请查看我的当前品阶、心力、青蚨余额和日课功课近况，然后给出本周精进与休沐建议。"
+                            .into(),
+                    );
+                }
             });
 
-            // 输入框
+            // 输入框（multiline 下 Enter 换行，⌘/Ctrl+Enter 发送）
             ui.row().w_fill().gap(8).items_end().children(|ui| {
                 let resp = ui
                     .textarea(&mut app.ai_input_draft)
                     .multiline(2)
-                    .placeholder("输入问题或粘贴会议纪要…（读直通 · 写操作先预览确认）");
-                if resp.submitted() {
+                    .placeholder("输入问题或粘贴会议纪要…（Enter 换行 · ⌘/Ctrl+Enter 发送）")
+                    .response();
+                if !app.ai_busy
+                    && resp.focused()
+                    && ui.input().command
+                    && ui.key_pressed(cpui::Key::Enter)
+                {
+                    ui.take_key(cpui::Key::Enter);
                     send_now = true;
                 }
-                if ui.button("发送").primary().icon(IconName::Send).clicked() {
+                let send_btn = ui
+                    .button("发送")
+                    .primary()
+                    .icon(IconName::Send)
+                    .disabled(app.ai_busy);
+                let send_btn = if app.ai_busy {
+                    send_btn.tooltip("AI 正在生成回复，请稍候…")
+                } else {
+                    send_btn
+                };
+                if send_btn.clicked() {
                     send_now = true;
                 }
             });
@@ -254,13 +314,26 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
             vec!["AI".into()],
         );
     }
+    if cancel_wait {
+        app.ai_busy = false;
+    }
     if let Some(txt) = quote_msg {
-        app.ai_input_draft = txt;
+        if app.ai_input_draft.trim().is_empty() {
+            app.ai_input_draft = format!("> {txt}\n");
+        } else {
+            app.ai_input_draft.push_str("\n> ");
+            app.ai_input_draft.push_str(&txt);
+        }
     }
     if let Some(preset) = set_preset {
-        app.ai_input_draft = preset;
+        if app.ai_input_draft.trim().is_empty() {
+            app.ai_input_draft = preset;
+        } else {
+            app.ai_input_draft.push('\n');
+            app.ai_input_draft.push_str(&preset);
+        }
     }
-    if send_now {
+    if send_now && !app.ai_busy {
         let prompt = std::mem::take(&mut app.ai_input_draft);
         if !prompt.trim().is_empty() {
             app.send_ai_prompt(prompt.trim());
@@ -324,7 +397,10 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             .items_center()
                             .justify_between()
                             .children(|ui| {
-                                ui.checkbox(&mut act.checked, &act.tool_name);
+                                ui.checkbox(
+                                    &mut act.checked,
+                                    crate::theme::tool_label_zh(&act.tool_name).0,
+                                );
                                 ui.badge(risk_label).tone(tone);
                             });
                         ui.text(&act.summary).text_sm().font_semibold();

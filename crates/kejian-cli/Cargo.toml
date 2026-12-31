@@ -3,7 +3,7 @@ name = "kejian-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "sjgl CLI：serve / mcp-stdio / sync / import / export / sched / db-check"
+description = "刻简 (kejian) CLI：serve / mcp-stdio / sync / import / export / sched / db-check"
 
 [dependencies]
 kejian-core.workspace = true
@@ -22,3 +22,6 @@ uuid.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

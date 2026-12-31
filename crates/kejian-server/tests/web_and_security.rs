@@ -41,7 +41,7 @@ async fn setup_app() -> TestApp {
         .db()
         .clone();
 
-    let storage_dir = std::env::temp_dir().join(format!("sjgl-srv-test-{}", Uuid::new_v4()));
+    let storage_dir = std::env::temp_dir().join(format!("kejian-srv-test-{}", Uuid::new_v4()));
     std::fs::create_dir_all(storage_dir.join("public")).unwrap();
     std::fs::create_dir_all(storage_dir.join("private")).unwrap();
     let storage = Arc::new(Storage {
@@ -497,7 +497,7 @@ async fn storage_rejects_traversal_and_symlinks() {
             app_ctx.storage_dir.join("live-link.txt"),
         );
         let _ = std::os::unix::fs::symlink(
-            "/tmp/definitely-missing-sjgl-target",
+            "/tmp/definitely-missing-kejian-target",
             app_ctx.storage_dir.join("dangling-link.txt"),
         );
     }
@@ -680,7 +680,7 @@ async fn mcp_http_contract_and_rbac() {
         .unwrap();
     assert_eq!(list_resp.status(), StatusCode::OK);
     let list_json: Value = serde_json::from_str(&body_text(list_resp).await).unwrap();
-    assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 30);
 
     // 3. WriteHigh 工具 delete_task 被拦截成 pending_confirmation（先建真实任务）
     let task_a = kejian_core::backend::KejianBackend::new(app_ctx.state.db.clone(), "srv-test")
@@ -1944,4 +1944,129 @@ async fn p2_token_default_scopes_settings_validation_and_bulk_time_entry_color()
         .unwrap();
     assert!(logs.iter().any(|l| l.op == "delete"));
     let _ = bob_member;
+}
+
+#[tokio::test]
+async fn render_rich_endpoint_auth_csrf_limits_and_xss_safety() {
+    let app_ctx = setup_app().await;
+    let (_user, _org, token) =
+        create_user_with_token(&app_ctx.state.db, "RichUser", "rich@example.com").await;
+    let app = build_router(app_ctx.state.clone());
+
+    // 1. 未登录返回 401
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/web/notes/render-rich")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "kind": "math", "source": "E=mc^2", "display": false }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Cookie 会话 + 跨站 Origin 返回 403
+    let sid = kejian_server::auth_mw::create_db_session(
+        &app_ctx.state.db,
+        _user.id,
+        &axum::http::HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    let csrf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/web/notes/render-rich")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("kejian_session={sid}"))
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::from(
+                    json!({ "kind": "math", "source": "E=mc^2" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+    // 3. 合法请求：math / mermaid / echarts / abc
+    for (payload, expect_light) in [
+        (json!({ "kind": "math", "source": "\\frac{a+b}{2}", "display": true }), false),
+        (json!({ "kind": "diagram", "lang": "mermaid", "source": "flowchart LR\nA-->B" }), false),
+        (
+            json!({ "kind": "diagram", "lang": "echarts", "source": r#"{"xAxis":{"type":"category","data":["A","B"]},"yAxis":{"type":"value"},"series":[{"type":"bar","data":[1,2]}]}"# }),
+            false,
+        ),
+        (
+            json!({ "kind": "diagram", "lang": "abc", "source": "X:1\nM:4/4\nL:1/4\nK:C\nC D E F |" }),
+            true,
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/web/notes/render-rich")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(j["ok"], true, "unexpected err: {j}");
+        assert_eq!(j["prefer_light_paper"].as_bool().unwrap_or(false), expect_light);
+        let uri = j["data_uri"].as_str().expect("data_uri");
+        assert!(kejian_notes::sanitize::is_safe_svg_data_uri(uri));
+    }
+
+    // 4. source 超限（math 16KB / mermaid 64KB）及未知 kind 返回 ok: false
+    for payload in [
+        json!({ "kind": "math", "source": "x".repeat(20 * 1024) }),
+        json!({ "kind": "diagram", "lang": "mermaid", "source": "A-->B\n".repeat(12 * 1024) }),
+        json!({ "kind": "diagram", "lang": "unknown-lang", "source": "abc" }),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/web/notes/render-rich")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(j["ok"], false, "expected rejection for {payload}");
+    }
+
+    // 5. 请求体超过 192KB 返回 413 Payload Too Large
+    let too_big = json!({ "kind": "diagram", "lang": "chart", "source": "a".repeat(220 * 1024) });
+    let resp_413 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/web/notes/render-rich")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(too_big.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }

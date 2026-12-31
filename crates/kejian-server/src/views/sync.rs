@@ -26,8 +26,8 @@ pub fn render(ctx: &ShellCtx, data: &SyncData) -> (Html, Html) {
     let status_kpis = format!(
         "<div class=\"kpi-row\" style=\"margin-bottom:10px\">{}{}{}{}</div>",
         kpi_card("设备 ID", &ctx.device_id.chars().take(12).collect::<String>(), None).0,
-        kpi_card("已拉取游标 seq", &pulled.to_string(), None).0,
-        kpi_card("已推送游标 seq", &pushed.to_string(), None).0,
+        kpi_card("已拉取游标", &pulled.to_string(), None).0,
+        kpi_card("已推送游标", &pushed.to_string(), None).0,
         kpi_card("待裁决冲突", &open_count.to_string(), None).0,
     );
 
@@ -49,7 +49,7 @@ pub fn render(ctx: &ShellCtx, data: &SyncData) -> (Html, Html) {
                 Html::text(&fields),
                 badge(&c.status, st_var),
                 Html(format!(
-                    "<a href=\"/web/sync?conflict={}\" class=\"btn btn-sm\">查看 diff</a>",
+                    "<a href=\"/web/sync?conflict={}\" class=\"btn btn-sm\">查看对比</a>",
                     esc(&c.id.to_string())
                 )),
             ]
@@ -58,7 +58,7 @@ pub fn render(ctx: &ShellCtx, data: &SyncData) -> (Html, Html) {
 
     let main_html = Html(format!(
         "<div class=\"stack-md\">{}{}</div>",
-        card("同步状态", Some("基于 sync_seq 增量双向推拉与 SSE 实时联动"), None, &Html(format!("{status_kpis}{err_banner}"))).0,
+        card("同步状态", Some("基于增量游标的双向推拉与实时联动"), None, &Html(format!("{status_kpis}{err_banner}"))).0,
         card("冲突列表", Some("同字段双边修改时保留三方快照，绝不静默丢数据"), None, &data_table(&["实体", "冲突字段", "状态", "操作"], &rows)).0,
     ));
 
@@ -118,7 +118,7 @@ pub fn render(ctx: &ShellCtx, data: &SyncData) -> (Html, Html) {
       <button type="submit" class="btn btn-sm">全部采用远端</button>
     </form>
   </div>
-  <div class="table-wrap"><table class="data-table"><thead><tr><th>字段</th><th>Base</th><th>Local</th><th>Remote</th></tr></thead><tbody>{diff_rows}</tbody></table></div>
+  <div class="table-wrap"><table class="data-table"><thead><tr><th>字段</th><th>基准</th><th>本机</th><th>远端</th></tr></thead><tbody>{diff_rows}</tbody></table></div>
 </div>"#,
                     id = esc(&raw.id.to_string()),
                 )
@@ -137,7 +137,7 @@ pub fn render(ctx: &ShellCtx, data: &SyncData) -> (Html, Html) {
   </div>
   <form method="post" action="/web/sync/conflicts/{id}/resolve" class="stack-sm">
     <input type="hidden" name="kind" value="merge">
-    <div class="table-wrap"><table class="data-table"><thead><tr><th>字段</th><th>Base</th><th>Local</th><th>Remote</th></tr></thead><tbody>{diff_rows}</tbody></table></div>
+    <div class="table-wrap"><table class="data-table"><thead><tr><th>字段</th><th>基准</th><th>本机</th><th>远端</th></tr></thead><tbody>{diff_rows}</tbody></table></div>
     {note_merge}
     <button type="submit" class="btn btn-primary btn-sm">应用合并结果</button>
   </form>
@@ -153,7 +153,7 @@ pub fn render(ctx: &ShellCtx, data: &SyncData) -> (Html, Html) {
         };
 
         card(
-            &format!("三方 Diff · {}", diff.entity_type),
+            &format!("三方对比 · {}", diff.entity_type),
             Some(&format!("ID: {}", diff.entity_id)),
             Some(&badge(&diff.status, if raw.status == "open" { "warn" } else { "ok" })),
             &Html(actions),
@@ -161,7 +161,7 @@ pub fn render(ctx: &ShellCtx, data: &SyncData) -> (Html, Html) {
     } else {
         card(
             "冲突可视化裁决器",
-            Some("从左侧列表选择任意冲突查看 base / local / remote 并排对比"),
+            Some("从左侧列表选择任意冲突查看基准 / 本机 / 远端并排对比"),
             None,
             &Html("<p class=\"muted\">未选中冲突</p>".to_string()),
         )

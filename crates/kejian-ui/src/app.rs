@@ -15,8 +15,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::mpsc;
 
 use cpui::{
-    App, AppControl, Appearance, FileDialog, IconName, Key, Options, Shortcut, Sizing, Style,
-    ToastPosition, Tone, Ui, Window,
+    App, AppControl, Appearance, FileDialog, IconName, Key, Options, Shortcut, Style,
+    ToastPosition, Ui, Window,
 };
 use cpui_desktop::{Acquired, Event as ShortcutEvent, SingleInstance, Tray, TrayEvent};
 
@@ -28,12 +28,12 @@ use crate::state::{
     should_escape_hide_window, NoteVm, SettingsSubTab, Tab, TaskVm, TimelineRange,
     WorkspaceSnapshot,
 };
-use crate::theme::{brand_logo, build_theme, divider_h, divider_v};
+use crate::theme::{brand_logo, build_theme, divider_h};
 use crate::views;
 use crate::worker;
 
 const DEFAULT_WIN: (f32, f32) = (1280.0, 800.0);
-const MIN_WIN: (f32, f32) = (980.0, 640.0);
+const MIN_WIN: (f32, f32) = (760.0, 560.0);
 
 /// 笔记标题内联双击重命名触发来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,9 +118,26 @@ pub struct KejianApp {
 
     // ── 配置与导航 ──
     pub settings: UiSettings,
+    loaded_org_id: Option<kejian_core::Id>,
+    pub db_connect_error: Option<(String, String)>,
     pub active_tab: Tab,
     pub right_panel_open: bool,
     pub notes_sidebar_open: bool,
+    pub workbench_sidebar_open: bool,
+    pub workbench_scope: crate::state::WorkbenchScope,
+    pub task_workflow: crate::state::TaskWorkflowMode,
+    pub workbench_tl_mode: crate::state::WorkbenchTimelineMode,
+    pub workbench_center_view: crate::state::WorkbenchCenterView,
+    pub workbench_later_open: bool,
+    pub workbench_quick_add_focus_req: bool,
+    pub quick_add: crate::state::QuickAddState,
+    pub habit_title_draft: String,
+    pub habit_kind_draft: String,
+    pub habit_cadence_draft: String,
+    pub habit_diff_draft: String,
+    pub reward_title_draft: String,
+    pub reward_desc_draft: String,
+    pub reward_cost_draft: String,
     pub notes_sidebar_mode: crate::state::NotesSidebarMode,
     pub notes_tag_filter: Option<String>,
     pub timeline_range: TimelineRange,
@@ -131,9 +148,9 @@ pub struct KejianApp {
     // ── 视图业务快照与局部编辑草稿 ──
     pub snap: WorkspaceSnapshot,
     pub quick_capture_draft: String,
-    pub quick_capture_focus_req: bool,
     pub header_text_focused: bool,
     pub timeline_timer_draft: String,
+    pub timeline_timer_focus_req: bool,
     pub timeline_text_focused: bool,
     pub new_task_draft: String,
     pub task_search: String,
@@ -171,7 +188,17 @@ pub struct KejianApp {
     pub selected_revision_id: Option<kejian_core::Id>,
     pub pending_note_scroll_y: Option<f32>,
     pub last_notes_scroll_y: f32,
+    pub note_scroll_guard: Option<(f32, u8)>,
+    pub pending_center_scroll_y: Option<f32>,
+    pub last_center_scroll_y: f32,
     pub editing_equation: Option<(kejian_notes::fdl_core::editor::core::Pos, String)>,
+    pub show_equation_modal: bool,
+    pub close_equation_modal: bool,
+    pub eq_modal_is_display: bool,
+    pub eq_modal_can_toggle_mode: bool,
+    pub eq_modal_focus_req: bool,
+    pub eq_modal_cursor_req: Option<usize>,
+    pub eq_preview_cache: Option<(String, bool, bool, Result<(cpui::Bitmap, f32, f32), String>)>,
     pub editing_db_cell: Option<(kejian_notes::fdl_core::model::BlockId, u64, u64, String, String)>,
     pub inspecting_db_block: Option<kejian_notes::fdl_core::model::BlockId>,
     pub new_db_col_name: String,
@@ -204,26 +231,64 @@ pub struct KejianApp {
     pub provider_url_draft: String,
     pub provider_model_draft: String,
     pub provider_key_draft: String,
+    pub api_token_name_draft: String,
+    pub api_token_scope_write: bool,
+    pub last_issued_api_token: Option<(String, String, String)>,
 
     // ── 一次性弹窗触发器与 Toast 队列 ──
     pub show_conflict_modal: bool,
     pub show_ai_confirm_modal: bool,
+    pub show_ai_goal_planner_modal: bool,
+    pub ai_goal_planner: crate::state::AiGoalPlannerState,
     pub show_help_modal: bool,
     pub show_command_palette: bool,
     pub show_time_record_modal: bool,
     pub time_record_modal: crate::state::TimeRecordModalState,
     pub show_timeline_colors_modal: bool,
     pub timeline_color_modal: crate::state::TimelineColorModalState,
+    pub show_quick_note_sheet: bool,
+    pub quick_note_focus_req: bool,
+    pub ai_goal_planner_focus_req: bool,
+    pub show_task_detail_sheet: bool,
+    pub show_left_nav_sheet: bool,
+    pub show_right_panel_sheet: bool,
+    pub close_nav_sheet_req: bool,
+    pub close_right_sheet_req: bool,
+    last_layout_tier: crate::state::LayoutTier,
+    last_show_left_inline: bool,
+    pending_layout_persist: bool,
+    remote_url_autofilled: bool,
+    pub import_running: bool,
+    pub ai_busy: bool,
+    pub pending_ai_chat_scroll_bottom: bool,
+    pub ai_chat_scroll_y: f32,
+    pub ai_chat_max_scroll_y: f32,
+    pub pending_delete_timeline_block: Option<(kejian_core::Id, std::time::Instant)>,
+    pub quick_note_draft: String,
     pub palette_query: String,
     pub palette_selected_idx: usize,
     pending_toasts: Vec<(ToastTone, String)>,
 }
 
 impl KejianApp {
-    /// 桌面运行构造器（启动后在 `App::update` 懒初始化工作线程与系统集成）。
+    /// 桌面运行构造器（启动后以空白加载态进入，在 `App::update` 懒初始化工作线程连接真实 SQLite）。
     pub fn new(settings: UiSettings, instance: Option<SingleInstance>) -> Self {
+        Self::new_with_snapshot(settings, instance, WorkspaceSnapshot::empty(), false)
+    }
+
+    fn new_with_snapshot(
+        settings: UiSettings,
+        instance: Option<SingleInstance>,
+        snap: WorkspaceSnapshot,
+        headless_demo: bool,
+    ) -> Self {
         let (tx_msg, rx_msg) = mpsc::channel();
-        let snap = WorkspaceSnapshot::demo();
+        let remote_url_initially_set = !settings.remote_url.is_empty();
+        let loaded_org_id = if headless_demo {
+            Some(snap.active_org_id)
+        } else {
+            None
+        };
         let initial_folders: HashSet<kejian_core::Id> = snap
             .notes
             .iter()
@@ -269,6 +334,7 @@ impl KejianApp {
         );
         let first_task_id = snap.tasks.first().map(|t| t.id);
         let first_conflict_id = snap.conflicts.first().map(|c| c.id);
+        let selected_report_idx = (!snap.report_rows.is_empty()).then_some(0);
 
         Self {
             tx_msg,
@@ -282,7 +348,7 @@ impl KejianApp {
             tray_tried: false,
             hotkeys: None,
             notifier: None,
-            headless_demo: false,
+            headless_demo,
 
             should_quit: false,
             reopen_main: false,
@@ -294,9 +360,26 @@ impl KejianApp {
             last_window_size: None,
 
             settings,
-            active_tab: Tab::Timeline,
+            loaded_org_id,
+            db_connect_error: None,
+            active_tab: Tab::Tasks,
             right_panel_open: true,
             notes_sidebar_open: true,
+            workbench_sidebar_open: true,
+            workbench_scope: crate::state::WorkbenchScope::Today,
+            task_workflow: crate::state::TaskWorkflowMode::Kanban,
+            workbench_tl_mode: crate::state::WorkbenchTimelineMode::Auto,
+            workbench_center_view: crate::state::WorkbenchCenterView::Tasks,
+            workbench_later_open: false,
+            workbench_quick_add_focus_req: false,
+            quick_add: crate::state::QuickAddState::default(),
+            habit_title_draft: String::new(),
+            habit_kind_draft: "positive".into(),
+            habit_cadence_draft: "daily".into(),
+            habit_diff_draft: "normal".into(),
+            reward_title_draft: String::new(),
+            reward_desc_draft: String::new(),
+            reward_cost_draft: "25".into(),
             notes_sidebar_mode: crate::state::NotesSidebarMode::Tree,
             notes_tag_filter: None,
             timeline_range: TimelineRange::Day,
@@ -306,9 +389,9 @@ impl KejianApp {
 
             snap,
             quick_capture_draft: String::new(),
-            quick_capture_focus_req: false,
             header_text_focused: false,
             timeline_timer_draft: String::new(),
+            timeline_timer_focus_req: false,
             timeline_text_focused: false,
             new_task_draft: String::new(),
             task_search: String::new(),
@@ -346,7 +429,17 @@ impl KejianApp {
             selected_revision_id: None,
             pending_note_scroll_y: None,
             last_notes_scroll_y: 0.0,
+            note_scroll_guard: None,
+            pending_center_scroll_y: None,
+            last_center_scroll_y: 0.0,
             editing_equation: None,
+            show_equation_modal: false,
+            close_equation_modal: false,
+            eq_modal_is_display: false,
+            eq_modal_can_toggle_mode: false,
+            eq_modal_focus_req: false,
+            eq_modal_cursor_req: None,
+            eq_preview_cache: None,
             editing_db_cell: None,
             inspecting_db_block: None,
             new_db_col_name: String::new(),
@@ -368,7 +461,7 @@ impl KejianApp {
             selected_task_id: first_task_id,
             selected_note_id: first_note_id,
             selected_conflict_id: first_conflict_id,
-            selected_report_idx: Some(0),
+            selected_report_idx,
 
             import_kind_key: "pagico3".into(),
             import_dry_run: true,
@@ -378,15 +471,39 @@ impl KejianApp {
             provider_url_draft: String::new(),
             provider_model_draft: String::new(),
             provider_key_draft: String::new(),
+            api_token_name_draft: String::new(),
+            api_token_scope_write: true,
+            last_issued_api_token: None,
 
             show_conflict_modal: false,
             show_ai_confirm_modal: false,
+            show_ai_goal_planner_modal: false,
+            ai_goal_planner: crate::state::AiGoalPlannerState::default(),
             show_help_modal: false,
             show_command_palette: false,
             show_time_record_modal: false,
             time_record_modal: crate::state::TimeRecordModalState::default(),
             show_timeline_colors_modal: false,
             timeline_color_modal: crate::state::TimelineColorModalState::default(),
+            show_quick_note_sheet: false,
+            quick_note_focus_req: false,
+            ai_goal_planner_focus_req: false,
+            show_task_detail_sheet: false,
+            show_left_nav_sheet: false,
+            show_right_panel_sheet: false,
+            close_nav_sheet_req: false,
+            close_right_sheet_req: false,
+            last_layout_tier: crate::state::LayoutTier::Standard,
+            last_show_left_inline: true,
+            pending_layout_persist: false,
+            remote_url_autofilled: !remote_url_initially_set,
+            import_running: false,
+            ai_busy: false,
+            pending_ai_chat_scroll_bottom: false,
+            ai_chat_scroll_y: 0.0,
+            ai_chat_max_scroll_y: 0.0,
+            pending_delete_timeline_block: None,
+            quick_note_draft: String::new(),
             palette_query: String::new(),
             palette_selected_idx: 0,
             pending_toasts: Vec::new(),
@@ -397,8 +514,7 @@ impl KejianApp {
     pub fn for_demo(tab: Tab, dark: bool) -> Self {
         let mut settings = UiSettings::default();
         settings.dark_mode = dark;
-        let mut app = Self::new(settings, None);
-        app.headless_demo = true;
+        let mut app = Self::new_with_snapshot(settings, None, WorkspaceSnapshot::demo(), true);
         app.active_tab = tab;
         app
     }
@@ -441,6 +557,55 @@ impl KejianApp {
         self.background_hold = hold;
     }
 
+    /// 打开 LaTeX 公式编辑弹框（自动识别当前公式是否可切换行内 / 块级）。
+    pub fn open_equation_modal(
+        &mut self,
+        pos: kejian_notes::fdl_core::editor::core::Pos,
+        source: String,
+    ) {
+        let (can_toggle, is_display) = self
+            .note_canvas
+            .session
+            .core()
+            .block(pos.block)
+            .map_or((false, false), |b| {
+                let sole = matches!(b.kind, kejian_notes::fdl_core::model::BlockKind::Text)
+                    && b.text.text == "\u{fffc}"
+                    && b.text.runs.len() == 1;
+                (
+                    sole,
+                    sole && b.align == kejian_notes::fdl_core::model::Align::Center,
+                )
+            });
+        self.editing_equation = Some((pos, source.clone()));
+        self.eq_modal_can_toggle_mode = can_toggle;
+        self.eq_modal_is_display = is_display;
+        self.eq_modal_focus_req = true;
+        self.eq_modal_cursor_req = None;
+        self.show_equation_modal = true;
+        self.close_equation_modal = false;
+        self.editing_db_cell = None;
+        self.inspecting_db_block = None;
+        self.note_canvas
+            .set_editing_equation_preview(Some((pos, source)));
+    }
+
+    /// 统一清理与当前富文本会话绑定的一切内联编辑浮层（公式弹框/数据库编辑条/菜单）。
+    fn reset_note_editing_overlays(&mut self) {
+        self.editing_equation = None;
+        self.eq_preview_cache = None;
+        self.show_equation_modal = false;
+        self.eq_modal_focus_req = false;
+        self.eq_modal_cursor_req = None;
+        self.close_equation_modal = true;
+        self.note_canvas.set_editing_equation_preview(None);
+        self.editing_db_cell = None;
+        self.inspecting_db_block = None;
+        self.show_page_style_picker = false;
+        self.note_canvas.dismiss_popovers();
+        self.note_canvas.slash_selected_idx = 0;
+    }
+
     pub fn mark_config_corrupted(&mut self) {
         self.config_corrupted = true;
         self.push_toast(
@@ -452,6 +617,8 @@ impl KejianApp {
     /// 关窗时无条件释放可重建的纯业务 UI 派生缓存及快照内历史修订正文，下次唤窗自动重建。
     pub fn clear_ui_caches(&mut self) {
         self.note_ui_cache.clear();
+        self.eq_preview_cache = None;
+        self.last_issued_api_token = None;
         self.note_canvas.release_render_caches();
         self.timeline_canvas.release_render_caches();
         for n in &mut self.snap.notes {
@@ -547,11 +714,304 @@ impl KejianApp {
     }
 
     pub fn switch_org(&mut self, org_id: kejian_core::Id) {
+        if self.db_connect_error.is_some() {
+            self.push_toast(
+                ToastTone::Danger,
+                "本地数据库未连接，无法切换团队，请先处理上方错误提示",
+            );
+            return;
+        }
+        if self.loaded_org_id == Some(org_id) && self.snap.active_org_id == org_id {
+            return;
+        }
         self.flush_dirty_note_if_needed();
-        self.snap.active_org_id = org_id;
-        self.settings.active_org_id = Some(org_id);
-        self.persist_settings();
-        self.send_cmd(WorkerCmd::SwitchOrg(org_id));
+        if self.worker_tx.is_some() {
+            // 等待后台 SwitchOrg 加载成功后的 SnapshotLoaded 再更新并持久化 active_org_id，
+            // 避免数据库未就绪或切换失败时界面假切对勾。
+            self.send_cmd(WorkerCmd::SwitchOrg(org_id));
+        } else {
+            self.snap.active_org_id = org_id;
+            self.loaded_org_id = Some(org_id);
+            self.settings.active_org_id = Some(org_id);
+            self.persist_settings();
+        }
+    }
+
+    /// 内联快速新建项目（供 `+项目` 自动补全按钮调用；已存在则直接返回匹配项目 ID）。
+    pub fn create_project_inline(&mut self, name: &str) -> Option<kejian_core::Id> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self
+            .snap
+            .projects
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(existing.id);
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateProject {
+                name: trimmed.to_string(),
+            });
+            None
+        } else {
+            const PALETTE: &[u32] = &[
+                0x3B63D6, 0x0D9488, 0x7C3AED, 0xE11D48, 0xD97706, 0x0284C7, 0x16A34A, 0x4F46E5,
+            ];
+            let hash = trimmed
+                .bytes()
+                .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+            let id = uuid::Uuid::new_v4();
+            self.snap.projects.push(crate::state::ProjectVm {
+                id,
+                name: trimmed.to_string(),
+                color: PALETTE[hash % PALETTE.len()],
+                is_billable: false,
+                task_count: 0,
+            });
+            self.push_toast(ToastTone::Success, format!("演示模式已新建项目：{trimmed}"));
+            Some(id)
+        }
+    }
+
+    /// 提交工作台快速添加栏（合并快捷语法与工具栏覆盖项，支持附加笔记与置顶）。
+    pub fn submit_quick_add(&mut self, scope: crate::state::WorkbenchScope) {
+        let raw = std::mem::take(&mut self.new_task_draft);
+        let text = raw.trim();
+        let qa = std::mem::take(&mut self.quick_add);
+        if text.is_empty() {
+            self.quick_add.clear_after_submit();
+            return;
+        }
+        let ctx = crate::views::short_syntax_ui::local_parse_context();
+        let parsed = kejian_core::short_syntax::parse_rich(text, &ctx);
+
+        let default_proj = match scope {
+            crate::state::WorkbenchScope::Project(pid) => Some(pid),
+            _ => None,
+        };
+        let (project_id, project_name_hint) = if let Some(ref pname) = parsed.directive.project {
+            let matched =
+                crate::views::short_syntax_ui::match_project(&self.snap.projects, pname)
+                    .map(|p| p.id);
+            let hint = if matched.is_none() {
+                Some(pname.clone())
+            } else {
+                None
+            };
+            (matched, hint)
+        } else if let Some(ov) = qa.project_override {
+            (ov, None)
+        } else {
+            (default_proj, None)
+        };
+
+        let toolbar_sched_date = if qa.schedule_cleared {
+            None
+        } else {
+            qa.schedule_date.or(match scope {
+                crate::state::WorkbenchScope::Today => Some(ctx.today),
+                _ => None,
+            })
+        };
+        let scheduled_date = parsed.directive.date.or(toolbar_sched_date);
+        let scheduled_at = parsed.scheduled_at.or_else(|| {
+            if let (Some(d), Some(tm)) = (scheduled_date, qa.schedule_time) {
+                use chrono::{TimeZone, Timelike};
+                let naive = d.and_hms_opt(tm.hour(), tm.minute(), 0)?;
+                Some(chrono::Utc.from_utc_datetime(&(naive - ctx.tz)))
+            } else {
+                None
+            }
+        });
+        let deadline = parsed.directive.deadline.or(qa.deadline);
+        let estimate_minutes = parsed.directive.estimate_minutes.or(qa.estimate_minutes);
+        let recurrence_rule = parsed.recurrence_rule.clone().or(qa.recurrence_rule);
+        let add_to_top = parsed.add_to_top || qa.add_to_top;
+        let priority = match parsed.priority.or(qa.priority) {
+            Some(p) if add_to_top => Some(p.max(950)),
+            Some(p) => Some(p),
+            None if add_to_top => Some(950),
+            None => None,
+        };
+        let note_body = {
+            let mut parts = Vec::new();
+            if let Some(ref n) = parsed.note
+                && !n.trim().is_empty()
+            {
+                parts.push(n.trim().to_string());
+            }
+            if !qa.note_draft.trim().is_empty() {
+                parts.push(qa.note_draft.trim().to_string());
+            }
+            (!parts.is_empty()).then(|| parts.join("\n\n"))
+        };
+        let title = if parsed.directive.title.trim().is_empty() {
+            text.to_string()
+        } else {
+            parsed.directive.title.clone()
+        };
+
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateTaskQuick(crate::bus::QuickTaskInput {
+                title,
+                project_id,
+                project_name_hint,
+                scheduled_date,
+                scheduled_at,
+                deadline,
+                priority,
+                estimate_minutes,
+                spent_minutes: parsed.spent_minutes,
+                recurrence_rule,
+                note_body,
+                add_to_top,
+                time_range: parsed.directive.time,
+                tags: parsed.directive.tags,
+            }));
+        } else {
+            let resolved_proj_id = project_id.or_else(|| {
+                project_name_hint
+                    .as_deref()
+                    .and_then(|pn| self.create_project_inline(pn))
+            });
+            let (project_name, project_color) = resolved_proj_id
+                .and_then(|pid| {
+                    self.snap
+                        .projects
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map(|p| (p.name.clone(), Some(p.color)))
+                })
+                .unwrap_or_else(|| ("收件箱".into(), None));
+            if let Some(range) = parsed.directive.time {
+                let stripped = kejian_core::short_syntax::strip_project_and_time_for_entry(text, &ctx);
+                let desc = if stripped.trim().is_empty() {
+                    title.clone()
+                } else {
+                    stripped
+                };
+                use chrono::Timelike;
+                let s_loc = range.start.with_timezone(&chrono::Local);
+                let e_loc = range.end.with_timezone(&chrono::Local);
+                let start_min = (s_loc.hour() * 60 + s_loc.minute()) as i32;
+                let end_min = (e_loc.hour() * 60 + e_loc.minute()) as i32;
+                let tags = crate::timeline_canvas::extract_inline_tags(&desc);
+                let color = crate::state::resolve_block_color(
+                    &self.snap.timeline_color_prefs,
+                    None,
+                    crate::state::BlockKind::Actual,
+                    &tags,
+                    project_color,
+                );
+                self.snap.timeline_blocks.push(crate::state::TimelineBlock {
+                    id: uuid::Uuid::new_v4(),
+                    title: desc.clone(),
+                    project: project_name,
+                    project_id: resolved_proj_id,
+                    task_id: None,
+                    tags,
+                    kind: crate::state::BlockKind::Actual,
+                    date: s_loc.date_naive(),
+                    day_idx: chrono::Datelike::weekday(&s_loc.date_naive()).num_days_from_monday()
+                        as usize,
+                    start_min,
+                    end_min: end_min.max(start_min + 15),
+                    lane: 0,
+                    lane_count: 1,
+                    color,
+                    color_override: None,
+                    running: false,
+                    pinned: false,
+                });
+                crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
+                self.recalc_demo_today_totals();
+                self.push_toast(ToastTone::Success, format!("演示模式已记录工时：{desc}"));
+            } else {
+                let id = uuid::Uuid::new_v4();
+                let est = estimate_minutes.unwrap_or(30);
+                let mut linked_notes = Vec::new();
+                if let Some(ref nb) = note_body {
+                    let note_title = title.clone();
+                    let body = kejian_notes::engine::markdown_to_docxml(nb, &note_title);
+                    self.snap.notes.push(NoteVm {
+                        id: uuid::Uuid::new_v4(),
+                        title: note_title.clone(),
+                        visibility: "private".into(),
+                        body,
+                        project_id: resolved_proj_id,
+                        project_name: resolved_proj_id.map(|_| project_name.clone()),
+                        task_id: Some(id),
+                        parent_note_id: None,
+                        format: kejian_core::NoteFormat::Docxml,
+                        is_folder: false,
+                        pinned: false,
+                        archived: false,
+                        auto_extract_tasks: false,
+                        tags: parsed.directive.tags.clone(),
+                        updated_label: "刚刚".into(),
+                        outline: vec![],
+                        backlinks: vec![],
+                        revisions: std::sync::Arc::new(vec![]),
+                    });
+                    linked_notes.push(note_title);
+                }
+                let local_today = ctx.today;
+                let rec_label =
+                    kejian_core::recurrence::format_recurrence_label(recurrence_rule.as_deref());
+                let new_task = TaskVm {
+                    id,
+                    title: title.clone(),
+                    project_id: resolved_proj_id,
+                    project_name: project_name.clone(),
+                    status: kejian_core::TaskStatus::Todo,
+                    priority: priority.unwrap_or(500),
+                    estimate_minutes: est,
+                    spent_minutes: parsed.spent_minutes.unwrap_or(0),
+                    due_label: deadline
+                        .or_else(|| scheduled_at.is_none().then_some(scheduled_date).flatten())
+                        .map(|d| d.format("%Y-%m-%d").to_string()),
+                    scheduled_label: scheduled_at
+                        .map(|s| s.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string()),
+                    schedule_pinned: false,
+                    overdue: false,
+                    today: scheduled_date == Some(local_today)
+                        || scheduled_at.is_some_and(|s| {
+                            s.with_timezone(&chrono::Local).date_naive() == local_today
+                        })
+                        || deadline == Some(local_today),
+                    tags: parsed.directive.tags,
+                    deps: vec![],
+                    linked_notes,
+                    recurrence_rule,
+                    recurrence_label: rec_label,
+                    difficulty: "normal".into(),
+                };
+                if add_to_top {
+                    self.snap.tasks.insert(0, new_task);
+                } else {
+                    let insert_at = self
+                        .snap
+                        .tasks
+                        .iter()
+                        .position(|t| t.priority <= priority.unwrap_or(500))
+                        .unwrap_or(0);
+                    self.snap.tasks.insert(insert_at, new_task);
+                }
+                self.selected_task_id = Some(id);
+                let suffix = if note_body.is_some() {
+                    " · 含笔记"
+                } else {
+                    ""
+                };
+                self.push_toast(
+                    ToastTone::Success,
+                    format!("演示模式已创建任务：{title}（{project_name} · {est}m{suffix}）"),
+                );
+            }
+        }
     }
 
     pub fn submit_quick_capture(&mut self, raw: &str) {
@@ -562,34 +1022,53 @@ impl KejianApp {
         if self.worker_tx.is_some() {
             self.send_cmd(WorkerCmd::QuickCapture(text));
         } else {
-            let local_now = chrono::Local::now();
-            let ctx = kejian_core::short_syntax::ParseContext::new(
-                local_now.date_naive(),
-                chrono::Utc::now(),
-                *local_now.offset(),
-            );
-            let parsed = kejian_core::short_syntax::parse(&text, &ctx);
-            if let Some(range) = parsed.time {
-                let desc = if parsed.title.trim().is_empty() {
-                    "快速记录工时".to_string()
+            let ctx = crate::views::short_syntax_ui::local_parse_context();
+            let parsed = kejian_core::short_syntax::parse_rich(&text, &ctx);
+            let proj_id = parsed.directive.project.as_deref().and_then(|pn| {
+                crate::views::short_syntax_ui::match_project(&self.snap.projects, pn)
+                    .map(|p| p.id)
+                    .or_else(|| self.create_project_inline(pn))
+            });
+            let (project_name, project_color) = proj_id
+                .and_then(|pid| {
+                    self.snap
+                        .projects
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map(|p| (p.name.clone(), Some(p.color)))
+                })
+                .unwrap_or_else(|| ("收件箱".into(), None));
+            if let Some(range) = parsed.directive.time {
+                let stripped = kejian_core::short_syntax::strip_project_and_time_for_entry(&text, &ctx);
+                let desc = if stripped.trim().is_empty() {
+                    if parsed.directive.title.trim().is_empty() {
+                        "快速记录工时".to_string()
+                    } else {
+                        parsed.directive.title.clone()
+                    }
                 } else {
-                    parsed.title.clone()
+                    stripped
                 };
                 use chrono::Timelike;
                 let s_local = range.start.with_timezone(&chrono::Local);
                 let e_local = range.end.with_timezone(&chrono::Local);
                 let start_min = (s_local.hour() * 60 + s_local.minute()) as i32;
                 let end_min = (e_local.hour() * 60 + e_local.minute()) as i32;
+                let tags = crate::timeline_canvas::extract_inline_tags(&desc);
+                let color = crate::state::resolve_block_color(
+                    &self.snap.timeline_color_prefs,
+                    None,
+                    crate::state::BlockKind::Actual,
+                    &tags,
+                    project_color,
+                );
                 self.snap.timeline_blocks.push(crate::state::TimelineBlock {
                     id: uuid::Uuid::new_v4(),
                     title: desc.clone(),
-                    project: parsed
-                        .project
-                        .clone()
-                        .unwrap_or_else(|| "当前工作区".into()),
-                    project_id: None,
+                    project: project_name,
+                    project_id: proj_id,
                     task_id: None,
-                    tags: crate::timeline_canvas::extract_inline_tags(&desc),
+                    tags,
                     kind: crate::state::BlockKind::Actual,
                     date: s_local.date_naive(),
                     day_idx: chrono::Datelike::weekday(&s_local.date_naive()).num_days_from_monday()
@@ -598,7 +1077,7 @@ impl KejianApp {
                     end_min: end_min.max(start_min + 15),
                     lane: 0,
                     lane_count: 1,
-                    color: self.settings.accent_seed,
+                    color,
                     color_override: None,
                     running: false,
                     pinned: false,
@@ -609,46 +1088,55 @@ impl KejianApp {
                 self.snap.today_wall_clock_secs += dur_secs;
                 self.push_toast(ToastTone::Success, format!("演示模式已记录工时：{desc}"));
             } else {
-                let matched_proj = parsed.project.as_deref().and_then(|pn| {
-                    self.snap
-                        .projects
-                        .iter()
-                        .find(|p| p.name.to_lowercase().contains(&pn.to_lowercase()))
-                });
-                let project_id = matched_proj.map(|p| p.id);
-                let project_name = matched_proj
-                    .map(|p| p.name.clone())
-                    .or_else(|| parsed.project.clone())
-                    .unwrap_or_else(|| "收件箱".into());
-                let title = if parsed.title.trim().is_empty() {
+                let title = if parsed.directive.title.trim().is_empty() {
                     text.clone()
                 } else {
-                    parsed.title.clone()
+                    parsed.directive.title.clone()
                 };
-                let est = parsed.estimate_minutes.unwrap_or(30);
+                let est = parsed.directive.estimate_minutes.unwrap_or(30);
+                let spent = parsed.spent_minutes.unwrap_or(0);
+                let prio = parsed.priority.unwrap_or(500);
+                let rr = parsed.recurrence_rule.clone();
+                let rec_label = kejian_core::recurrence::format_recurrence_label(rr.as_deref());
+                let local_today = ctx.today;
                 let id = uuid::Uuid::new_v4();
                 self.snap.tasks.insert(
                     0,
                     TaskVm {
                         id,
                         title: title.clone(),
-                        project_id,
+                        project_id: proj_id,
                         project_name: project_name.clone(),
                         status: kejian_core::TaskStatus::Todo,
-                        priority: 500,
+                        priority: prio,
                         estimate_minutes: est,
-                        spent_minutes: 0,
+                        spent_minutes: spent,
                         due_label: parsed
+                            .directive
                             .deadline
-                            .or(parsed.date)
+                            .or_else(|| {
+                                parsed
+                                    .scheduled_at
+                                    .is_none()
+                                    .then_some(parsed.directive.date)
+                                    .flatten()
+                            })
                             .map(|d| d.format("%Y-%m-%d").to_string()),
-                        scheduled_label: None,
+                        scheduled_label: parsed
+                            .scheduled_at
+                            .map(|s| s.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string()),
                         schedule_pinned: false,
                         overdue: false,
-                        today: parsed.date == Some(local_now.date_naive()),
-                        tags: parsed.tags.clone(),
+                        today: parsed.directive.date == Some(local_today)
+                            || parsed.scheduled_at.is_some_and(|s| {
+                                s.with_timezone(&chrono::Local).date_naive() == local_today
+                            }),
+                        tags: parsed.directive.tags.clone(),
                         deps: vec![],
                         linked_notes: vec![],
+                        recurrence_rule: rr,
+                        recurrence_label: rec_label,
+                        difficulty: "normal".into(),
                     },
                 );
                 self.selected_task_id = Some(id);
@@ -696,6 +1184,9 @@ impl KejianApp {
                     tags: vec![],
                     deps: vec![],
                     linked_notes: vec![],
+                    recurrence_rule: None,
+                    recurrence_label: None,
+                    difficulty: "normal".into(),
                 },
             );
             self.selected_task_id = Some(id);
@@ -765,6 +1256,10 @@ impl KejianApp {
 
     pub fn clear_ai_messages(&mut self) {
         self.snap.ai_messages.clear();
+        self.ai_busy = false;
+        self.ai_chat_scroll_y = 0.0;
+        self.ai_chat_max_scroll_y = 0.0;
+        self.pending_ai_chat_scroll_bottom = false;
         self.push_toast(ToastTone::Info, "已清空当前会话显示");
     }
 
@@ -776,6 +1271,83 @@ impl KejianApp {
     pub fn open_note_by_title(&mut self, title: &str) {
         self.active_tab = Tab::Notes;
         self.open_or_create_wikilink(title);
+    }
+
+    /// 打开或新建与任务强绑定的关联笔记（写入 `notes.task_id = Some(task_id)`）。
+    pub fn open_or_create_task_note(
+        &mut self,
+        task_id: kejian_core::Id,
+        title: &str,
+        project_id: Option<kejian_core::Id>,
+    ) {
+        let clean = title.trim();
+        if clean.is_empty() {
+            return;
+        }
+        self.flush_dirty_note_if_needed();
+        self.active_tab = Tab::Notes;
+        let target_lower = clean.to_lowercase();
+        if let Some(existing_id) = self
+            .snap
+            .notes
+            .iter()
+            .find(|n| !n.is_folder && n.task_id == Some(task_id))
+            .or_else(|| {
+                self.snap
+                    .notes
+                    .iter()
+                    .find(|n| !n.is_folder && n.title.to_lowercase() == target_lower)
+            })
+            .map(|n| n.id)
+        {
+            self.select_note(existing_id);
+            return;
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateLinkedTaskNote {
+                task_id,
+                title: clean.to_string(),
+                project_id,
+                parent_note_id: self.selected_folder_id,
+            });
+        } else {
+            let nid = uuid::Uuid::new_v4();
+            let body = kejian_notes::engine::markdown_to_docxml(&format!("# {clean}\n\n"), clean);
+            let pname = project_id.and_then(|pid| {
+                self.snap
+                    .projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.name.clone())
+            });
+            self.snap.notes.push(NoteVm {
+                id: nid,
+                title: clean.to_string(),
+                visibility: "private".into(),
+                body,
+                project_id,
+                project_name: pname,
+                task_id: Some(task_id),
+                parent_note_id: self.selected_folder_id,
+                format: kejian_core::NoteFormat::Docxml,
+                is_folder: false,
+                pinned: false,
+                archived: false,
+                auto_extract_tasks: true,
+                tags: vec![],
+                updated_label: "刚刚".into(),
+                outline: vec![],
+                backlinks: vec![],
+                revisions: std::sync::Arc::new(vec![]),
+            });
+            if let Some(tk) = self.snap.tasks.iter_mut().find(|t| t.id == task_id)
+                && !tk.linked_notes.iter().any(|x| x == clean)
+            {
+                tk.linked_notes.push(clean.to_string());
+            }
+            self.select_note(nid);
+            self.push_toast(ToastTone::Success, format!("已创建任务关联笔记：{clean}"));
+        }
     }
 
     pub fn create_inbox_task(&mut self, title: &str) {
@@ -805,6 +1377,9 @@ impl KejianApp {
                     tags: vec![],
                     deps: vec![],
                     linked_notes: vec![],
+                    recurrence_rule: None,
+                    recurrence_label: None,
+                    difficulty: "normal".into(),
                 },
             );
             self.push_toast(ToastTone::Success, format!("已添加到收件箱：{title}"));
@@ -812,13 +1387,466 @@ impl KejianApp {
     }
 
     pub fn set_task_status(&mut self, task_id: kejian_core::Id, status: kejian_core::TaskStatus) {
+        let mut demo_reward_msg = None;
+        let was_done = self
+            .snap
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .is_some_and(|t| t.status == kejian_core::TaskStatus::Done);
         if let Some(tk) = self.snap.tasks.iter_mut().find(|t| t.id == task_id) {
             tk.status = status;
             if status == kejian_core::TaskStatus::Done || status == kejian_core::TaskStatus::Dropped {
                 tk.overdue = false;
             }
+            if !was_done && status == kejian_core::TaskStatus::Done && self.worker_tx.is_none() {
+                let diff = kejian_core::gamification::TaskDifficulty::parse(&tk.difficulty)
+                    .unwrap_or(kejian_core::gamification::TaskDifficulty::Normal);
+                let spawned_clone = tk.recurrence_rule.clone().map(|rr| (tk.clone(), rr));
+                if self.snap.gamification.enabled {
+                    let (xp, coins) = kejian_core::gamification::reward_for_task(diff);
+                    let out = kejian_core::gamification::apply_xp_and_hp(
+                        self.snap.gamification.level,
+                        self.snap.gamification.xp,
+                        self.snap.gamification.hp,
+                        self.snap.gamification.max_hp,
+                        self.snap.gamification.coins,
+                        xp,
+                        0,
+                        coins,
+                    );
+                    self.snap.gamification.level = out.level;
+                    self.snap.gamification.xp = out.xp;
+                    self.snap.gamification.hp = out.hp;
+                    self.snap.gamification.coins = out.coins;
+                    self.snap.gamification.xp_next =
+                        kejian_core::gamification::xp_for_next_level(out.level);
+                    let rk = kejian_core::gamification::rank_for_level(out.level);
+                    self.snap.gamification.rank_title = rk.title.into();
+                    self.snap.gamification.rank_motto = rk.motto.into();
+                    self.snap.gamification.rank_color = rk.color_hex;
+                    demo_reward_msg = Some(format!("+{xp} 修为 / +{coins} 青蚨"));
+                }
+                if let Some((mut next_tk, rr)) = spawned_clone {
+                    next_tk.id = uuid::Uuid::new_v4();
+                    next_tk.status = kejian_core::TaskStatus::Todo;
+                    next_tk.spent_minutes = 0;
+                    next_tk.overdue = false;
+                    next_tk.due_label = Some(
+                        kejian_core::recurrence::RecurrenceRule::parse(&rr)
+                            .map(|r| {
+                                let t = chrono::Local::now().date_naive();
+                                r.next_date(t, t).format("%Y-%m-%d").to_string()
+                            })
+                            .unwrap_or_else(|| "下期".into()),
+                    );
+                    self.snap.tasks.push(next_tk);
+                }
+            }
+        }
+        if let Some(m) = demo_reward_msg {
+            self.push_toast(ToastTone::Success, format!("任务完成 · {m}"));
         }
         self.send_cmd(WorkerCmd::SetTaskStatus { task_id, status });
+    }
+
+    pub fn create_task_with_recurrence(
+        &mut self,
+        title: &str,
+        project_id: Option<kejian_core::Id>,
+        recurrence_rule: Option<String>,
+        difficulty: Option<String>,
+    ) {
+        let clean = title.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let rr = recurrence_rule.filter(|s| !s.trim().is_empty());
+        let diff = difficulty.unwrap_or_else(|| "normal".into());
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateTaskExtended {
+                title: clean.to_string(),
+                project_id,
+                estimate_minutes: None,
+                recurrence_rule: rr,
+                difficulty: Some(diff),
+            });
+        } else {
+            let project_name = project_id
+                .and_then(|pid| self.snap.projects.iter().find(|p| p.id == pid))
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "收件箱".into());
+            let id = uuid::Uuid::new_v4();
+            let rec_label = kejian_core::recurrence::format_recurrence_label(rr.as_deref());
+            self.snap.tasks.insert(
+                0,
+                TaskVm {
+                    id,
+                    title: clean.to_string(),
+                    project_id,
+                    project_name,
+                    status: kejian_core::TaskStatus::Todo,
+                    priority: 500,
+                    estimate_minutes: 30,
+                    spent_minutes: 0,
+                    due_label: None,
+                    scheduled_label: None,
+                    schedule_pinned: false,
+                    overdue: false,
+                    today: true,
+                    tags: vec![],
+                    deps: vec![],
+                    linked_notes: vec![],
+                    recurrence_rule: rr,
+                    recurrence_label: rec_label,
+                    difficulty: diff,
+                },
+            );
+            self.selected_task_id = Some(id);
+            self.push_toast(ToastTone::Success, format!("已创建重复任务：{clean}"));
+        }
+    }
+
+    pub fn update_task_meta(
+        &mut self,
+        task_id: kejian_core::Id,
+        recurrence_rule: Option<Option<String>>,
+        difficulty: Option<String>,
+    ) {
+        if let Some(tk) = self.snap.tasks.iter_mut().find(|t| t.id == task_id) {
+            if let Some(ref rr) = recurrence_rule {
+                tk.recurrence_rule = rr.clone();
+                tk.recurrence_label =
+                    kejian_core::recurrence::format_recurrence_label(rr.as_deref());
+            }
+            if let Some(ref d) = difficulty {
+                tk.difficulty = d.clone();
+            }
+        }
+        self.send_cmd(WorkerCmd::UpdateTaskMeta {
+            task_id,
+            recurrence_rule,
+            difficulty,
+        });
+    }
+
+    pub fn refresh_demo_seals(&mut self) {
+        let best_streak = self.snap.habits.iter().map(|h| h.best_streak).max().unwrap_or(0);
+        let total_pos: i32 = self.snap.habits.iter().map(|h| h.positive_count).sum();
+        let total_redeemed: i32 = self.snap.rewards.iter().map(|r| r.redeemed_count).sum();
+        self.snap.gamification.seals = kejian_core::gamification::evaluate_seals(
+            self.snap.gamification.level,
+            best_streak,
+            self.snap.gamification.total_focus_xp_minutes,
+            total_redeemed,
+            total_pos,
+        )
+        .into_iter()
+        .map(|s| crate::state::SealBadgeVm {
+            code: s.code.into(),
+            name: s.name.into(),
+            glyph: s.glyph.into(),
+            condition: s.condition.into(),
+            unlocked: s.unlocked,
+        })
+        .collect();
+    }
+
+    pub fn create_habit(&mut self, title: &str, kind: &str, cadence_rule: &str, difficulty: &str) {
+        let clean = title.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateHabit {
+                title: clean.to_string(),
+                kind: kind.to_string(),
+                cadence_rule: cadence_rule.to_string(),
+                difficulty: difficulty.to_string(),
+            });
+        } else {
+            let cadence_label = if cadence_rule == "free" {
+                "随时".into()
+            } else {
+                kejian_core::recurrence::format_recurrence_label(Some(cadence_rule))
+                    .unwrap_or_else(|| "每日".into())
+            };
+            self.snap.habits.insert(
+                0,
+                crate::state::HabitVm {
+                    id: uuid::Uuid::new_v4(),
+                    title: clean.to_string(),
+                    kind: kind.to_string(),
+                    cadence_rule: cadence_rule.to_string(),
+                    cadence_label,
+                    difficulty: difficulty.to_string(),
+                    target_time: None,
+                    streak: 0,
+                    best_streak: 0,
+                    positive_count: 0,
+                    negative_count: 0,
+                    due_today: kind != "negative",
+                    done_today: false,
+                    week_dots: [0; 7],
+                },
+            );
+            self.push_toast(ToastTone::Success, format!("已新增功课：{clean}"));
+        }
+    }
+
+    pub fn checkin_habit(&mut self, habit_id: kejian_core::Id, direction: &str) {
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CheckinHabit {
+                habit_id,
+                direction: direction.to_string(),
+            });
+            return;
+        }
+        let mut toast_msg = None;
+        if let Some(h) = self.snap.habits.iter_mut().find(|x| x.id == habit_id) {
+            let diff = kejian_core::gamification::TaskDifficulty::parse(&h.difficulty)
+                .unwrap_or(kejian_core::gamification::TaskDifficulty::Normal);
+            let (dxp, dhp, dcoins) = if self.snap.gamification.enabled {
+                kejian_core::gamification::delta_for_habit_checkin(
+                    diff,
+                    direction,
+                    self.snap.gamification.forgiving_mode,
+                )
+            } else {
+                (0, 0, 0)
+            };
+            match direction {
+                "pos" => {
+                    h.positive_count += 1;
+                    if !h.done_today {
+                        h.streak += 1;
+                        h.best_streak = h.best_streak.max(h.streak);
+                    }
+                    h.done_today = true;
+                    h.week_dots[6] = 1;
+                    toast_msg = Some((
+                        ToastTone::Success,
+                        format!("功课达成：{} · +{dxp} 修为 / +{dcoins} 青蚨", h.title),
+                    ));
+                }
+                "neg" => {
+                    h.negative_count += 1;
+                    if !self.snap.gamification.forgiving_mode && h.kind == "both" {
+                        h.streak = 0;
+                    }
+                    h.week_dots[6] = 2;
+                    toast_msg = Some((
+                        ToastTone::Warning,
+                        format!("已记录失守：{}（心力 {dhp}）", h.title),
+                    ));
+                }
+                _ => {
+                    h.done_today = true;
+                    h.week_dots[6] = 3;
+                    toast_msg = Some((ToastTone::Info, format!("今日跳过功课：{}", h.title)));
+                }
+            }
+            let out = kejian_core::gamification::apply_xp_and_hp(
+                self.snap.gamification.level,
+                self.snap.gamification.xp,
+                self.snap.gamification.hp,
+                self.snap.gamification.max_hp,
+                self.snap.gamification.coins,
+                dxp,
+                dhp,
+                dcoins,
+            );
+            self.snap.gamification.level = out.level;
+            self.snap.gamification.xp = out.xp;
+            self.snap.gamification.hp = out.hp;
+            self.snap.gamification.coins = out.coins;
+            self.snap.gamification.xp_next =
+                kejian_core::gamification::xp_for_next_level(out.level);
+            let rk = kejian_core::gamification::rank_for_level(out.level);
+            self.snap.gamification.rank_title = rk.title.into();
+            self.snap.gamification.rank_motto = rk.motto.into();
+            self.snap.gamification.rank_color = rk.color_hex;
+        }
+        self.refresh_demo_seals();
+        if let Some((tone, msg)) = toast_msg {
+            self.push_toast(tone, msg);
+        }
+    }
+
+    pub fn delete_habit(&mut self, habit_id: kejian_core::Id) {
+        self.snap.habits.retain(|h| h.id != habit_id);
+        self.send_cmd(WorkerCmd::DeleteHabit(habit_id));
+    }
+
+    pub fn create_reward(&mut self, title: &str, description: &str, cost_coins: i32) {
+        let clean = title.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let cost = cost_coins.clamp(1, 100_000);
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateReward {
+                title: clean.to_string(),
+                description: description.trim().to_string(),
+                cost_coins: cost,
+            });
+        } else {
+            self.snap.rewards.push(crate::state::RewardVm {
+                id: uuid::Uuid::new_v4(),
+                title: clean.to_string(),
+                description: description.trim().to_string(),
+                cost_coins: cost,
+                redeemed_count: 0,
+            });
+            self.push_toast(ToastTone::Success, format!("已上架雅赏：{clean}"));
+        }
+    }
+
+    pub fn redeem_reward(&mut self, reward_id: kejian_core::Id) {
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::RedeemReward(reward_id));
+            return;
+        }
+        let msg = if let Some(rw) = self.snap.rewards.iter_mut().find(|r| r.id == reward_id) {
+            if self.snap.gamification.coins < rw.cost_coins {
+                Some((
+                    ToastTone::Warning,
+                    format!("青蚨不足：当前 {} 枚，需要 {} 枚", self.snap.gamification.coins, rw.cost_coins),
+                ))
+            } else {
+                self.snap.gamification.coins -= rw.cost_coins;
+                rw.redeemed_count += 1;
+                Some((
+                    ToastTone::Success,
+                    format!("已兑换「{}」，剩余青蚨 {} 枚", rw.title, self.snap.gamification.coins),
+                ))
+            }
+        } else {
+            None
+        };
+        self.refresh_demo_seals();
+        if let Some((tone, text)) = msg {
+            self.push_toast(tone, text);
+        }
+    }
+
+    pub fn delete_reward(&mut self, reward_id: kejian_core::Id) {
+        self.snap.rewards.retain(|r| r.id != reward_id);
+        self.send_cmd(WorkerCmd::DeleteReward(reward_id));
+    }
+
+    pub fn update_gamification_settings(
+        &mut self,
+        enabled: Option<bool>,
+        forgiving_mode: Option<bool>,
+    ) {
+        if let Some(en) = enabled {
+            self.snap.gamification.enabled = en;
+            if !en {
+                self.workbench_center_view = crate::state::WorkbenchCenterView::Tasks;
+            }
+        }
+        if let Some(fm) = forgiving_mode {
+            self.snap.gamification.forgiving_mode = fm;
+        }
+        self.send_cmd(WorkerCmd::UpdateGamificationSettings {
+            enabled,
+            forgiving_mode,
+        });
+    }
+
+    pub fn apply_gamified_plan(
+        &mut self,
+        project_id: Option<kejian_core::Id>,
+        plan: kejian_core::gamification::GamifiedPlanDraft,
+    ) {
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::ApplyGamifiedPlan { project_id, plan });
+            return;
+        }
+        let pname = project_id
+            .and_then(|pid| self.snap.projects.iter().find(|p| p.id == pid))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "收件箱".into());
+        let mut tc = 0usize;
+        let mut hc = 0usize;
+        let mut rc = 0usize;
+        for tk in &plan.tasks {
+            if !tk.selected || tk.title.trim().is_empty() {
+                continue;
+            }
+            let rec_label =
+                kejian_core::recurrence::format_recurrence_label(tk.recurrence_rule.as_deref());
+            self.snap.tasks.insert(
+                0,
+                TaskVm {
+                    id: uuid::Uuid::new_v4(),
+                    title: tk.title.clone(),
+                    project_id,
+                    project_name: pname.clone(),
+                    status: kejian_core::TaskStatus::Todo,
+                    priority: 500,
+                    estimate_minutes: tk.estimate_minutes,
+                    spent_minutes: 0,
+                    due_label: Some("今天".into()),
+                    scheduled_label: None,
+                    schedule_pinned: false,
+                    overdue: false,
+                    today: true,
+                    tags: vec![],
+                    deps: vec![],
+                    linked_notes: vec![],
+                    recurrence_rule: tk.recurrence_rule.clone(),
+                    recurrence_label: rec_label,
+                    difficulty: tk.difficulty.clone(),
+                },
+            );
+            tc += 1;
+        }
+        for hb in &plan.habits {
+            if !hb.selected || hb.title.trim().is_empty() {
+                continue;
+            }
+            let cl = kejian_core::recurrence::format_recurrence_label(Some(&hb.cadence_rule))
+                .unwrap_or_else(|| "每日".into());
+            self.snap.habits.insert(
+                0,
+                crate::state::HabitVm {
+                    id: uuid::Uuid::new_v4(),
+                    title: hb.title.clone(),
+                    kind: hb.kind.clone(),
+                    cadence_rule: hb.cadence_rule.clone(),
+                    cadence_label: cl,
+                    difficulty: hb.difficulty.clone(),
+                    target_time: None,
+                    streak: 0,
+                    best_streak: 0,
+                    positive_count: 0,
+                    negative_count: 0,
+                    due_today: hb.kind != "negative",
+                    done_today: false,
+                    week_dots: [0; 7],
+                },
+            );
+            hc += 1;
+        }
+        for rw in &plan.rewards {
+            if !rw.selected || rw.title.trim().is_empty() {
+                continue;
+            }
+            self.snap.rewards.push(crate::state::RewardVm {
+                id: uuid::Uuid::new_v4(),
+                title: rw.title.clone(),
+                description: rw.description.clone(),
+                cost_coins: rw.cost_coins,
+                redeemed_count: 0,
+            });
+            rc += 1;
+        }
+        self.push_toast(
+            ToastTone::Success,
+            format!("已生成并落库：{tc} 任务 · {hc} 功课 · {rc} 雅赏"),
+        );
     }
 
     pub fn reschedule_task_tomorrow(&mut self, task_id: kejian_core::Id) {
@@ -847,55 +1875,146 @@ impl KejianApp {
     }
 
     pub fn start_quick_timer(&mut self, title: &str) {
+        let ctx = crate::views::short_syntax_ui::local_parse_context();
+        let parsed = kejian_core::short_syntax::parse_rich(title, &ctx);
+        let stripped = kejian_core::short_syntax::strip_project_and_time_for_entry(title, &ctx);
+        let clean = if stripped.trim().is_empty() {
+            title.trim().to_string()
+        } else {
+            stripped
+        };
+        let matched_proj_id = parsed.directive.project.as_deref().and_then(|pn| {
+            crate::views::short_syntax_ui::match_project(&self.snap.projects, pn).map(|p| p.id)
+        });
+        let project_name_hint = if matched_proj_id.is_none() {
+            parsed.directive.project.clone()
+        } else {
+            None
+        };
+
         if self.worker_tx.is_some() {
-            self.send_cmd(WorkerCmd::StartTimer {
-                title: title.to_string(),
-                project_id: None,
-                task_id: None,
-            });
+            if let Some(range) = parsed.directive.time {
+                self.send_cmd(WorkerCmd::CreateTimeEntry {
+                    title: clean,
+                    project_id: matched_proj_id,
+                    task_id: None,
+                    start: range.start,
+                    end: Some(range.end),
+                    color_override: None,
+                    project_name_hint,
+                });
+            } else if let Some(start_utc) = parsed.scheduled_at
+                && !parsed.is_now
+            {
+                self.send_cmd(WorkerCmd::CreateTimeEntry {
+                    title: clean,
+                    project_id: matched_proj_id,
+                    task_id: None,
+                    start: start_utc,
+                    end: None,
+                    color_override: None,
+                    project_name_hint,
+                });
+            } else {
+                self.send_cmd(WorkerCmd::StartTimer {
+                    title: clean,
+                    project_id: matched_proj_id,
+                    task_id: None,
+                    project_name_hint,
+                });
+            }
         } else {
             use chrono::{Datelike, Timelike};
-            let local_now = chrono::Local::now();
-            let started_hhmm = local_now.format("%H:%M").to_string();
-            let smin = (local_now.hour() * 60 + local_now.minute()) as i32;
-            let tid = uuid::Uuid::new_v4();
-            let tags = crate::timeline_canvas::extract_inline_tags(title);
+            let proj_id = matched_proj_id.or_else(|| {
+                project_name_hint
+                    .as_deref()
+                    .and_then(|pn| self.create_project_inline(pn))
+            });
+            let (pname, pcolor_opt) = proj_id
+                .and_then(|pid| {
+                    self.snap
+                        .projects
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map(|p| (p.name.clone(), Some(p.color)))
+                })
+                .unwrap_or_else(|| ("当前工作区".into(), None));
+            let tags = crate::timeline_canvas::extract_inline_tags(&clean);
             let resolved_color = crate::state::resolve_block_color(
                 &self.snap.timeline_color_prefs,
                 None,
                 crate::state::BlockKind::Actual,
                 &tags,
-                None,
+                pcolor_opt,
             );
-            self.snap.running_timers.push(crate::state::RunningTimerVm {
-                id: tid,
-                title: title.to_string(),
-                project: "当前工作区".into(),
-                elapsed_secs: 0,
-                started_hhmm,
-                color: resolved_color,
-            });
-            self.snap.timeline_blocks.push(crate::state::TimelineBlock {
-                id: tid,
-                title: title.to_string(),
-                project: "当前工作区".into(),
-                project_id: None,
-                task_id: None,
-                tags,
-                kind: crate::state::BlockKind::Actual,
-                date: local_now.date_naive(),
-                day_idx: local_now.date_naive().weekday().num_days_from_monday() as usize,
-                start_min: smin.clamp(0, 1425),
-                end_min: (smin + 15).clamp(15, 1440),
-                lane: 0,
-                lane_count: 1,
-                color: resolved_color,
-                color_override: None,
-                running: true,
-                pinned: false,
-            });
-            crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
-            self.push_toast(ToastTone::Success, format!("计时已开始：{title}"));
+            if let Some(range) = parsed.directive.time {
+                let s_loc = range.start.with_timezone(&chrono::Local);
+                let e_loc = range.end.with_timezone(&chrono::Local);
+                let sm = (s_loc.hour() * 60 + s_loc.minute()) as i32;
+                let em = (e_loc.hour() * 60 + e_loc.minute()) as i32;
+                self.snap.timeline_blocks.push(crate::state::TimelineBlock {
+                    id: uuid::Uuid::new_v4(),
+                    title: clean.clone(),
+                    project: pname,
+                    project_id: proj_id,
+                    task_id: None,
+                    tags,
+                    kind: crate::state::BlockKind::Actual,
+                    date: s_loc.date_naive(),
+                    day_idx: s_loc.date_naive().weekday().num_days_from_monday() as usize,
+                    start_min: sm.clamp(0, 1435),
+                    end_min: em.clamp((sm + 15).min(1440), 1440),
+                    lane: 0,
+                    lane_count: 1,
+                    color: resolved_color,
+                    color_override: None,
+                    running: false,
+                    pinned: false,
+                });
+                crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
+                self.recalc_demo_today_totals();
+                self.push_toast(ToastTone::Success, format!("演示模式已记录工时：{clean}"));
+            } else {
+                let local_start = parsed
+                    .scheduled_at
+                    .filter(|_| !parsed.is_now)
+                    .map(|u| u.with_timezone(&chrono::Local))
+                    .unwrap_or_else(chrono::Local::now);
+                let started_hhmm = local_start.format("%H:%M").to_string();
+                let smin = (local_start.hour() * 60 + local_start.minute()) as i32;
+                let tid = uuid::Uuid::new_v4();
+                self.snap.running_timers.push(crate::state::RunningTimerVm {
+                    id: tid,
+                    title: clean.clone(),
+                    project: pname.clone(),
+                    elapsed_secs: (chrono::Utc::now() - local_start.with_timezone(&chrono::Utc))
+                        .num_seconds()
+                        .max(0),
+                    started_hhmm,
+                    color: resolved_color,
+                });
+                self.snap.timeline_blocks.push(crate::state::TimelineBlock {
+                    id: tid,
+                    title: clean.clone(),
+                    project: pname,
+                    project_id: proj_id,
+                    task_id: None,
+                    tags,
+                    kind: crate::state::BlockKind::Actual,
+                    date: local_start.date_naive(),
+                    day_idx: local_start.date_naive().weekday().num_days_from_monday() as usize,
+                    start_min: smin.clamp(0, 1425),
+                    end_min: (smin + 15).clamp(15, 1440),
+                    lane: 0,
+                    lane_count: 1,
+                    color: resolved_color,
+                    color_override: None,
+                    running: true,
+                    pinned: false,
+                });
+                crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
+                self.push_toast(ToastTone::Success, format!("计时已开始：{clean}"));
+            }
         }
     }
 
@@ -1056,29 +2175,39 @@ impl KejianApp {
             end_min.max((start_min + 5).min(1440))
         };
 
-        let mut title = m.description.trim().to_string();
-        if title.is_empty() {
-            title = "时间记录".into();
-        }
+        let raw_desc = m.description.trim().to_string();
+        let ctx = crate::views::short_syntax_ui::local_parse_context();
+        let parsed = kejian_core::short_syntax::parse_rich(&raw_desc, &ctx);
+        let stripped = kejian_core::short_syntax::strip_project_and_time_for_entry(&raw_desc, &ctx);
+        let title = if stripped.trim().is_empty() {
+            if raw_desc.is_empty() {
+                "时间记录".into()
+            } else {
+                raw_desc.clone()
+            }
+        } else {
+            stripped
+        };
         let explicit_proj = (!m.project_id_str.trim().is_empty())
             .then(|| uuid::Uuid::parse_str(m.project_id_str.trim()).ok())
-            .flatten();
-        let matched_proj_id = explicit_proj.or_else(|| {
-            let local_now = chrono::Local::now();
-            let ctx = kejian_core::short_syntax::ParseContext::new(
-                local_now.date_naive(),
-                chrono::Utc::now(),
-                *local_now.offset(),
-            );
-            let parsed = kejian_core::short_syntax::parse(&title, &ctx);
-            parsed.project.as_deref().and_then(|pn| {
-                self.snap
-                    .projects
-                    .iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(pn))
-                    .map(|p| p.id)
+            .flatten()
+            .filter(|uid| self.snap.projects.iter().any(|p| p.id == *uid));
+        let mut matched_proj_id = explicit_proj.or_else(|| {
+            parsed.directive.project.as_deref().and_then(|pn| {
+                crate::views::short_syntax_ui::match_project(&self.snap.projects, pn).map(|p| p.id)
             })
         });
+        let project_name_hint = if matched_proj_id.is_none() {
+            parsed.directive.project.clone()
+        } else {
+            None
+        };
+        if self.worker_tx.is_none()
+            && matched_proj_id.is_none()
+            && let Some(ref pn) = project_name_hint
+        {
+            matched_proj_id = self.create_project_inline(pn);
+        }
         let (pname, pcolor_opt) = matched_proj_id
             .and_then(|pid| {
                 self.snap
@@ -1087,7 +2216,14 @@ impl KejianApp {
                     .find(|p| p.id == pid)
                     .map(|p| (p.name.clone(), Some(p.color)))
             })
-            .unwrap_or_else(|| ("未归属".into(), None));
+            .unwrap_or_else(|| {
+                (
+                    project_name_hint
+                        .clone()
+                        .unwrap_or_else(|| "未归属".into()),
+                    None,
+                )
+            });
         let parsed_tags = crate::timeline_canvas::extract_inline_tags(&title);
 
         if let Some(editing_id) = m.editing_id {
@@ -1151,6 +2287,7 @@ impl KejianApp {
                     start: Some(start_utc),
                     end: end_patch,
                     color_override: Some(masked_override),
+                    project_name_hint,
                 });
             } else {
                 self.push_toast(ToastTone::Success, "已更新时间记录");
@@ -1163,6 +2300,7 @@ impl KejianApp {
                 start: start_utc,
                 end: end_utc_opt,
                 color_override: m.color_override.map(|c| c & 0x00FF_FFFF),
+                project_name_hint,
             });
         } else {
             use chrono::Datelike;
@@ -1253,6 +2391,7 @@ impl KejianApp {
                 start: Some(start_utc),
                 end: end_patch,
                 color_override: None,
+                project_name_hint: None,
             });
         } else {
             self.push_toast(
@@ -1288,6 +2427,7 @@ impl KejianApp {
                 start: start_utc,
                 end: None,
                 color_override: None,
+                project_name_hint: None,
             });
         } else {
             use chrono::Datelike;
@@ -1362,6 +2502,7 @@ impl KejianApp {
                 title: blk.title,
                 project_id: blk.project_id,
                 task_id: blk.task_id,
+                project_name_hint: None,
             });
         } else {
             self.start_quick_timer(&blk.title);
@@ -1483,6 +2624,7 @@ impl KejianApp {
                 start: local_min_to_utc(blk.date, ns),
                 end: Some(local_min_to_utc(blk.date, ne)),
                 color_override: ov_color,
+                project_name_hint: None,
             });
         } else {
             let mut copy = blk;
@@ -1594,6 +2736,7 @@ impl KejianApp {
                 start: None,
                 end: None,
                 color_override: Some(masked),
+                project_name_hint: None,
             });
         } else {
             self.push_toast(ToastTone::Info, "时间块独立配色已更新（演示模式）");
@@ -1687,6 +2830,7 @@ impl KejianApp {
             title: tk.title.clone(),
             project_id: tk.project_id,
             task_id: Some(tk.id),
+            project_name_hint: None,
         });
         if self.worker_tx.is_none() {
             self.start_quick_timer(&tk.title);
@@ -1707,6 +2851,7 @@ impl KejianApp {
             title: title.clone(),
             project_id: note.project_id,
             task_id: note.task_id,
+            project_name_hint: None,
         });
         if self.worker_tx.is_none() {
             self.start_quick_timer(&title);
@@ -1796,13 +2941,10 @@ impl KejianApp {
                 kejian_core::NoteFormat::Markdown,
             );
         }
-        self.note_canvas.open_block_menu = None;
-        self.note_canvas.slash_selected_idx = 0;
         self.last_notes_scroll_y = 0.0;
-        self.editing_equation = None;
-        self.editing_db_cell = None;
-        self.inspecting_db_block = None;
-        self.show_page_style_picker = false;
+        self.pending_note_scroll_y = Some(0.0);
+        self.note_scroll_guard = None;
+        self.reset_note_editing_overlays();
         if self
             .renaming_note_inline
             .is_some_and(|(rid, _)| rid != note_id)
@@ -1890,6 +3032,7 @@ impl KejianApp {
                 self.source_split_dirty = false;
                 self.note_canvas
                     .sync_from_note(None, "", "", kejian_core::NoteFormat::Markdown);
+                self.reset_note_editing_overlays();
             }
         }
     }
@@ -2096,6 +3239,7 @@ impl KejianApp {
             self.note_canvas
                 .sync_from_note(Some(note_id), &title, &rev_body, format);
             self.note_canvas.dirty = false;
+            self.reset_note_editing_overlays();
             self.selected_revision_id = None;
             self.push_toast(ToastTone::Success, "已恢复到选中历史版本");
         }
@@ -2389,6 +3533,7 @@ impl KejianApp {
                     self.source_split_dirty = false;
                     self.note_canvas
                         .sync_from_note(None, "", "", kejian_core::NoteFormat::Markdown);
+                    self.reset_note_editing_overlays();
                 }
             }
             self.push_toast(ToastTone::Info, "已删除（子项已自动上移）");
@@ -2742,6 +3887,7 @@ impl KejianApp {
             self.push_toast(ToastTone::Warning, "请先选择导入文件或目录");
             return;
         }
+        self.import_running = self.worker_tx.is_some();
         self.send_cmd(WorkerCmd::RunImport {
             kind,
             path: std::path::PathBuf::from(path_str),
@@ -2765,6 +3911,68 @@ impl KejianApp {
         });
     }
 
+    pub fn update_org_currency(&mut self, currency: Option<String>) {
+        let resolved = currency
+            .as_deref()
+            .map(|c| c.trim().to_ascii_uppercase())
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| crate::platform::default_currency_for_system().to_string());
+        if let Some(org) = self
+            .snap
+            .orgs
+            .iter_mut()
+            .find(|o| o.id == self.snap.active_org_id)
+        {
+            org.currency = resolved;
+            org.currency_customized = currency.is_some();
+        }
+        self.send_cmd(WorkerCmd::UpdateOrgCurrency { currency });
+    }
+
+    pub fn create_api_token(&mut self) {
+        let name = self.api_token_name_draft.trim().to_string();
+        if name.is_empty() {
+            self.push_toast(ToastTone::Warning, "请输入令牌名称");
+            return;
+        }
+        self.api_token_name_draft.clear();
+        let scopes = if self.api_token_scope_write {
+            vec!["read".into(), "create".into(), "update".into(), "delete".into()]
+        } else {
+            vec!["read".into()]
+        };
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateApiToken { name, scopes });
+        } else {
+            let demo_id = format!("tok_demo_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            let demo_secret = format!("kj_demo_{}", uuid::Uuid::new_v4().simple());
+            let expires = (chrono::Local::now() + chrono::Duration::days(365))
+                .format("%Y-%m-%d")
+                .to_string();
+            let hint = format!("{}…{}", &demo_secret[..8], &demo_secret[demo_secret.len() - 4..]);
+            self.snap.api_tokens.insert(
+                0,
+                crate::state::ApiTokenVm {
+                    id: demo_id,
+                    name: name.clone(),
+                    hint,
+                    scopes,
+                    created_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                    expires_at: expires.clone(),
+                },
+            );
+            self.last_issued_api_token = Some((name, demo_secret, expires));
+            self.push_toast(ToastTone::Info, "演示模式：已模拟生成 API 令牌");
+        }
+    }
+
+    pub fn revoke_api_token(&mut self, token_id: &str) {
+        self.snap.api_tokens.retain(|t| t.id != token_id);
+        self.send_cmd(WorkerCmd::RevokeApiToken {
+            token_id: token_id.to_string(),
+        });
+    }
+
     pub fn save_tool_allowlist(&mut self) {
         let allowed_tools: Vec<String> = self
             .snap
@@ -2783,6 +3991,8 @@ impl KejianApp {
             content: prompt.to_string(),
             timestamp: "刚刚".into(),
         });
+        self.ai_busy = self.worker_tx.is_some();
+        self.pending_ai_chat_scroll_bottom = true;
         let allow: Vec<String> = self
             .snap
             .tool_allows
@@ -2830,7 +4040,7 @@ impl KejianApp {
         let base_url = self.provider_url_draft.trim().to_string();
         let model = self.provider_model_draft.trim().to_string();
         if name.is_empty() || base_url.is_empty() || model.is_empty() {
-            self.push_toast(ToastTone::Warning, "请完整填写名称、Base URL 与模型名");
+            self.push_toast(ToastTone::Warning, "请完整填写名称、接口地址与模型名");
             return;
         }
         let api_key = (!self.provider_key_draft.trim().is_empty())
@@ -2885,7 +4095,7 @@ impl KejianApp {
                 ExportKind::SolidtimeZip => ui.show_file_dialog(
                     "save_export_zip",
                     FileDialog::save_file()
-                        .title("导出 Solidtime 兼容 ZIP")
+                        .title("导出完整备份 ZIP")
                         .file_name("kejian-export.zip"),
                 ),
                 ExportKind::Csv => ui.show_file_dialog(
@@ -2901,7 +4111,7 @@ impl KejianApp {
                 ExportKind::Proj => ui.show_file_dialog(
                     "save_export_proj",
                     FileDialog::save_file()
-                        .title("导出排班 .proj 文件")
+                        .title("导出排班计划 (.proj)")
                         .file_name("kejian-schedule.proj"),
                 ),
             }
@@ -2992,13 +4202,187 @@ impl KejianApp {
     }
 
     /// 渲染顶部紧凑 Header（D6：无左侧边栏；组织切换 + 8 Tab + Quick Capture + 运行中计时胶囊 + 冲突徽章 + 折叠右栏）。
-    fn render_header(&mut self, ui: &mut Ui<'_>) {
+    /// 将任务行拖放/快捷排入时间轴指定日期与起始分钟（不自动改写任务原估时）。
+    pub fn schedule_task_on_timeline(
+        &mut self,
+        dragged: crate::state::DraggedTask,
+        date: chrono::NaiveDate,
+        start_min: i32,
+    ) {
+        let dur = dragged.estimate_minutes.clamp(15, 180);
+        let ns = start_min.clamp(0, 1440 - dur);
+        let ne = (ns + dur).min(1440);
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateTimeEntry {
+                title: dragged.title.clone(),
+                project_id: dragged.project_id,
+                task_id: Some(dragged.task_id),
+                start: local_min_to_utc(date, ns),
+                end: Some(local_min_to_utc(date, ne)),
+                color_override: None,
+                project_name_hint: None,
+            });
+        } else {
+            let pcol = dragged
+                .project_id
+                .and_then(|pid| {
+                    self.snap
+                        .projects
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map(|p| p.color)
+                })
+                .unwrap_or(self.snap.timeline_color_prefs.planned_color);
+            self.snap.timeline_blocks.push(crate::state::TimelineBlock {
+                id: uuid::Uuid::new_v4(),
+                title: dragged.title.clone(),
+                project: dragged.project_name.clone(),
+                project_id: dragged.project_id,
+                task_id: Some(dragged.task_id),
+                tags: vec![],
+                kind: crate::state::BlockKind::Planned,
+                date,
+                day_idx: 0,
+                start_min: ns,
+                end_min: ne,
+                lane: 0,
+                lane_count: 1,
+                color: pcol,
+                color_override: None,
+                running: false,
+                pinned: false,
+            });
+            crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
+            self.recalc_demo_today_totals();
+        }
+        if let Some(tk) = self.snap.tasks.iter_mut().find(|t| t.id == dragged.task_id) {
+            tk.scheduled_label = Some(format!(
+                "{} {}",
+                date.format("%m/%d"),
+                crate::timeline_canvas::format_hhmm(ns)
+            ));
+        }
+        self.push_toast(
+            ToastTone::Success,
+            format!(
+                "已排入 {} {}–{}：{}（不改写原估时）",
+                date.format("%m/%d"),
+                crate::timeline_canvas::format_hhmm(ns),
+                crate::timeline_canvas::format_hhmm(ne),
+                dragged.title
+            ),
+        );
+    }
+
+    /// 从 Quick Note 便签中提取 `- [ ]` 待办或 `@time` 工时行。
+    pub fn extract_quick_note_lines(&mut self) {
+        let lines: Vec<String> = self
+            .quick_note_draft
+            .lines()
+            .filter_map(|ln| {
+                let t = ln.trim();
+                if let Some(rest) = t
+                    .strip_prefix("- [ ] ")
+                    .or_else(|| t.strip_prefix("* [ ] "))
+                {
+                    let cleaned = rest.trim();
+                    (!cleaned.is_empty()).then(|| cleaned.to_string())
+                } else if t.contains("@time ") || t.starts_with("- @time ") {
+                    Some(t.trim_start_matches("- ").trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if lines.is_empty() {
+            self.push_toast(ToastTone::Info, "未找到未完成的 - [ ] 或 @time 行");
+            return;
+        }
+        let count = lines.len();
+        for line in lines {
+            self.submit_quick_capture(&line);
+        }
+        self.push_toast(ToastTone::Success, format!("已从便签提取 {count} 条待办/工时"));
+    }
+
+    /// 将 Quick Note 内容追加到今日日记笔记（实库模式走原子 `WorkerCmd::AppendDailyNote`，绝不误写当前其他笔记）。
+    pub fn append_quick_note_to_daily(&mut self) {
+        let text = self.quick_note_draft.trim().to_string();
+        if text.is_empty() {
+            self.push_toast(ToastTone::Info, "便签内容为空");
+            return;
+        }
+        let date_str = chrono::Local::now().format("%Y-%m-%d").to_string();
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::AppendDailyNote { date_str, text });
+            self.quick_note_draft.clear();
+            return;
+        }
+        // Demo / 离线内存模式：严格定位或创建当日日记，不碰其他已选中笔记
+        let daily_id = if let Some(existing) = self
+            .snap
+            .notes
+            .iter()
+            .find(|n| !n.is_folder && n.title == date_str)
+            .map(|n| n.id)
+        {
+            existing
+        } else {
+            self.open_or_create_daily_note();
+            let Some(created) = self
+                .snap
+                .notes
+                .iter()
+                .find(|n| !n.is_folder && n.title == date_str)
+                .map(|n| n.id)
+            else {
+                self.push_toast(ToastTone::Warning, "未能定位今日日记，草稿已保留");
+                return;
+            };
+            created
+        };
+        let mut appended = false;
+        let mut sync_info = None;
+        if let Some(n) = self.snap.notes.iter_mut().find(|x| x.id == daily_id) {
+            let appended_xml = kejian_notes::engine::markdown_to_docxml(&text, &n.title);
+            if n.body.contains("</doc>") {
+                let inner = appended_xml
+                    .split_once("<body>")
+                    .and_then(|(_, rest)| rest.rsplit_once("</body>"))
+                    .map(|(b, _)| b)
+                    .unwrap_or(&text);
+                if let Some(pos) = n.body.rfind("</body>") {
+                    n.body.insert_str(pos, &format!("\n{inner}\n"));
+                    appended = true;
+                }
+            } else {
+                n.body.push_str("\n\n");
+                n.body.push_str(&text);
+                appended = true;
+            }
+            if appended {
+                sync_info = Some((n.id, n.title.clone(), n.body.clone(), n.format));
+            }
+        }
+        if appended {
+            if let Some((nid, ntitle, nbody, nfmt)) = sync_info {
+                self.selected_note_id = Some(nid);
+                self.note_body_draft = kejian_notes::engine::doc_to_markdown(&nbody, &ntitle, nfmt);
+                self.note_canvas
+                    .sync_from_note(Some(nid), &ntitle, &nbody, nfmt);
+            }
+            self.quick_note_draft.clear();
+            self.push_toast(ToastTone::Success, format!("已追加至今日日记（{date_str}）"));
+        } else {
+            self.push_toast(ToastTone::Warning, "追加今日日记失败，草稿已保留");
+        }
+    }
+
+    fn render_header(&mut self, ui: &mut Ui<'_>, layout: crate::state::AdaptiveLayout) {
         let t = ui.theme();
         let surface = t.surface;
         let border = t.border;
-        let accent = t.accent;
         let danger = t.danger;
-        let success = t.success;
 
         let org_opts: Vec<(kejian_core::Id, String)> = self
             .snap
@@ -3008,102 +4392,163 @@ impl KejianApp {
             .collect();
         let mut org_sel = self.snap.active_org_id;
         let mut switch_org_to = None;
-        let mut submitted_quick = false;
-        let mut clear_quick = false;
         let mut stop_all = false;
         let mut stop_one: Option<kejian_core::Id> = None;
         let mut start_quick = false;
         let mut open_palette = false;
         let mut trigger_sync = false;
         let mut toggle_theme = false;
+        let mut toggle_left = false;
+        let mut toggle_right = false;
         let mut jump_conflicts = false;
         let mut jump_timeline = false;
+        let mut jump_settings = false;
+        let mut open_qnote = false;
         let mut ctx_menu_active = false;
-        let focus_quick = std::mem::take(&mut self.quick_capture_focus_req);
-        let quick_preview = {
-            let trimmed = self.quick_capture_draft.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                let local_now = chrono::Local::now();
-                let ctx = kejian_core::short_syntax::ParseContext::new(
-                    local_now.date_naive(),
-                    chrono::Utc::now(),
-                    *local_now.offset(),
-                );
-                Some(kejian_core::short_syntax::parse(trimmed, &ctx))
-            }
+
+        let has_left = matches!(self.active_tab, Tab::Tasks | Tab::Schedule | Tab::Notes);
+        let left_is_open = if self.active_tab == Tab::Notes {
+            self.notes_sidebar_open
+        } else {
+            self.workbench_sidebar_open
         };
 
+        // 单行极简顶栏 (48px)：左品牌/折叠 + 中 5 主模块 Tab + 右高频图标工具组
         ui.column().w_fill().bg(surface).children(|ui| {
-            // 第一行：品牌 + 组织切换 + 快速录入 + 命令面板 + 计时胶囊 + 同步徽章 + 主题/右栏开关
             ui.row()
                 .w_fill()
-                .px(14)
-                .py(8)
-                .gap(8)
+                .h(48)
+                .px(10)
+                .gap(4)
                 .items_center()
                 .justify_between()
                 .children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        brand_logo(ui, 26.0);
-                        ui.text(crate::platform::app_display_name())
-                            .text_size(16)
-                            .font_bold();
-                        if !org_opts.is_empty()
-                            && ui.select(&mut org_sel, &org_opts).small().w(188).changed()
+                    // 左侧：左栏开关 + 方案四 Logo + 中文名 + 组织（宽屏）
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if has_left
+                            && ui
+                                .button("")
+                                .ghost()
+                                .small()
+                                .icon(if left_is_open && layout.show_left_inline {
+                                    IconName::Sidebar
+                                } else {
+                                    IconName::SidebarCollapsed
+                                })
+                                .icon_only()
+                                .tooltip("折叠/展开左侧导航栏")
+                                .clicked()
+                        {
+                            toggle_left = true;
+                        }
+                        brand_logo(ui, 24.0);
+                        if layout.show_brand_text {
+                            ui.text(crate::platform::app_display_name())
+                                .text_size(15)
+                                .font_bold();
+                        }
+                        if layout.show_org_in_topbar
+                            && !org_opts.is_empty()
+                            && ui.select(&mut org_sel, &org_opts).small().w(128).changed()
                         {
                             switch_org_to = Some(org_sel);
                         }
                     });
 
-                    // 全局自然语言快速录入框
-                    ui.row().w(Sizing::FILL).gap(6).items_center().children(|ui| {
-                        let resp = ui
-                            .text_input(&mut self.quick_capture_draft)
-                            .placeholder("快速录入 (⌘L)：+项目 #tag 30m @今天 !周五 / @time 09:00-10:30 …")
-                            .icon(IconName::Zap)
-                            .small()
-                            .w_fill()
-                            .response();
-                        self.header_text_focused = resp.focused();
-                        if focus_quick {
-                            ui.focus(&resp);
-                        }
-                        if resp.submitted() {
-                            submitted_quick = true;
-                        }
-                        if !self.quick_capture_draft.trim().is_empty()
-                            && ui.button("录入").primary().small().clicked()
-                        {
-                            submitted_quick = true;
-                        }
-                        if ui
-                            .button("")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Help)
-                            .icon_only()
-                            .tooltip("Short Syntax 与快捷键速查 (⌘/)")
-                            .clicked()
-                        {
-                            self.show_help_modal = true;
+                    // 中部：5 核心主模块胶囊条（+ 全屏时间轴激活时动态显示）
+                    ui.container(
+                        Style::row()
+                            .p(3)
+                            .gap(4)
+                            .items_center()
+                            .bg(t.muted)
+                            .rounded(t.radius),
+                    )
+                    .children(|ui| {
+                        let today_cnt = if self.settings.show_tab_badges {
+                            self.snap
+                                .tasks
+                                .iter()
+                                .filter(|tk| {
+                                    crate::state::matches_workbench_scope(
+                                        tk,
+                                        crate::state::WorkbenchScope::Today,
+                                    )
+                                })
+                                .count()
+                        } else {
+                            0
+                        };
+                        let ai_cnt = if self.settings.show_tab_badges {
+                            self.snap.ai_pending.len()
+                        } else {
+                            0
+                        };
+                        for (idx, tab) in Tab::PRIMARY.into_iter().enumerate() {
+                            let sel = self.active_tab == tab
+                                || (tab == Tab::Tasks && self.active_tab == Tab::Timeline);
+                            let base_lbl = if layout.compact_topbar_tabs {
+                                tab.short_label()
+                            } else {
+                                match tab {
+                                    Tab::Tasks if self.active_tab == Tab::Timeline => "时间轴",
+                                    other => other.short_label(),
+                                }
+                            };
+                            let badge_count = match tab {
+                                Tab::Tasks if self.settings.show_tab_badges && today_cnt > 0 => {
+                                    today_cnt
+                                }
+                                Tab::Ai if self.settings.show_tab_badges && ai_cnt > 0 => ai_cnt,
+                                _ => 0,
+                            };
+                            ui.key(format!("top-tab-{}", tab.short_label()), |ui| {
+                                ui.stack().children(|ui| {
+                                    let btn = ui
+                                        .button(base_lbl)
+                                        .tooltip(format!("{} (Alt+{})", tab.label(), idx + 2));
+                                    let clicked = if sel {
+                                        btn.primary().small().clicked()
+                                    } else {
+                                        btn.ghost().small().clicked()
+                                    };
+                                    if clicked {
+                                        self.active_tab = tab;
+                                    }
+                                    if badge_count > 0 {
+                                        let count_str = if badge_count > 99 {
+                                            "99+".to_string()
+                                        } else {
+                                            badge_count.to_string()
+                                        };
+                                        ui.container(
+                                            Style::row()
+                                                .absolute()
+                                                .top(-4.0)
+                                                .right(-4.0)
+                                                .h(15.0)
+                                                .min_w(15.0)
+                                                .px(if badge_count >= 10 { 4.0 } else { 3.0 })
+                                                .rounded(8.0)
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(cpui::Color::hex(0xEF4444))
+                                                .border(1.5, surface),
+                                        )
+                                        .children(|ui| {
+                                            ui.text(&count_str)
+                                                .text_size(9.5)
+                                                .font_bold()
+                                                .text_color(cpui::Color::hex(0xFFFFFF));
+                                        });
+                                    }
+                                });
+                            });
                         }
                     });
 
-                    // 右侧状态胶囊组
-                    ui.row().gap(6).items_center().children(|ui| {
-                        if ui
-                            .button("⌘K")
-                            .outline()
-                            .small()
-                            .icon(IconName::Search)
-                            .tooltip("命令面板与快速跳转 (⌘K / ⌘P)")
-                            .clicked()
-                        {
-                            open_palette = true;
-                        }
-
+                    // 右侧：计时胶囊 + ⌘K + 同步冲突 + 快速便签 + 右栏 + 主题 + 设置
+                    ui.row().gap(4).items_center().children(|ui| {
                         let running_n = self.snap.running_timers.len();
                         if running_n > 0 {
                             let first_elapsed = self.snap.running_timers[0].elapsed_secs;
@@ -3113,14 +4558,16 @@ impl KejianApp {
                                 .iter()
                                 .map(|tm| (tm.id, tm.title.clone()))
                                 .collect();
+                            let lbl = if layout.compact_timer_pill {
+                                crate::theme::fmt_hms(first_elapsed)
+                            } else {
+                                format!("{running_n} ⏱ {}", crate::theme::fmt_hms(first_elapsed))
+                            };
                             let resp = ui
-                                .button(format!(
-                                    "{running_n} ⏱ {}",
-                                    crate::theme::fmt_hms(first_elapsed)
-                                ))
+                                .button(lbl)
                                 .danger()
                                 .small()
-                                .tooltip("点击停止全部运行中计时器；右键可单独停止")
+                                .tooltip("点击停止全部运行中计时器；右键单独停止")
                                 .response();
                             if resp.clicked() {
                                 stop_all = true;
@@ -3135,7 +4582,7 @@ impl KejianApp {
                                     });
                                 }
                                 ui.menu_separator();
-                                if ui.menu_item("前往时间轴").clicked() {
+                                if ui.menu_item("前往全屏时间轴").clicked() {
                                     jump_timeline = true;
                                 }
                                 if ui.menu_item("停止全部计时器").danger().clicked() {
@@ -3143,37 +4590,86 @@ impl KejianApp {
                                 }
                             });
                         } else if ui
-                            .button("▶ 计时")
+                            .button(if layout.compact_timer_pill { "" } else { "计时" })
                             .outline()
                             .small()
+                            .icon(IconName::Play)
                             .tooltip("一键开始专注计时")
                             .clicked()
                         {
                             start_quick = true;
                         }
 
-                        let conflict_n = self.snap.conflicts.len();
-                        if conflict_n > 0 {
-                            if ui
-                                .button(format!("⚠ {conflict_n} 冲突"))
-                                .outline()
-                                .small()
-                                .tooltip("跳转同步与冲突裁决器")
-                                .clicked()
-                            {
-                                jump_conflicts = true;
-                            }
-                            let _ = danger;
-                        } else if ui
-                            .button("↻ 已同步")
-                            .ghost()
+                        if ui
+                            .button(if layout.compact_timer_pill { "" } else { "⌘K" })
+                            .outline()
                             .small()
-                            .icon(IconName::Refresh)
-                            .tooltip("点击立即双向同步")
+                            .icon(IconName::Search)
+                            .tooltip("快速录入 / 命令面板 (⌘K / ⌘L)")
                             .clicked()
                         {
-                            trigger_sync = true;
-                            let _ = success;
+                            open_palette = true;
+                        }
+
+                        let conflict_n = self.snap.conflicts.len();
+                        let sync_resp = if conflict_n > 0 {
+                            ui.button(format!("{conflict_n}"))
+                                .danger()
+                                .small()
+                                .icon(IconName::Sync)
+                                .tooltip("待裁决同步冲突（左键打开裁决，右键立即同步）")
+                                .response()
+                        } else {
+                            let b = ui
+                                .button("")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Sync)
+                                .icon_only()
+                                .tooltip("双向同步与冲突（左键查看，右键立即同步）");
+                            let r = b.response();
+                            let _ = danger;
+                            r
+                        };
+                        if sync_resp.clicked() {
+                            jump_conflicts = true;
+                        }
+                        ui.context_menu(&sync_resp).children(|ui| {
+                            ctx_menu_active = true;
+                            if ui.menu_item("立即双向同步").clicked() {
+                                trigger_sync = true;
+                            }
+                            if ui.menu_item("打开冲突裁决器").clicked() {
+                                jump_conflicts = true;
+                            }
+                        });
+
+                        if ui
+                            .button("")
+                            .ghost()
+                            .small()
+                            .icon(IconName::FileText)
+                            .icon_only()
+                            .tooltip("快速便签")
+                            .clicked()
+                        {
+                            open_qnote = true;
+                        }
+
+                        if ui
+                            .button("")
+                            .ghost()
+                            .small()
+                            .icon(if self.right_panel_open && layout.show_right_inline {
+                                IconName::PanelRight
+                            } else {
+                                IconName::PanelRightCollapsed
+                            })
+                            .icon_only()
+                            .tooltip("折叠/展开右侧面板（工作台时间轴 / 上下文）(⌘⇧\\)")
+                            .clicked()
+                        {
+                            toggle_right = true;
                         }
 
                         if ui
@@ -3191,124 +4687,21 @@ impl KejianApp {
                         {
                             toggle_theme = true;
                         }
-                        if ui
+
+                        let settings_btn = ui
                             .button("")
-                            .ghost()
-                            .small()
-                            .icon(if self.right_panel_open {
-                                IconName::PanelRight
-                            } else {
-                                IconName::PanelRightCollapsed
-                            })
+                            .icon(IconName::Gear)
                             .icon_only()
-                            .tooltip("折叠/展开右侧上下文面板 (⌘⇧\\)")
-                            .clicked()
-                        {
-                            self.right_panel_open = !self.right_panel_open;
-                        }
-                    });
-                });
-
-            // 实时 Short Syntax 解析预览条（输入非空时出现）
-            if let Some(ref parsed) = quick_preview {
-                ui.row()
-                    .w_fill()
-                    .px(14)
-                    .py(4)
-                    .gap(6)
-                    .items_center()
-                    .bg(t.muted.alpha(0.65))
-                    .children(|ui| {
-                        if parsed.time.is_some() {
-                            ui.badge("工时记录").tone(Tone::Success);
+                            .tooltip("设置（团队 / 导入导出 / AI 策略 / 外观与桌面）(Alt+8)");
+                        let settings_clicked = if self.active_tab == Tab::Settings {
+                            settings_btn.primary().small().clicked()
                         } else {
-                            ui.badge("新建任务").tone(Tone::Accent);
-                        }
-                        let title_preview = if parsed.title.trim().is_empty() {
-                            "（回车提交）"
-                        } else {
-                            parsed.title.trim()
+                            settings_btn.ghost().small().clicked()
                         };
-                        ui.text(title_preview).text_sm().font_medium().truncate();
-                        if let Some(ref proj) = parsed.project {
-                            ui.badge(format!("+{proj}")).primary();
-                        }
-                        if let Some(est) = parsed.estimate_minutes {
-                            ui.badge(format!("估时 {est}m")).tone(Tone::Neutral);
-                        }
-                        if let Some(d) = parsed.date {
-                            ui.badge(format!("@{}", d.format("%m/%d"))).tone(Tone::Neutral);
-                        }
-                        if let Some(dl) = parsed.deadline {
-                            ui.badge(format!("!{}", dl.format("%m/%d"))).tone(Tone::Warning);
-                        }
-                        for tg in parsed.tags.iter().take(3) {
-                            ui.key(tg.as_str(), |ui| {
-                                ui.badge(format!("#{tg}")).tone(Tone::Neutral);
-                            });
-                        }
-                        ui.spacer();
-                        if ui.button("清空").ghost().small().clicked() {
-                            clear_quick = true;
+                        if settings_clicked {
+                            jump_settings = true;
                         }
                     });
-            }
-
-            divider_h(ui, border.alpha(0.6));
-
-            // 第二行：8 模块顶栏 Tab 条（每项包 ui.key）
-            ui.row()
-                .w_fill()
-                .px(14)
-                .py(5)
-                .gap(4)
-                .items_center()
-                .children(|ui| {
-                    for (idx, tab) in Tab::ALL.into_iter().enumerate() {
-                        let sel = self.active_tab == tab;
-                        ui.key(tab.label(), |ui| {
-                            let badge = match tab {
-                                Tab::SyncConflicts if !self.snap.conflicts.is_empty() => {
-                                    format!(" ({})", self.snap.conflicts.len())
-                                }
-                                Tab::Ai if !self.snap.ai_pending.is_empty() => {
-                                    format!(" ({})", self.snap.ai_pending.len())
-                                }
-                                Tab::Tasks => {
-                                    let inbox_n = self
-                                        .snap
-                                        .tasks
-                                        .iter()
-                                        .filter(|x| {
-                                            x.project_id.is_none()
-                                                && x.status != kejian_core::TaskStatus::Done
-                                        })
-                                        .count();
-                                    if inbox_n > 0 {
-                                        format!(" ({inbox_n})")
-                                    } else {
-                                        String::new()
-                                    }
-                                }
-                                _ => String::new(),
-                            };
-                            let text = format!("{}{badge}", tab.label());
-                            let btn = ui
-                                .button(text)
-                                .tooltip(format!("{} (Alt+{})", tab.label(), idx + 1));
-                            let clicked = if sel {
-                                btn.primary().small().clicked()
-                            } else {
-                                btn.ghost().small().clicked()
-                            };
-                            if clicked {
-                                self.active_tab = tab;
-                            }
-                        });
-                    }
-                    ui.spacer();
-                    ui.text(&self.snap.user_name).text_sm().muted();
-                    let _ = accent;
                 });
 
             divider_h(ui, border);
@@ -3319,17 +4712,33 @@ impl KejianApp {
         if let Some(oid) = switch_org_to {
             self.switch_org(oid);
         }
-        if clear_quick {
-            self.quick_capture_draft.clear();
+        if toggle_left {
+            if layout.tier == crate::state::LayoutTier::Wide
+                || layout.tier == crate::state::LayoutTier::Standard
+            {
+                if self.active_tab == Tab::Notes {
+                    self.notes_sidebar_open = !self.notes_sidebar_open;
+                } else {
+                    self.workbench_sidebar_open = !self.workbench_sidebar_open;
+                }
+            } else {
+                self.show_left_nav_sheet = true;
+            }
         }
-        if submitted_quick {
-            let raw = std::mem::take(&mut self.quick_capture_draft);
-            self.submit_quick_capture(&raw);
+        if toggle_right {
+            if layout.tier == crate::state::LayoutTier::Narrow {
+                self.show_right_panel_sheet = true;
+            } else {
+                self.right_panel_open = !self.right_panel_open;
+            }
         }
         if open_palette {
             self.show_command_palette = true;
             self.palette_query.clear();
             self.palette_selected_idx = 0;
+        }
+        if open_qnote {
+            self.show_quick_note_sheet = true;
         }
         if start_quick {
             self.start_quick_timer("专注计时");
@@ -3348,6 +4757,9 @@ impl KejianApp {
         if jump_conflicts {
             self.active_tab = Tab::SyncConflicts;
         }
+        if jump_settings {
+            self.active_tab = Tab::Settings;
+        }
         if toggle_theme {
             self.settings.dark_mode = !self.settings.dark_mode;
             self.persist_settings();
@@ -3356,17 +4768,103 @@ impl KejianApp {
 
     fn handle_app_msg(&mut self, msg: AppMsg) {
         match msg {
+            AppMsg::ConnectFailed { db_path, error } => {
+                self.db_connect_error = Some((db_path, error.clone()));
+                self.ai_busy = false;
+                self.import_running = false;
+                self.push_toast(ToastTone::Danger, format!("本地数据库连接失败：{error}"));
+            }
             AppMsg::SnapshotLoaded(snap) => {
+                self.db_connect_error = None;
+                let org_changed = self
+                    .loaded_org_id
+                    .is_some_and(|prev| prev != snap.active_org_id);
+                self.loaded_org_id = Some(snap.active_org_id);
+                if org_changed {
+                    self.selected_task_id = None;
+                    self.selected_note_id = None;
+                    self.selected_folder_id = None;
+                    self.open_note_tabs.clear();
+                    self.note_nav_history.clear();
+                    self.note_nav_idx = 0;
+                    self.expanded_note_folders.clear();
+                    self.known_note_folder_ids.clear();
+                    self.selected_revision_id = None;
+                    self.selected_conflict_id = None;
+                    self.selected_report_idx = None;
+                    self.adding_task_in_project = None;
+                    self.project_task_draft.clear();
+                    self.notes_tag_filter = None;
+                    self.note_find_open = false;
+                    self.note_find_query.clear();
+                    self.note_find_idx = 0;
+                    self.last_issued_api_token = None;
+                    self.note_autosave_status = None;
+                    self.note_in_flight_save = None;
+                    self.pending_delete_timeline_block = None;
+                    self.show_task_detail_sheet = false;
+                    self.note_canvas.dirty = false;
+                    self.source_split_dirty = false;
+                    self.reset_note_editing_overlays();
+                    self.settings.active_org_id = Some(snap.active_org_id);
+                    self.persist_settings();
+                }
                 let prev_note = self.selected_note_id;
                 let prev_task = self.selected_task_id;
                 let prev_conflict = self.selected_conflict_id;
+                // 在整包替换前保存用户尚未提交的交互态（P0-1：防后台同步/AI 追问冲掉勾选与合并草稿；跨组织切换时不沿用）
+                let prev_ai_checked: std::collections::HashMap<kejian_core::Id, bool> =
+                    if org_changed {
+                        std::collections::HashMap::new()
+                    } else {
+                        self.snap
+                            .ai_pending
+                            .iter()
+                            .map(|a| (a.id, a.checked))
+                            .collect()
+                    };
+                let prev_conflicts: std::collections::HashMap<
+                    kejian_core::Id,
+                    (std::collections::HashMap<String, bool>, String),
+                > = if org_changed {
+                    std::collections::HashMap::new()
+                } else {
+                    self.snap
+                        .conflicts
+                        .iter()
+                        .map(|c| {
+                            let picks = c
+                                .fields
+                                .iter()
+                                .map(|f| (f.field.clone(), f.pick_remote))
+                                .collect();
+                            (c.id, (picks, c.merged_note_body.clone()))
+                        })
+                        .collect()
+                };
                 self.snap = *snap;
-                // 应用一次性自动回填守卫（若 DB 有远端 URL 则首次填入）
+                for a in &mut self.snap.ai_pending {
+                    if let Some(&checked) = prev_ai_checked.get(&a.id) {
+                        a.checked = checked;
+                    }
+                }
+                for c in &mut self.snap.conflicts {
+                    if let Some((picks, merged_body)) = prev_conflicts.get(&c.id) {
+                        for f in &mut c.fields {
+                            if let Some(&pick) = picks.get(&f.field) {
+                                f.pick_remote = pick;
+                            }
+                        }
+                        if !merged_body.is_empty() {
+                            c.merged_note_body = merged_body.clone();
+                        }
+                    }
+                }
+                // 应用一次性持久自动回填守卫（用户主动清空 URL 后不再被 60s 同步回填）
                 if !self.snap.sync_status.remote_url.is_empty() {
-                    let mut dummy_auto = !self.settings.remote_url.is_empty();
                     config::apply_autofill_guard(
                         &mut self.settings.remote_url,
-                        &mut dummy_auto,
+                        &mut self.remote_url_autofilled,
                         &self.snap.sync_status.remote_url,
                     );
                 }
@@ -3404,8 +4902,7 @@ impl KejianApp {
                             &first.body,
                             first.format,
                         );
-                        self.note_canvas.open_block_menu = None;
-                        self.note_canvas.slash_selected_idx = 0;
+                        self.reset_note_editing_overlays();
                     } else {
                         self.selected_note_id = None;
                         self.note_body_draft.clear();
@@ -3416,6 +4913,7 @@ impl KejianApp {
                             "",
                             kejian_core::NoteFormat::Markdown,
                         );
+                        self.reset_note_editing_overlays();
                     }
                 } else if let Some(sel_id) = self.selected_note_id
                     && let Some(note) = self
@@ -3449,8 +4947,7 @@ impl KejianApp {
                         &note.body,
                         note.format,
                     );
-                    self.note_canvas.open_block_menu = None;
-                    self.note_canvas.slash_selected_idx = 0;
+                    self.reset_note_editing_overlays();
                 }
                 if prev_task.is_none_or(|id| !self.snap.tasks.iter().any(|t| t.id == id)) {
                     self.selected_task_id = self.snap.tasks.first().map(|t| t.id);
@@ -3458,10 +4955,19 @@ impl KejianApp {
                 if prev_conflict.is_none_or(|id| !self.snap.conflicts.iter().any(|c| c.id == id)) {
                     self.selected_conflict_id = self.snap.conflicts.first().map(|c| c.id);
                 }
+                if self.snap.report_rows.is_empty() {
+                    self.selected_report_idx = None;
+                } else if self
+                    .selected_report_idx
+                    .is_none_or(|idx| idx >= self.snap.report_rows.len())
+                {
+                    self.selected_report_idx = Some(0);
+                }
                 self.refresh_tray();
             }
             AppMsg::Toast { tone, text } => self.push_toast(tone, text),
             AppMsg::ImportFinished(summary) => {
+                self.import_running = false;
                 let msg = format!(
                     "导入 [{}] 完成：项目 +{} 任务 +{} 工时 +{} 笔记 +{} 跳过 {}",
                     summary.kind,
@@ -3545,8 +5051,7 @@ impl KejianApp {
                         self.note_canvas
                             .sync_from_note(Some(note_id), &title, &new_body, saved_fmt);
                         self.note_canvas.dirty = false;
-                        self.note_canvas.open_block_menu = None;
-                        self.note_canvas.slash_selected_idx = 0;
+                        self.reset_note_editing_overlays();
                     } else {
                         self.note_canvas
                             .mark_synced_snapshot(Some(note_id), &title, &new_body, saved_fmt);
@@ -3560,12 +5065,12 @@ impl KejianApp {
                 if !silent {
                     self.push_toast(
                         ToastTone::Success,
-                        format!("笔记已保存（D13 新同步 {created_count} 项实体）"),
+                        format!("笔记已保存（已自动同步 {created_count} 项任务/工时）"),
                     );
                 } else if created_count > 0 {
                     self.push_toast(
                         ToastTone::Info,
-                        format!("已自动保存并提取 {created_count} 项 D13 实体"),
+                        format!("已自动保存并提取 {created_count} 项任务/工时"),
                     );
                 }
             }
@@ -3601,15 +5106,35 @@ impl KejianApp {
                 self.note_canvas.dirty = true;
                 self.note_canvas.invalidate_layout();
             }
+            AppMsg::DiagramRendered { key, result } => {
+                self.note_canvas.apply_diagram_render(key, result);
+            }
+            AppMsg::NoteImageDecoded { url, decoded } => {
+                self.note_canvas.apply_decoded_image(url, decoded);
+            }
             AppMsg::AiReply { text } => {
+                self.ai_busy = false;
+                let near_bottom = self.ai_chat_max_scroll_y - self.ai_chat_scroll_y < 180.0;
                 self.snap.ai_messages.push(crate::state::AiMessageVm {
                     id: uuid::Uuid::new_v4(),
                     role: "assistant".into(),
                     content: text,
                     timestamp: "刚刚".into(),
                 });
+                if near_bottom {
+                    self.pending_ai_chat_scroll_bottom = true;
+                }
+            }
+            AppMsg::ApiTokenIssued {
+                name,
+                access_token,
+                expires_at,
+            } => {
+                self.last_issued_api_token = Some((name, access_token, expires_at));
             }
             AppMsg::Error(err) => {
+                self.ai_busy = false;
+                self.import_running = false;
                 self.push_toast(ToastTone::Danger, err);
             }
         }
@@ -3618,6 +5143,18 @@ impl KejianApp {
 
 impl App for KejianApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // Windows 运行期将 `.rsrc` 嵌入的多尺寸图标绑定到任务栏 ICON_BIG 与标题栏 ICON_SMALL
+        crate::platform::apply_windows_window_icon(ui);
+
+        // 驱动图表源码编辑 300ms 防抖到期重绘
+        if self.active_tab == Tab::Notes {
+            if self.note_canvas.flush_mature_diagram_debounces() {
+                ui.request_repaint();
+            } else if let Some(delay) = self.note_canvas.next_diagram_debounce_delay() {
+                ui.request_repaint_after(delay);
+            }
+        }
+
         // 每帧同步明暗主题与紧凑密度
         let theme = build_theme(
             self.settings.dark_mode,
@@ -3657,59 +5194,274 @@ impl App for KejianApp {
         let bg = t.background;
         let surface = t.surface;
         let border = t.border;
+        let danger = t.danger;
+        let win_w = ui.window_size().0.max(MIN_WIN.0);
+        let win_h = ui.window_size().1.max(MIN_WIN.1);
+        let has_left = matches!(self.active_tab, Tab::Tasks | Tab::Schedule | Tab::Notes);
+        let left_pref_open = if self.active_tab == Tab::Notes {
+            self.notes_sidebar_open
+        } else {
+            self.workbench_sidebar_open
+        };
+        let saved_left_w = if self.active_tab == Tab::Notes {
+            self.settings.notes_left_w
+        } else {
+            self.settings.workbench_left_w
+        };
+        let saved_right_w = if self.active_tab == Tab::Tasks {
+            self.settings.workbench_right_w
+        } else {
+            self.settings.context_right_w
+        };
+        let layout = crate::state::AdaptiveLayout::compute(
+            win_w,
+            win_h,
+            left_pref_open,
+            self.right_panel_open,
+            saved_left_w,
+            saved_right_w,
+            self.workbench_tl_mode,
+            has_left,
+            true,
+        );
+        self.header_text_focused = false;
 
-        // 纯两栏式工作台壳层（D6：顶栏 + 左主工作区 + 右侧可折叠上下文面板，无永久左侧边栏）
+        // 跨断点时自动关闭窄屏右栏抽屉与左导航抽屉，防止与内联画布/侧栏重叠
+        if self.last_layout_tier == crate::state::LayoutTier::Narrow
+            && layout.tier != crate::state::LayoutTier::Narrow
+        {
+            self.close_right_sheet_req = true;
+        }
+        if !self.last_show_left_inline && layout.show_left_inline {
+            self.close_nav_sheet_req = true;
+        }
+        self.last_layout_tier = layout.tier;
+        self.last_show_left_inline = layout.show_left_inline;
+
+        let mut left_w_mut = saved_left_w;
+        let mut right_w_mut = saved_right_w;
+
+        // 自适应三栏工作台壳层（单行极简顶栏 + 可拖拽左栏 / 弹性主区 / 可拖拽右栏，窄屏自动降级抽屉）
         ui.column().fill().bg(bg).children(|ui| {
-            self.render_header(ui);
+            self.render_header(ui, layout);
 
-            ui.row().fill().children(|ui| {
-                // 仅在「笔记」视图显示左侧文件夹树边栏
-                if self.active_tab == Tab::Notes && self.notes_sidebar_open {
-                    views::notes::render_left_sidebar(self, ui);
-                    divider_v(ui, border);
-                }
-
-                // 主工作区
-                ui.scroll().fill().children(|ui| {
-                    ui.column().w_fill().p(16).gap(12).children(|ui| match self.active_tab {
-                        Tab::Timeline => views::timeline::render_main(self, ui),
-                        Tab::Tasks => views::tasks::render_main(self, ui),
-                        Tab::Schedule => views::schedule::render_main(self, ui),
-                        Tab::Notes => views::notes::render_main(self, ui),
-                        Tab::Reports => views::reports::render_main(self, ui),
-                        Tab::Ai => views::ai::render_main(self, ui),
-                        Tab::SyncConflicts => views::sync_conflicts::render_main(self, ui),
-                        Tab::Settings => views::settings::render_main(self, ui),
-                    });
+            let mut retry_connect = false;
+            let mut backup_and_reset = false;
+            let mut copy_err_db_path: Option<String> = None;
+            if let Some((db_path, err_text)) = self.db_connect_error.clone() {
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .px(14)
+                        .py(10)
+                        .gap(4)
+                        .bg(danger.alpha(0.08))
+                        .border(1, danger.alpha(0.45)),
+                )
+                .children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(10)
+                        .children(|ui| {
+                            ui.text("本地数据库连接失败")
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(danger);
+                            ui.row().gap(6).items_center().children(|ui| {
+                                if ui.button("重试连接").outline().small().clicked() {
+                                    retry_connect = true;
+                                }
+                                if ui.button("备份旧库并重建").primary().small().clicked() {
+                                    backup_and_reset = true;
+                                }
+                                if ui.button("复制路径").ghost().small().clicked() {
+                                    copy_err_db_path = Some(db_path.clone());
+                                }
+                            });
+                        });
+                    ui.text(format!("路径：{db_path}  ·  原因：{err_text}"))
+                        .text_sm()
+                        .muted();
                 });
+            }
+            if retry_connect {
+                self.db_connect_error = None;
+                self.send_cmd(WorkerCmd::ConnectAndLoad {
+                    database_url: self.settings.database_url(),
+                    active_org_id: self.settings.active_org_id,
+                });
+            } else if backup_and_reset {
+                self.db_connect_error = None;
+                self.send_cmd(WorkerCmd::BackupAndResetDb {
+                    database_url: self.settings.database_url(),
+                });
+            }
+            if let Some(p) = copy_err_db_path {
+                self.copy_to_clipboard(&p, "已复制数据库路径");
+            }
 
-                // 右侧可折叠上下文面板
-                if self.right_panel_open {
-                    divider_v(ui, border);
-                    ui.container(Style::column().w(332).h_fill().bg(surface))
+            let render_center = |app: &mut KejianApp, ui: &mut Ui<'_>| {
+                let pad = layout.main_padding;
+                if app.active_tab == Tab::Ai {
+                    ui.column().fill().p(pad).gap(12).children(|ui| {
+                        views::ai::render_main(app, ui);
+                    });
+                    return;
+                }
+                ui.key(("center-main-scroll", app.active_tab as u8), |ui| {
+                    let ((), center_scroll_resp) =
+                        ui.scroll().fill().children_with_response(|ui| {
+                            ui.column()
+                                .w_fill()
+                                .p(pad)
+                                .gap(12)
+                                .children(|ui| match app.active_tab {
+                                    Tab::Timeline => views::timeline::render_main(app, ui),
+                                    Tab::Tasks => views::tasks::render_main(app, ui, layout),
+                                    Tab::Schedule => views::schedule::render_main(app, ui),
+                                    Tab::Notes => views::notes::render_main(app, ui),
+                                    Tab::Reports => {
+                                        views::reports::render_main(app, ui, layout.kpi_cols)
+                                    }
+                                    Tab::Ai => {}
+                                    Tab::SyncConflicts => {
+                                        views::sync_conflicts::render_main(app, ui, layout.kpi_cols)
+                                    }
+                                    Tab::Settings => views::settings::render_main(app, ui),
+                                });
+                        });
+                    if let Some(target_y) = app.pending_center_scroll_y.take() {
+                        let y = target_y.max(0.0);
+                        ui.set_scroll_offset(&center_scroll_resp, y);
+                        app.last_center_scroll_y = y;
+                    } else if app.active_tab == Tab::Timeline && app.timeline_canvas.consumed_wheel
+                    {
+                        ui.set_scroll_offset(&center_scroll_resp, app.last_center_scroll_y);
+                    } else {
+                        app.last_center_scroll_y = ui.scroll_offset(&center_scroll_resp);
+                    }
+                });
+            };
+            let render_right_slot = |app: &mut KejianApp, ui: &mut Ui<'_>| {
+                if app.active_tab == Tab::Tasks {
+                    views::timeline::render_workbench_pane(app, ui, layout);
+                } else {
+                    ui.container(Style::column().fill().bg(surface))
                         .children(|ui| {
                             ui.scroll().fill().children(|ui| {
                                 ui.column().w_fill().p(14).gap(10).children(|ui| {
-                                    match self.active_tab {
-                                        Tab::Timeline => views::timeline::render_right(self, ui),
-                                        Tab::Tasks => views::tasks::render_right(self, ui),
-                                        Tab::Schedule => views::schedule::render_right(self, ui),
-                                        Tab::Notes => views::notes::render_right(self, ui),
-                                        Tab::Reports => views::reports::render_right(self, ui),
-                                        Tab::Ai => views::ai::render_right(self, ui),
+                                    match app.active_tab {
+                                        Tab::Timeline => views::timeline::render_right(app, ui),
+                                        Tab::Schedule => views::schedule::render_right(app, ui),
+                                        Tab::Notes => views::notes::render_right(app, ui),
+                                        Tab::Reports => views::reports::render_right(app, ui),
+                                        Tab::Ai => views::ai::render_right(app, ui),
                                         Tab::SyncConflicts => {
-                                            views::sync_conflicts::render_right(self, ui)
+                                            views::sync_conflicts::render_right(app, ui)
                                         }
-                                        Tab::Settings => views::settings::render_right(self, ui),
+                                        Tab::Settings => views::settings::render_right(app, ui),
+                                        Tab::Tasks => {}
                                     }
                                 });
                             });
                         });
                 }
-            });
+            };
+
+            if layout.show_left_inline && layout.show_right_inline {
+                ui.resizable(&mut left_w_mut)
+                    .min(176)
+                    .max(300)
+                    .min_rest(620)
+                    .first(|ui| {
+                        ui.container(Style::column().fill().bg(surface)).children(|ui| {
+                            if self.active_tab == Tab::Notes {
+                                views::notes::render_left_sidebar(self, ui);
+                            } else {
+                                views::tasks::render_left_sidebar(self, ui, !layout.show_org_in_topbar);
+                            }
+                        });
+                    })
+                    .second(|ui| {
+                        ui.resizable(&mut right_w_mut)
+                            .size_second()
+                            .min(280)
+                            .max(660)
+                            .min_rest(320)
+                            .first(|ui| render_center(self, ui))
+                            .second(|ui| render_right_slot(self, ui));
+                    });
+            } else if layout.show_left_inline {
+                ui.resizable(&mut left_w_mut)
+                    .min(176)
+                    .max(300)
+                    .min_rest(320)
+                    .first(|ui| {
+                        ui.container(Style::column().fill().bg(surface)).children(|ui| {
+                            if self.active_tab == Tab::Notes {
+                                views::notes::render_left_sidebar(self, ui);
+                            } else {
+                                views::tasks::render_left_sidebar(self, ui, !layout.show_org_in_topbar);
+                            }
+                        });
+                    })
+                    .second(|ui| render_center(self, ui));
+            } else if layout.show_right_inline {
+                ui.resizable(&mut right_w_mut)
+                    .size_second()
+                    .min(280)
+                    .max(660)
+                    .min_rest(320)
+                    .first(|ui| render_center(self, ui))
+                    .second(|ui| render_right_slot(self, ui));
+            } else {
+                render_center(self, ui);
+            }
+            let _ = border;
         });
 
-        // 统一收口渲染全部模态框
+        // 写回用户拖拽分隔条后的宽度，并在松手后一次性落盘（避免拖拽中每帧写磁盘）
+        let mut resized_this_frame = false;
+        if (left_w_mut - saved_left_w).abs() > 0.5 {
+            resized_this_frame = true;
+            if self.active_tab == Tab::Notes {
+                self.settings.notes_left_w = left_w_mut.clamp(176.0, 300.0);
+            } else {
+                self.settings.workbench_left_w = left_w_mut.clamp(176.0, 300.0);
+            }
+        }
+        if (right_w_mut - saved_right_w).abs() > 0.5 {
+            resized_this_frame = true;
+            if self.active_tab == Tab::Tasks {
+                self.settings.workbench_right_w = right_w_mut.clamp(280.0, 660.0);
+                // 用户手动拖宽/拖窄自动回切 Auto 语义
+                self.workbench_tl_mode = crate::state::WorkbenchTimelineMode::Auto;
+            } else {
+                self.settings.context_right_w = right_w_mut.clamp(280.0, 660.0);
+            }
+        }
+        if resized_this_frame {
+            self.pending_layout_persist = true;
+        } else if self.pending_layout_persist && !ui.input().down {
+            self.pending_layout_persist = false;
+            self.persist_settings();
+        }
+
+        // 任务行拖拽时的浮层预览
+        if let Some(dragged) = ui.drag_payload::<crate::state::DraggedTask>().cloned() {
+            ui.drag_preview(|ui| {
+                ui.row().gap(6).items_center().children(|ui| {
+                    ui.badge(crate::theme::fmt_minutes(dragged.estimate_minutes)).primary();
+                    ui.text(&dragged.title).text_sm().font_semibold().truncate();
+                });
+            });
+        }
+
+        // 统一收口渲染全部模态框（记录关闭前标签/笔记，防止 CPUI end_dialog 焦点恢复将长画布滚动重置为 0）
+        let tab_before_modals = self.active_tab;
+        let note_before_modals = self.selected_note_id;
         views::modals::render_all(self, ui);
 
         self.track_note_edit_activity();
@@ -3720,6 +5472,21 @@ impl App for KejianApp {
 
         // Esc 守卫：仅当弹窗、树内联输入与富文本浮层均未打开时，才允许 Esc 触发关闭主窗至托盘
         let modal_is_open = views::modals::any_open(ui);
+        let popup_closed = (modal_was_open && !modal_is_open)
+            || (self.context_menu_was_open && !self.context_menu_open_this_frame);
+        if popup_closed && self.active_tab == tab_before_modals {
+            if self.active_tab == Tab::Notes
+                && self.selected_note_id == note_before_modals
+                && self.pending_note_scroll_y.is_none()
+                && self.last_notes_scroll_y > 0.5
+            {
+                self.pending_note_scroll_y = Some(self.last_notes_scroll_y);
+                self.note_scroll_guard = Some((self.last_notes_scroll_y, 4));
+            }
+            if self.pending_center_scroll_y.is_none() && self.last_center_scroll_y > 0.5 {
+                self.pending_center_scroll_y = Some(self.last_center_scroll_y);
+            }
+        }
 
         // 全局键盘快捷键（模态框打开期间屏蔽，避免误切页面或触发保存）
         if !modal_was_open && !modal_is_open {
@@ -3730,9 +5497,19 @@ impl App for KejianApp {
                 self.palette_query.clear();
                 self.palette_selected_idx = 0;
             } else if ui.shortcut_pressed(Shortcut::command('l')) {
-                self.quick_capture_focus_req = true;
+                if self.active_tab == Tab::Tasks {
+                    self.workbench_quick_add_focus_req = true;
+                } else {
+                    self.show_command_palette = true;
+                    self.palette_query.clear();
+                    self.palette_selected_idx = 0;
+                }
             } else if ui.shortcut_pressed(Shortcut::command('\\').shift()) {
-                self.right_panel_open = !self.right_panel_open;
+                if layout.tier == crate::state::LayoutTier::Narrow {
+                    self.show_right_panel_sheet = true;
+                } else {
+                    self.right_panel_open = !self.right_panel_open;
+                }
             } else if ui.shortcut_pressed(Shortcut::command('\\')) && self.active_tab == Tab::Notes
             {
                 self.notes_sidebar_open = !self.notes_sidebar_open;
@@ -3771,6 +5548,8 @@ impl App for KejianApp {
                 if self.active_tab == Tab::Timeline
                     && !self.header_text_focused
                     && !self.timeline_text_focused
+                    && !self.context_menu_was_open
+                    && !self.context_menu_open_this_frame
                 {
                     if ui.key_pressed(Key::Left) {
                         self.timeline_shift_period(-1);
@@ -3833,9 +5612,6 @@ impl App for KejianApp {
         {
             self.note_tree_inline_op = None;
             self.note_tree_inline_draft.clear();
-        } else if esc_pressed && !modal_was_open && !modal_is_open && self.editing_equation.is_some()
-        {
-            self.editing_equation = None;
         } else if esc_pressed && !modal_was_open && !modal_is_open && self.editing_db_cell.is_some()
         {
             self.editing_db_cell = None;
@@ -3859,6 +5635,18 @@ impl App for KejianApp {
             self.note_canvas.dismiss_popovers();
         } else if esc_pressed && !modal_was_open && !modal_is_open && self.note_focus_mode {
             self.toggle_note_focus_mode();
+        } else if esc_pressed
+            && !modal_was_open
+            && !modal_is_open
+            && self.quick_add.open_popover.is_some()
+        {
+            self.quick_add.open_popover = None;
+        } else if esc_pressed
+            && !modal_was_open
+            && !modal_is_open
+            && self.pending_delete_timeline_block.is_some()
+        {
+            self.pending_delete_timeline_block = None;
         } else if esc_pressed
             && !modal_was_open
             && !modal_is_open
@@ -3886,6 +5674,39 @@ impl App for KejianApp {
         if tag == crate::rich_canvas::NOTE_CANVAS_TAG {
             self.note_canvas
                 .paint(frame, rect, &theme, self.settings.dark_mode);
+            let reqs = self.note_canvas.take_pending_diagram_requests();
+            if !reqs.is_empty() {
+                for r in reqs {
+                    let sent = self.worker_tx.as_ref().is_some_and(|tx| {
+                        tx.send(WorkerCmd::RenderDiagram {
+                            key: r.key,
+                            kind: r.kind,
+                            source: r.source.clone(),
+                            dark: r.dark,
+                            max_w: r.max_w,
+                            dpr: r.dpr,
+                        })
+                        .is_ok()
+                    });
+                    if !sent {
+                        self.note_canvas
+                            .apply_diagram_render(r.key, Err("后台渲染不可用".into()));
+                    }
+                }
+            }
+            let img_reqs = self.note_canvas.take_pending_image_requests();
+            if !img_reqs.is_empty() {
+                for url in img_reqs {
+                    let sent = self.worker_tx.as_ref().is_some_and(|tx| {
+                        tx.send(WorkerCmd::DecodeNoteImage { url: url.clone() })
+                            .is_ok()
+                    });
+                    if !sent {
+                        let decoded = crate::rich_canvas::decode_storage_image_raw(&url);
+                        self.note_canvas.apply_decoded_image(url, decoded);
+                    }
+                }
+            }
         } else if tag == crate::timeline_canvas::TIMELINE_CANVAS_TAG {
             self.timeline_canvas
                 .paint(frame, rect, &theme, self.settings.dark_mode);
@@ -4252,7 +6073,7 @@ mod tests {
 
     #[test]
     fn inline_rename_duplicate_tabs_and_expand_folders_work() {
-        let mut app = KejianApp::new(UiSettings::default(), None);
+        let mut app = KejianApp::for_demo(crate::state::Tab::Notes, false);
         let first_id = app.selected_note_id.expect("initial note");
 
         // 1. 双击开始内联重命名 + 重命名提交 + 清空状态
@@ -4302,7 +6123,7 @@ mod tests {
 
     #[test]
     fn dirty_notes_flush_on_switches_and_stale_save_ack_does_not_clobber() {
-        let mut app = KejianApp::new(UiSettings::default(), None);
+        let mut app = KejianApp::for_demo(crate::state::Tab::Notes, false);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.worker_tx = Some(tx);
 
@@ -4557,11 +6378,13 @@ mod tests {
             .push((kejian_notes::fdl_core::model::BlockId(1), 1, "标题".into()));
         app.note_canvas
             .seed_test_image("/api/v1/notes/images/test.png", 2, 2, vec![255; 16]);
+        app.last_issued_api_token = Some(("测试令牌".into(), "kj_secret_plaintext".into(), "2027-12-31".into()));
         assert_eq!(app.note_canvas.cached_image_count(), 1);
 
         app.on_main_window_closed();
         assert!(!app.should_quit);
         assert!(app.trim_heap_pending);
+        assert!(app.last_issued_api_token.is_none());
         assert_eq!(app.note_ui_cache.wl_fingerprint, 0);
         assert!(app.note_ui_cache.outline.is_empty());
         assert_eq!(app.note_canvas.cached_image_count(), 0);
@@ -4583,5 +6406,470 @@ mod tests {
         assert!(opts_dbg.contains("刻简"));
         assert!(crate::platform::window_title().contains("刻简"));
         assert!(crate::platform::tray_tooltip().contains("刻简"));
+    }
+
+    #[test]
+    fn snapshot_loaded_preserves_ai_checked_conflicts_and_url_autofill_guard() {
+        let mut app = super::KejianApp::for_demo(crate::state::Tab::Ai, false);
+        let ai_id = uuid::Uuid::new_v4();
+        let conf_id = uuid::Uuid::new_v4();
+        let ent_id = uuid::Uuid::new_v4();
+
+        let make_ai = |checked: bool| crate::state::PendingActionVm {
+            id: ai_id,
+            tool_name: "delete_task".into(),
+            summary: "删除任务".into(),
+            risk: kejian_core::RiskLevel::WriteHigh,
+            diff_preview: "- task".into(),
+            args_json: serde_json::json!({}),
+            checked,
+            status: "pending".into(),
+        };
+        let make_conflict = |pick_remote: bool, body: &str| crate::state::ConflictVm {
+            id: conf_id,
+            entity_type: "note".into(),
+            entity_id: ent_id,
+            title: "周报".into(),
+            status: "open".into(),
+            is_note: true,
+            merged_note_body: body.into(),
+            fields: vec![crate::state::ConflictFieldVm {
+                field: "title".into(),
+                kind: "text".into(),
+                base: "旧".into(),
+                local: "本".into(),
+                remote: "远".into(),
+                pick_remote,
+                hunks: Vec::new(),
+            }],
+        };
+
+        app.snap.ai_pending = vec![make_ai(false)];
+        app.snap.conflicts = vec![make_conflict(true, "用户手写合并正文")];
+        app.settings.remote_url.clear();
+        app.remote_url_autofilled = false;
+
+        // 首次快照自动填入远端 URL，并保留 AI 取消勾选与冲突勾选/正文
+        let mut next1 = crate::state::WorkspaceSnapshot::demo();
+        next1.sync_status.remote_url = "https://sync.example.com".into();
+        next1.ai_pending = vec![make_ai(true)];
+        next1.conflicts = vec![make_conflict(false, "远端默认覆盖")];
+        app.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(Box::new(next1)));
+
+        assert!(!app.snap.ai_pending[0].checked, "user unchecked AI action must survive snapshot");
+        assert!(app.snap.conflicts[0].fields[0].pick_remote, "conflict field pick must survive snapshot");
+        assert_eq!(app.snap.conflicts[0].merged_note_body, "用户手写合并正文");
+        assert_eq!(app.settings.remote_url, "https://sync.example.com");
+
+        // 用户主动清空 URL 后，再次收到快照不得重新填回
+        app.settings.remote_url.clear();
+        let mut next2 = crate::state::WorkspaceSnapshot::demo();
+        next2.sync_status.remote_url = "https://sync.example.com".into();
+        app.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(Box::new(next2)));
+        assert!(
+            app.settings.remote_url.is_empty(),
+            "cleared remote_url must not be autofilled again"
+        );
+    }
+
+    #[test]
+    fn production_new_starts_empty_without_demo_orgs() {
+        let mut app = KejianApp::new(UiSettings::default(), None);
+        assert!(app.snap.orgs.is_empty(), "production startup must not show demo orgs");
+        assert!(app.snap.tasks.is_empty());
+        assert!(app.snap.notes.is_empty());
+        assert_eq!(app.loaded_org_id, None);
+        assert!(app.db_connect_error.is_none());
+
+        app.headless_demo = true;
+        let mut target = cpui::Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new(crate::theme::build_theme(false, app.settings.accent_seed, false));
+        ctx.frame(&mut target, &mut app);
+        let uniq_empty: std::collections::HashSet<u32> =
+            target.snapshot().pixels.iter().copied().collect();
+        assert!(uniq_empty.len() > 20, "empty loading state should render cleanly");
+
+        app.db_connect_error = Some((
+            "/tmp/kejian.sqlite".into(),
+            "Migration file of version 'm0004_sjgl_extensions' is missing".into(),
+        ));
+        ctx.frame(&mut target, &mut app);
+        let uniq_err: std::collections::HashSet<u32> =
+            target.snapshot().pixels.iter().copied().collect();
+        assert!(uniq_err.len() > 20, "db error banner should render cleanly");
+
+        // 有连接错误时调用 switch_org 不得伪造切换
+        let fake_org = uuid::Uuid::new_v4();
+        app.switch_org(fake_org);
+        assert_ne!(app.snap.active_org_id, fake_org);
+    }
+
+    #[test]
+    fn worker_real_multi_org_switch_replaces_content_and_resets_ui_state() {
+        use kejian_core::entities::{ai_providers, members, notes, organizations, projects, tasks};
+        use sea_orm::{ActiveModelTrait, Set};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("kejian.sqlite");
+        let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let (org_a, org_b, note_a, note_b, task_a, task_b) = rt.block_on(async {
+            let backend = kejian_core::backend::KejianBackend::connect(&db_url, "seed-org")
+                .await
+                .expect("connect");
+            let db = backend.db();
+            let (user, org_a) = backend
+                .bootstrap_local_user_with_locale(
+                    "本地用户",
+                    "local@kejian.local",
+                    "local-kejian-pass",
+                    Some("CNY"),
+                )
+                .await
+                .expect("bootstrap");
+            let now = chrono::Utc::now().naive_utc();
+
+            let org_b_id = uuid::Uuid::new_v4();
+            organizations::ActiveModel {
+                id: Set(org_b_id),
+                user_id: Set(user.id),
+                name: Set("第二团队".into()),
+                personal_team: Set(false),
+                currency: Set("CNY".into()),
+                number_format: Set("point-comma".into()),
+                currency_format: Set("symbol-before".into()),
+                date_format: Set("hyphen-separated-yyyy-mm-dd".into()),
+                interval_format: Set("hours-minutes".into()),
+                time_format: Set("24-hours".into()),
+                created_at: Set(Some(now)),
+                updated_at: Set(Some(now)),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .expect("insert org_b");
+            members::ActiveModel {
+                id: Set(uuid::Uuid::new_v4()),
+                organization_id: Set(org_b_id),
+                user_id: Set(user.id),
+                role: Set(Some("owner".into())),
+                created_at: Set(Some(now)),
+                updated_at: Set(Some(now)),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .expect("insert member_b");
+
+            let proj_a = uuid::Uuid::new_v4();
+            let proj_b = uuid::Uuid::new_v4();
+            for (pid, oid, name) in [(proj_a, org_a.id, "项目甲"), (proj_b, org_b_id, "项目乙")]
+            {
+                projects::ActiveModel {
+                    id: Set(pid),
+                    name: Set(name.into()),
+                    color: Set("#3B63D6".into()),
+                    organization_id: Set(oid),
+                    is_billable: Set(true),
+                    is_public: Set(true),
+                    spent_time: Set(0),
+                    created_at: Set(Some(now)),
+                    updated_at: Set(Some(now)),
+                    ..Default::default()
+                }
+                .insert(db)
+                .await
+                .expect("insert project");
+            }
+
+            let task_a = uuid::Uuid::new_v4();
+            let task_b = uuid::Uuid::new_v4();
+            for (tid, oid, pid, name) in [
+                (task_a, org_a.id, proj_a, "任务甲"),
+                (task_b, org_b_id, proj_b, "任务乙"),
+            ] {
+                tasks::ActiveModel {
+                    id: Set(tid),
+                    name: Set(name.into()),
+                    project_id: Set(Some(pid)),
+                    organization_id: Set(oid),
+                    spent_time: Set(0),
+                    status: Set("todo".into()),
+                    priority: Set(0),
+                    schedule_pinned: Set(false),
+                    difficulty: Set("normal".into()),
+                    created_at: Set(Some(now)),
+                    updated_at: Set(Some(now)),
+                    ..Default::default()
+                }
+                .insert(db)
+                .await
+                .expect("insert task");
+            }
+
+            let note_a = uuid::Uuid::new_v4();
+            let note_b = uuid::Uuid::new_v4();
+            for (nid, oid, title, body) in [
+                (note_a, org_a.id, "笔记甲", "# 笔记甲内容"),
+                (note_b, org_b_id, "笔记乙", "# 笔记乙内容"),
+            ] {
+                notes::ActiveModel {
+                    id: Set(nid),
+                    organization_id: Set(oid),
+                    author_id: Set(user.id),
+                    visibility: Set("org".into()),
+                    title: Set(title.into()),
+                    format: Set("markdown".into()),
+                    body: Set(body.into()),
+                    body_plain: Set(body.into()),
+                    pinned: Set(false),
+                    archived: Set(false),
+                    tags: Set(serde_json::json!([])),
+                    auto_extract_tasks: Set(true),
+                    created_at: Set(Some(now)),
+                    updated_at: Set(Some(now)),
+                    ..Default::default()
+                }
+                .insert(db)
+                .await
+                .expect("insert note");
+            }
+
+            for (oid, name) in [
+                (Some(org_a.id), "AI甲"),
+                (Some(org_b_id), "AI乙"),
+                (None, "AI全局"),
+            ] {
+                ai_providers::ActiveModel {
+                    id: Set(uuid::Uuid::new_v4()),
+                    organization_id: Set(oid),
+                    name: Set(name.into()),
+                    base_url: Set("https://example.invalid/v1".into()),
+                    model: Set("gpt-test".into()),
+                    enabled: Set(true),
+                    created_at: Set(Some(now)),
+                    updated_at: Set(Some(now)),
+                    ..Default::default()
+                }
+                .insert(db)
+                .await
+                .expect("insert provider");
+            }
+
+            (org_a.id, org_b_id, note_a, note_b, task_a, task_b)
+        });
+        drop(rt);
+
+        let (tx_msg, rx_msg) = std::sync::mpsc::channel();
+        let bus = crate::bus::UiBus::new(tx_msg, cpui::Waker::new(|| {}));
+        let (worker_tx, handle) = crate::worker::spawn_worker(bus);
+        worker_tx
+            .send(crate::bus::WorkerCmd::ConnectAndLoad {
+                database_url: db_url,
+                active_org_id: Some(org_a),
+            })
+            .expect("send connect");
+
+        let recv_snap = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if let Ok(msg) = rx_msg.recv_timeout(std::time::Duration::from_millis(200)) {
+                    if let crate::bus::AppMsg::SnapshotLoaded(s) = msg {
+                        return s;
+                    }
+                }
+            }
+            panic!("timed out waiting for SnapshotLoaded");
+        };
+
+        let mut app = KejianApp::new(UiSettings::default(), None);
+        app.headless_demo = true;
+
+        let snap_a = recv_snap();
+        assert_eq!(snap_a.orgs.len(), 2);
+        assert_eq!(snap_a.active_org_id, org_a);
+        assert!(snap_a.projects.iter().any(|p| p.name == "项目甲"));
+        assert!(!snap_a.projects.iter().any(|p| p.name == "项目乙"));
+        assert!(snap_a.providers.iter().any(|p| p.name == "AI甲"));
+        assert!(snap_a.providers.iter().any(|p| p.name == "AI全局"));
+        assert!(!snap_a.providers.iter().any(|p| p.name == "AI乙"));
+
+        app.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(snap_a));
+        app.last_issued_api_token = Some(("tok".into(), "secret".into(), "2030-01-01".into()));
+        assert_eq!(app.selected_task_id, Some(task_a));
+        assert_eq!(app.selected_note_id, Some(note_a));
+        assert_eq!(app.open_note_tabs, vec![note_a]);
+
+        worker_tx
+            .send(crate::bus::WorkerCmd::SwitchOrg(org_b))
+            .expect("send switch_org");
+        let snap_b = recv_snap();
+        assert_eq!(snap_b.active_org_id, org_b);
+        assert!(snap_b.projects.iter().any(|p| p.name == "项目乙"));
+        assert!(!snap_b.projects.iter().any(|p| p.name == "项目甲"));
+        assert!(snap_b.providers.iter().any(|p| p.name == "AI乙"));
+        assert!(snap_b.providers.iter().any(|p| p.name == "AI全局"));
+        assert!(!snap_b.providers.iter().any(|p| p.name == "AI甲"));
+
+        app.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(snap_b));
+        assert_eq!(app.loaded_org_id, Some(org_b));
+        assert_eq!(app.last_issued_api_token, None, "cross-org switch must wipe plaintext token");
+        assert_eq!(app.selected_task_id, Some(task_b));
+        assert_eq!(app.selected_note_id, Some(note_b));
+        assert_eq!(app.open_note_tabs, vec![note_b]);
+        assert_eq!(app.settings.active_org_id, Some(org_b));
+
+        // 切换至不存在的组织应返回明确错误而非静默忽略
+        worker_tx
+            .send(crate::bus::WorkerCmd::SwitchOrg(uuid::Uuid::new_v4()))
+            .expect("send invalid switch_org");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got_err = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(msg) = rx_msg.recv_timeout(std::time::Duration::from_millis(200))
+                && matches!(msg, crate::bus::AppMsg::Error(_))
+            {
+                got_err = true;
+                break;
+            }
+        }
+        assert!(got_err, "invalid SwitchOrg must emit AppMsg::Error");
+
+        let _ = worker_tx.send(crate::bus::WorkerCmd::Shutdown);
+        handle.join().expect("join worker");
+    }
+
+    #[test]
+    fn worker_migration_mismatch_emits_connect_failed_and_backup_reset_recovers() {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        // 先单测伴生 WAL/SHM 文件无损重命名
+        let dummy_dir = tempfile::tempdir().expect("dummy tempdir");
+        let dummy_db = dummy_dir.path().join("dummy.sqlite");
+        std::fs::write(&dummy_db, b"main").unwrap();
+        std::fs::write(dummy_dir.path().join("dummy.sqlite-wal"), b"wal").unwrap();
+        std::fs::write(dummy_dir.path().join("dummy.sqlite-shm"), b"shm").unwrap();
+        let bak = crate::worker::backup_sqlite_files(&dummy_db)
+            .expect("backup ok")
+            .expect("backup path");
+        assert!(!dummy_db.exists());
+        assert_eq!(std::fs::read(&bak).unwrap(), b"main");
+        assert_eq!(
+            std::fs::read(dummy_dir.path().join(format!("{}-wal", bak.file_name().unwrap().to_str().unwrap()))).unwrap(),
+            b"wal"
+        );
+        assert_eq!(
+            std::fs::read(dummy_dir.path().join(format!("{}-shm", bak.file_name().unwrap().to_str().unwrap()))).unwrap(),
+            b"shm"
+        );
+
+        // 构造旧版 seaql_migrations 不匹配库
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("kejian.sqlite");
+        let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let backend = kejian_core::backend::KejianBackend::connect(&db_url, "old-mig")
+                .await
+                .expect("connect");
+            backend
+                .db()
+                .execute(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "UPDATE seaql_migrations SET version = 'm0004_sjgl_extensions' WHERE version = 'm0004_kejian_extensions'",
+                ))
+                .await
+                .expect("tamper migration");
+        });
+        drop(rt);
+
+        let (tx_msg, rx_msg) = std::sync::mpsc::channel();
+        let bus = crate::bus::UiBus::new(tx_msg, cpui::Waker::new(|| {}));
+        let (worker_tx, handle) = crate::worker::spawn_worker(bus);
+        worker_tx
+            .send(crate::bus::WorkerCmd::ConnectAndLoad {
+                database_url: db_url.clone(),
+                active_org_id: None,
+            })
+            .expect("send connect");
+
+        let mut app = KejianApp::new(UiSettings::default(), None);
+        app.headless_demo = true;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut got_connect_failed = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(msg) = rx_msg.recv_timeout(std::time::Duration::from_millis(200)) {
+                if matches!(msg, crate::bus::AppMsg::ConnectFailed { .. }) {
+                    app.handle_app_msg(msg);
+                    got_connect_failed = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_connect_failed, "expected AppMsg::ConnectFailed");
+        assert!(app.db_connect_error.is_some());
+
+        // 未连接状态下 SwitchOrg 必须返回错误而非静默吞掉
+        worker_tx
+            .send(crate::bus::WorkerCmd::SwitchOrg(uuid::Uuid::new_v4()))
+            .expect("send switch while disconnected");
+        let mut got_switch_err = false;
+        let err_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < err_deadline {
+            if let Ok(msg) = rx_msg.recv_timeout(std::time::Duration::from_millis(200))
+                && matches!(msg, crate::bus::AppMsg::Error(_))
+            {
+                got_switch_err = true;
+                break;
+            }
+        }
+        assert!(got_switch_err, "SwitchOrg while disconnected must emit AppMsg::Error");
+
+        // 执行备份重建后应生成 .bak.* 文件并成功加载 SnapshotLoaded 清除 db_connect_error
+        worker_tx
+            .send(crate::bus::WorkerCmd::BackupAndResetDb {
+                database_url: db_url,
+            })
+            .expect("send backup_and_reset");
+        let reset_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut recovered = false;
+        let mut seen = Vec::new();
+        while std::time::Instant::now() < reset_deadline {
+            if let Ok(msg) = rx_msg.recv_timeout(std::time::Duration::from_millis(200)) {
+                match &msg {
+                    crate::bus::AppMsg::SnapshotLoaded(_) => {
+                        app.handle_app_msg(msg);
+                        recovered = true;
+                        break;
+                    }
+                    crate::bus::AppMsg::ConnectFailed { db_path, error } => {
+                        seen.push(format!("ConnectFailed({db_path}: {error})"));
+                    }
+                    crate::bus::AppMsg::Error(e) => seen.push(format!("Error({e})")),
+                    crate::bus::AppMsg::Toast { text, .. } => seen.push(format!("Toast({text})")),
+                    _ => seen.push("other".into()),
+                }
+            }
+        }
+        assert!(
+            recovered,
+            "BackupAndResetDb must recover with SnapshotLoaded; seen={seen:?}"
+        );
+        assert!(app.db_connect_error.is_none());
+        let has_bak = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("kejian.sqlite.bak."));
+        assert!(has_bak, "BackupAndResetDb must preserve old db as .bak.<ts>");
+
+        let _ = worker_tx.send(crate::bus::WorkerCmd::Shutdown);
+        handle.join().expect("join worker");
     }
 }

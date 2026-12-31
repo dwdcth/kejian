@@ -17,6 +17,12 @@ pub const DLG_HELP: &str = "kejian-help-modal";
 pub const DLG_COMMAND_PALETTE: &str = "kejian-command-palette";
 pub const DLG_TIME_RECORD_EDIT: &str = "kejian-time-record-edit";
 pub const DLG_TIMELINE_COLORS: &str = "kejian-timeline-colors-modal";
+pub const DLG_QUICK_NOTE: &str = "kejian-quick-note-sheet";
+pub const DLG_TASK_DETAIL: &str = "kejian-task-detail-sheet";
+pub const DLG_LEFT_NAV_SHEET: &str = "kejian-left-nav-sheet";
+pub const DLG_RIGHT_PANEL_SHEET: &str = "kejian-right-panel-sheet";
+pub const DLG_AI_GOAL_PLANNER: &str = "kejian-ai-goal-planner";
+pub const DLG_EQUATION_EDIT: &str = "kejian-equation-edit-modal";
 
 pub fn any_open(ui: &Ui<'_>) -> bool {
     ui.is_dialog_open(DLG_CONFLICT)
@@ -25,6 +31,12 @@ pub fn any_open(ui: &Ui<'_>) -> bool {
         || ui.is_dialog_open(DLG_COMMAND_PALETTE)
         || ui.is_dialog_open(DLG_TIME_RECORD_EDIT)
         || ui.is_dialog_open(DLG_TIMELINE_COLORS)
+        || ui.is_dialog_open(DLG_QUICK_NOTE)
+        || ui.is_dialog_open(DLG_TASK_DETAIL)
+        || ui.is_dialog_open(DLG_LEFT_NAV_SHEET)
+        || ui.is_dialog_open(DLG_RIGHT_PANEL_SHEET)
+        || ui.is_dialog_open(DLG_AI_GOAL_PLANNER)
+        || ui.is_dialog_open(DLG_EQUATION_EDIT)
 }
 
 pub fn render_all(app: &mut KejianApp, ui: &mut Ui<'_>) {
@@ -34,6 +46,12 @@ pub fn render_all(app: &mut KejianApp, ui: &mut Ui<'_>) {
     render_command_palette(app, ui);
     render_time_record_modal(app, ui);
     render_timeline_colors_modal(app, ui);
+    render_quick_note_sheet(app, ui);
+    render_task_detail_sheet(app, ui);
+    render_left_nav_sheet(app, ui);
+    render_right_panel_sheet(app, ui);
+    render_ai_goal_planner_modal(app, ui);
+    render_equation_edit_modal(app, ui);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,13 +91,13 @@ pub fn build_palette_entries(
     let mut out = Vec::new();
     let core_commands: [(&str, &str, PaletteAction); 9] = [
         ("新建笔记", "⌘N", PaletteAction::CreateNote(None)),
-        ("打开今日日记", "Daily", PaletteAction::OpenDailyNote),
+        ("打开今日日记", "日记", PaletteAction::OpenDailyNote),
         ("聚焦快速录入", "⌘L", PaletteAction::FocusQuickCapture),
-        ("预览自动排班", "CPM", PaletteAction::PreviewSchedule),
-        ("开始 / 停止计时器", "Timer", PaletteAction::ToggleTimer),
+        ("预览自动排班", "排班", PaletteAction::PreviewSchedule),
+        ("开始 / 停止计时器", "计时", PaletteAction::ToggleTimer),
         ("切换专注写作模式", "⌘.", PaletteAction::ToggleFocus),
-        ("切换明暗主题", "Theme", PaletteAction::ToggleDark),
-        ("立即双向同步", "Sync", PaletteAction::SyncNow),
+        ("切换明暗主题", "主题", PaletteAction::ToggleDark),
+        ("立即双向同步", "同步", PaletteAction::SyncNow),
         ("快捷键与语法速查", "⌘/", PaletteAction::ShowHelp),
     ];
     for (label, hint, action) in core_commands {
@@ -136,14 +154,14 @@ pub fn build_palette_entries(
     }
 
     let tab_commands: [(&str, &str, PaletteAction); 8] = [
-        ("前往：时间轴", "Alt+1", PaletteAction::SwitchTab(Tab::Timeline)),
-        ("前往：任务与收件箱", "Alt+2", PaletteAction::SwitchTab(Tab::Tasks)),
-        ("前往：项目排班", "Alt+3", PaletteAction::SwitchTab(Tab::Schedule)),
+        ("前往：时间轴（全屏周视图）", "Alt+1", PaletteAction::SwitchTab(Tab::Timeline)),
+        ("前往：工作台（任务 × 时间轴）", "Alt+2", PaletteAction::SwitchTab(Tab::Tasks)),
+        ("前往：排班与甘特图", "Alt+3", PaletteAction::SwitchTab(Tab::Schedule)),
         ("前往：笔记", "Alt+4", PaletteAction::SwitchTab(Tab::Notes)),
         ("前往：报表", "Alt+5", PaletteAction::SwitchTab(Tab::Reports)),
         ("前往：AI 助手", "Alt+6", PaletteAction::SwitchTab(Tab::Ai)),
         ("前往：同步与冲突", "Alt+7", PaletteAction::SwitchTab(Tab::SyncConflicts)),
-        ("前往：团队与设置", "Alt+8", PaletteAction::SwitchTab(Tab::Settings)),
+        ("前往：设置", "Alt+8", PaletteAction::SwitchTab(Tab::Settings)),
     ];
     for (label, hint, action) in tab_commands {
         if matches(label) || matches(hint) {
@@ -169,6 +187,39 @@ pub fn build_palette_entries(
     out
 }
 
+fn dialog_header(ui: &mut Ui<'_>, title: &str, badge: Option<&str>) -> bool {
+    let mut clicked_close = false;
+    ui.row()
+        .w_fill()
+        .items_center()
+        .justify_between()
+        .gap(8)
+        .children(|ui| {
+            if cfg!(target_os = "macos") {
+                ui.row().gap(6).items_center().children(|ui| {
+                    if ui.button("×").ghost().small().clicked() {
+                        clicked_close = true;
+                    }
+                    ui.text(title).text_sm().font_semibold();
+                });
+                if let Some(b) = badge {
+                    ui.badge(b).tone(Tone::Accent);
+                }
+            } else {
+                ui.row().gap(8).items_center().children(|ui| {
+                    ui.text(title).text_sm().font_semibold();
+                    if let Some(b) = badge {
+                        ui.badge(b).tone(Tone::Accent);
+                    }
+                });
+                if ui.button("×").ghost().small().clicked() {
+                    clicked_close = true;
+                }
+            }
+        });
+    clicked_close
+}
+
 fn render_conflict_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
     if app.show_conflict_modal {
         app.show_conflict_modal = false;
@@ -179,6 +230,9 @@ fn render_conflict_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
         .selected_conflict_id
         .or_else(|| app.snap.conflicts.first().map(|c| c.id));
     let Some(idx) = sel_id.and_then(|id| app.snap.conflicts.iter().position(|c| c.id == id)) else {
+        if ui.is_dialog_open(DLG_CONFLICT) {
+            ui.close_dialog(DLG_CONFLICT);
+        }
         return;
     };
 
@@ -196,15 +250,22 @@ fn render_conflict_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let mut resolve_action: Option<(Id, Resolution)> = None;
     let mut close_now = false;
     let conflict_body_h = (ui.window_size().1 - 270.0).clamp(200.0, 420.0);
+    let remaining_badge = (app.snap.conflicts.len() > 1)
+        .then(|| format!("剩余 {} 条", app.snap.conflicts.len()));
 
-    ui.dialog(DLG_CONFLICT)
-        .title(format!("同步冲突可视化裁决 · {title}"))
-        .children(|ui| {
-            ui.column().w_fill().gap(10).children(|ui| {
-                ui.text("对比 Base / Local / Remote 三方快照：未勾选项保留本机值，勾选项采纳远端值；笔记冲突可直接手工合并正文。")
-                    .text_sm()
-                    .muted();
-                divider_h(ui, border);
+    ui.dialog(DLG_CONFLICT).children(|ui| {
+        ui.column().w_fill().gap(10).children(|ui| {
+            if dialog_header(
+                ui,
+                &format!("同步冲突可视化裁决 · {title}"),
+                remaining_badge.as_deref(),
+            ) {
+                close_now = true;
+            }
+            ui.text("对比基准 / 本机 / 远端三方快照：未勾选项保留本机值，勾选项采纳远端值；笔记冲突可直接手工合并正文。")
+                .text_sm()
+                .muted();
+            divider_h(ui, border);
 
                 ui.scroll().w_fill().h(conflict_body_h).children(|ui| {
                     ui.column().w_fill().gap(10).children(|ui| {
@@ -220,9 +281,9 @@ fn render_conflict_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                             ui.checkbox(&mut field.pick_remote, "采用远端");
                                         });
                                     ui.row().w_fill().gap(6).items_stretch().children(|ui| {
-                                        mini_col(ui, "BASE", &field.base, t.surface, border);
-                                        mini_col(ui, "LOCAL", &field.local, accent.alpha(0.09), accent.alpha(0.4));
-                                        mini_col(ui, "REMOTE", &field.remote, Color::hex(0xD97706).alpha(0.09), Color::hex(0xD97706).alpha(0.4));
+                                        mini_col(ui, "基准版本", &field.base, t.surface, border);
+                                        mini_col(ui, "本机版本", &field.local, accent.alpha(0.09), accent.alpha(0.4));
+                                        mini_col(ui, "远端版本", &field.remote, Color::hex(0xD97706).alpha(0.09), Color::hex(0xD97706).alpha(0.4));
                                     });
                                 });
                             });
@@ -278,8 +339,10 @@ fn render_conflict_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
         });
 
     if let Some((id, res)) = resolve_action {
-        ui.close_dialog(DLG_CONFLICT);
         app.resolve_conflict(id, res);
+        if app.snap.conflicts.is_empty() {
+            ui.close_dialog(DLG_CONFLICT);
+        }
     } else if close_now {
         ui.close_dialog(DLG_CONFLICT);
     }
@@ -314,14 +377,15 @@ fn render_ai_confirm_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let mut close_now = false;
     let ai_body_h = (ui.window_size().1 - 260.0).clamp(200.0, 420.0);
 
-    ui.dialog(DLG_AI_CONFIRM)
-        .title("确认 AI 写操作变更预览")
-        .children(|ui| {
-            ui.column().w_fill().gap(10).children(|ui| {
-                ui.text("请仔细核对即将执行的写操作。勾选的项目将落库并记录审计日志；取消勾选的项目会被跳过并标记为 rejected。")
-                    .text_sm()
-                    .muted();
-                divider_h(ui, border);
+    ui.dialog(DLG_AI_CONFIRM).children(|ui| {
+        ui.column().w_fill().gap(10).children(|ui| {
+            if dialog_header(ui, "确认 AI 写操作变更预览", None) {
+                close_now = true;
+            }
+            ui.text("请仔细核对即将执行的写操作。勾选的项目将落库并记录审计日志；取消勾选的项目会被跳过并标记为已拒绝。")
+                .text_sm()
+                .muted();
+            divider_h(ui, border);
 
                 ui.scroll().w_fill().h(ai_body_h).children(|ui| {
                     ui.column().w_fill().gap(10).children(|ui| {
@@ -334,7 +398,10 @@ fn render_ai_confirm_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                         .items_center()
                                         .justify_between()
                                         .children(|ui| {
-                                            ui.checkbox(&mut act.checked, &act.tool_name);
+                                            ui.checkbox(
+                                                &mut act.checked,
+                                                crate::theme::tool_label_zh(&act.tool_name).0,
+                                            );
                                             ui.badge(rlabel).tone(tone);
                                         });
                                     ui.text(&act.summary).text_sm().font_semibold();
@@ -396,22 +463,29 @@ fn render_help_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let mut close_now = false;
     let help_body_h = (ui.window_size().1 - 230.0).clamp(220.0, 460.0);
-    ui.dialog(DLG_HELP)
-        .title("Short Syntax 快速录入与快捷键速查")
-        .children(|ui| {
-            ui.column().w_fill().gap(8).children(|ui| {
-                ui.scroll().w_fill().h(help_body_h).children(|ui| {
+    ui.dialog(DLG_HELP).children(|ui| {
+        ui.column().w_fill().gap(8).children(|ui| {
+            if dialog_header(ui, "快速录入语法与快捷键速查", None) {
+                close_now = true;
+            }
+            ui.scroll().w_fill().h(help_body_h).children(|ui| {
                     ui.column().w_fill().gap(8).children(|ui| {
-                        help_row(ui, "+项目 / ＋项目", "归属到指定项目（省略则进收件箱）");
-                        help_row(ui, "#标签 / ＃标签", "添加标签；笔记内 #nolink 跳过 D13 提取");
-                        help_row(ui, "30m / 1h30m / 1:30", "设置估时");
-                        help_row(ui, "@今天 / @明天 / @周三", "设定日期");
-                        help_row(ui, "!2026-12-31 / !周五", "设定硬截止日期");
+                        help_row(ui, "+项目 / ＋项目", "归属项目（支持中文逗号分隔；不存在的项目自动新建）");
+                        help_row(ui, "#标签 / ＃标签", "添加标签；笔记内 #nolink 跳过自动提取");
+                        help_row(ui, "@16:00 / @明天下午3点 / @下午2点到4点 / @现在", "自然语言计划时间（支持中英文，如 @tomorrow 3pm / @2pm to 4pm）");
+                        help_row(ui, "^周五 / !月底 / !2026-12-31", "设置硬截止日期（自动避开 ^t_ / ^e_ 锚点）");
+                        help_row(ui, "!1 / !2 / !3 / !!! / !! / p1-p3", "设置高 / 中 / 低优先级（兼容 !高 / !中 / !低）");
+                        help_row(ui, "~30m / 1h30m / 1.5h / ~30m/1h", "设置估时或已用/估时");
+                        help_row(ui, "*每天 / *工作日 / *每周一三五 / *每月1号", "重复规则（兼容 @每天 / @daily / @weekdays）");
+                        help_row(ui, " // 备注正文  或  :: 备注正文", "行内附加笔记（分隔符前须留空格，不误切 URL）");
+                        help_row(ui, "^top / !top / ^置顶", "置顶添加到清单顶部（备注框支持 Ctrl/⌘+Enter 提交）");
                         help_row(ui, "@time 09:00-10:30", "直接记录工时区间（笔记与顶栏通用）");
                         divider_h(ui, t.border);
                         help_row(ui, "⌘/Ctrl+K / ⌘/Ctrl+P", "打开全局命令与笔记快速切换面板");
-                        help_row(ui, "⌘/Ctrl+L", "聚焦顶栏快速录入框（支持实时语法预览）");
-                        help_row(ui, "Alt+1 .. Alt+8", "直达时间轴/任务/排班/笔记/报表/AI/冲突/设置");
+                        help_row(ui, "⌘/Ctrl+L", "聚焦工作台快速录入（或打开 ⌘K 录入）");
+                        help_row(ui, "工作台 · 拖拽任务行", "拖到右侧时间轴（今日或明日列）直接创建计划块");
+                        help_row(ui, "工作台 · 拉宽右栏", "时间轴拖宽至 470px+ 自动展开「今日/明日」双列");
+                        help_row(ui, "Alt+1 .. Alt+8", "直达时间轴/工作台/排班/笔记/报表/AI/冲突/设置");
                         help_row(ui, "⌘/Ctrl+\\ · ⌘/Ctrl+Shift+\\", "切换笔记目录边栏 · 切换右侧上下文面板");
                         help_row(ui, "⌘/Ctrl+N · ⌘/Ctrl+S · ⌘/Ctrl+F", "新建笔记 · 保存笔记 · 查找（F3 / Shift+F3）");
                         help_row(ui, "⌘/Ctrl+Shift+4..9", "待办/无序/有序/折叠列表/代码块/引用");
@@ -432,7 +506,7 @@ fn render_help_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         help_row(ui, "时间轴 · 双击空白 / 记录", "空白自动填补相邻空隙补录；记录直接打开编辑弹窗");
                         help_row(ui, "时间轴 · ⌘+滚轮 / 双指 / = - 0", "缩放时间刻度 · 0 复位工作时段 (08:00–19:00)");
                         help_row(ui, "时间轴 · ← / → / T / D / W / N / R", "切换周期 · 今天 · 日/周 · 智能补录 · 启停主计时");
-                        help_row(ui, "时间轴 · Delete / Enter / #标签", "删/编选中块；点击标签 pill 筛选高亮，右键直接开表");
+                        help_row(ui, "时间轴 · Delete / Enter / #标签", "删/编选中块；点击标签胶囊筛选高亮，右键直接开表");
                     });
                 });
                 divider_h(ui, t.border);
@@ -500,23 +574,84 @@ fn render_command_palette(app: &mut KejianApp, ui: &mut Ui<'_>) {
 
     let t = ui.theme();
     let mut execute_action: Option<PaletteAction> = None;
+    let mut submit_quick_capture: Option<String> = None;
+    let mut create_proj_from_pal: Option<String> = None;
     let mut close_now = false;
+    let ctx = crate::views::short_syntax_ui::local_parse_context();
+    let projects_snap = app.snap.projects.clone();
+    let known_tags = crate::views::short_syntax_ui::collect_known_tags_from_snap(&app.snap);
+    let quick_preview = {
+        let trimmed = app.palette_query.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(kejian_core::short_syntax::parse_rich(trimmed, &ctx))
+        }
+    };
 
-    ui.dialog(DLG_COMMAND_PALETTE)
-        .title("命令面板与笔记快速跳转 (⌘K)")
-        .children(|ui| {
-            ui.column().w_fill().gap(8).children(|ui| {
-                let inp_resp = ui
+    ui.dialog(DLG_COMMAND_PALETTE).children(|ui| {
+        ui.column().w_fill().gap(8).children(|ui| {
+            if dialog_header(ui, "快速录入与命令面板", Some("⌘K")) {
+                close_now = true;
+            }
+            let inp_resp = ui
                     .text_input(&mut app.palette_query)
-                    .placeholder("输入命令、页面名称或笔记标题/标签…")
+                    .placeholder("搜索命令/笔记，或录入：+项目 #标签 @明天下午3点 30m p1")
                     .icon(IconName::Search)
                     .w_fill()
                     .response();
                 ui.focus_on_open(&inp_resp);
-                if inp_resp.submitted()
-                    && let Some(entry) = entries.get(app.palette_selected_idx)
-                {
-                    execute_action = Some(entry.action.clone());
+                let pal_ac = crate::views::short_syntax_ui::render_autocomplete_popup(
+                    ui,
+                    "pal-ac",
+                    &inp_resp,
+                    &app.palette_query,
+                    &projects_snap,
+                    &known_tags,
+                    true,
+                    &ctx,
+                );
+                if let Some(new_name) = pal_ac.create_project_name {
+                    create_proj_from_pal = Some(new_name);
+                }
+                if pal_ac.refocus_input {
+                    ui.focus(&inp_resp);
+                }
+                if !pal_ac.completed && inp_resp.submitted() {
+                    let q_trim = app.palette_query.trim();
+                    let explicit_quick = q_trim.contains('+')
+                        || q_trim.contains('＋')
+                        || q_trim.contains("@time")
+                        || quick_preview.as_ref().is_some_and(|p| {
+                            p.directive.estimate_minutes.is_some()
+                                || p.directive.time.is_some()
+                                || p.scheduled_at.is_some()
+                                || p.recurrence_rule.is_some()
+                                || p.priority.is_some()
+                        });
+                    if explicit_quick && !q_trim.is_empty() {
+                        submit_quick_capture = Some(q_trim.to_string());
+                    } else if let Some(entry) = entries.get(app.palette_selected_idx) {
+                        execute_action = Some(entry.action.clone());
+                    }
+                }
+                if let Some(ref parsed) = quick_preview {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        let kind = if parsed.directive.time.is_some() {
+                            "工时记录"
+                        } else {
+                            "快速建任务"
+                        };
+                        if ui.button(format!("点此{kind}")).primary().small().clicked() {
+                            submit_quick_capture = Some(app.palette_query.trim().to_string());
+                        }
+                        crate::views::short_syntax_ui::render_parsed_preview_strip(
+                            ui,
+                            parsed,
+                            &projects_snap,
+                            false,
+                        );
+                    });
                 }
 
                 divider_h(ui, t.border);
@@ -585,7 +720,15 @@ fn render_command_palette(app: &mut KejianApp, ui: &mut Ui<'_>) {
             });
         });
 
-    if let Some(action) = execute_action {
+    if let Some(new_name) = create_proj_from_pal {
+        let _ = app.create_project_inline(&new_name);
+    }
+    if let Some(raw) = submit_quick_capture {
+        app.submit_quick_capture(&raw);
+        app.palette_query.clear();
+        app.palette_selected_idx = 0;
+        ui.close_dialog(DLG_COMMAND_PALETTE);
+    } else if let Some(action) = execute_action {
         ui.close_dialog(DLG_COMMAND_PALETTE);
         app.palette_query.clear();
         app.palette_selected_idx = 0;
@@ -601,7 +744,8 @@ fn render_command_palette(app: &mut KejianApp, ui: &mut Ui<'_>) {
                 app.open_or_create_daily_note();
             }
             PaletteAction::FocusQuickCapture => {
-                app.quick_capture_focus_req = true;
+                app.active_tab = Tab::Tasks;
+                app.workbench_quick_add_focus_req = true;
             }
             PaletteAction::PreviewSchedule => {
                 app.active_tab = Tab::Schedule;
@@ -629,6 +773,180 @@ fn render_command_palette(app: &mut KejianApp, ui: &mut Ui<'_>) {
         }
     } else if close_now {
         ui.close_dialog(DLG_COMMAND_PALETTE);
+    }
+}
+
+fn render_quick_note_sheet(app: &mut KejianApp, ui: &mut Ui<'_>) {
+    if app.show_quick_note_sheet {
+        app.show_quick_note_sheet = false;
+        app.quick_note_focus_req = true;
+        ui.open_dialog(DLG_QUICK_NOTE);
+    }
+    let mut extract = false;
+    let mut save_daily = false;
+    let mut close_now = false;
+    let t = ui.theme();
+    let adaptive_rows = ((ui.window_size().1 - 240.0) / 22.0).floor().clamp(5.0, 14.0) as u32;
+    ui.sheet(DLG_QUICK_NOTE)
+        .title("快速便签")
+        .description("不切出当前视图，随时速记想法、待办 - [ ] 或工时 @time")
+        .side(cpui::Side::Right)
+        .size(380)
+        .children(|ui| {
+            ui.column().w_fill().h_fill().gap(10).children(|ui| {
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    let qn_resp = ui
+                        .text_input(&mut app.quick_note_draft)
+                        .multiline(adaptive_rows)
+                        .placeholder("- [ ] 待办事项 +项目 30m\n- @time 16:00-16:30 会议速记")
+                        .w_fill()
+                        .response();
+                    if app.quick_note_focus_req {
+                        ui.focus(&qn_resp);
+                        app.quick_note_focus_req = false;
+                    }
+                });
+                divider_h(ui, t.border);
+                ui.flow().w_fill().gap(6).items_center().children(|ui| {
+                    if ui
+                        .button("提取待办/工时")
+                        .primary()
+                        .small()
+                        .icon(IconName::Zap)
+                        .clicked()
+                    {
+                        extract = true;
+                    }
+                    if ui
+                        .button("追加到今日日记")
+                        .outline()
+                        .small()
+                        .icon(IconName::FilePlus)
+                        .clicked()
+                    {
+                        save_daily = true;
+                    }
+                    if ui.button("清空").ghost().small().clicked() {
+                        app.quick_note_draft.clear();
+                    }
+                    if ui.button("关闭").ghost().small().clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+        });
+    if extract {
+        app.extract_quick_note_lines();
+    }
+    if save_daily {
+        app.append_quick_note_to_daily();
+    }
+    if close_now {
+        ui.close_dialog(DLG_QUICK_NOTE);
+    }
+}
+
+fn render_task_detail_sheet(app: &mut KejianApp, ui: &mut Ui<'_>) {
+    if app.show_task_detail_sheet {
+        app.show_task_detail_sheet = false;
+        ui.open_dialog(DLG_TASK_DETAIL);
+    }
+    let mut close_now = false;
+    ui.sheet(DLG_TASK_DETAIL)
+        .title("任务详情")
+        .side(cpui::Side::Right)
+        .size(380)
+        .children(|ui| {
+            ui.column().w_fill().h_fill().gap(8).children(|ui| {
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    crate::views::tasks::render_task_detail_body(app, ui);
+                });
+                ui.row().w_fill().justify_end().children(|ui| {
+                    if ui.button("关闭").outline().small().clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+        });
+    if close_now {
+        ui.close_dialog(DLG_TASK_DETAIL);
+    }
+}
+
+fn render_left_nav_sheet(app: &mut KejianApp, ui: &mut Ui<'_>) {
+    if app.show_left_nav_sheet {
+        app.show_left_nav_sheet = false;
+        ui.open_dialog(DLG_LEFT_NAV_SHEET);
+    }
+    let tab = app.active_tab;
+    ui.sheet(DLG_LEFT_NAV_SHEET)
+        .title(if tab == Tab::Notes { "笔记目录" } else { "导航与项目" })
+        .side(cpui::Side::Left)
+        .size(270)
+        .children(|ui| {
+            if tab == Tab::Notes {
+                crate::views::notes::render_left_sidebar(app, ui);
+            } else {
+                crate::views::tasks::render_left_sidebar(app, ui, true);
+            }
+        });
+    if app.close_nav_sheet_req {
+        app.close_nav_sheet_req = false;
+        ui.close_dialog(DLG_LEFT_NAV_SHEET);
+    }
+}
+
+fn render_right_panel_sheet(app: &mut KejianApp, ui: &mut Ui<'_>) {
+    if app.show_right_panel_sheet {
+        app.show_right_panel_sheet = false;
+        ui.open_dialog(DLG_RIGHT_PANEL_SHEET);
+    }
+    let tab = app.active_tab;
+    let layout = crate::state::AdaptiveLayout::compute(
+        390.0,
+        ui.window_size().1,
+        false,
+        true,
+        212.0,
+        368.0,
+        crate::state::WorkbenchTimelineMode::SingleDay,
+        false,
+        true,
+    );
+    ui.sheet(DLG_RIGHT_PANEL_SHEET)
+        .title(match tab {
+            Tab::Tasks => "时间轴与行动卡",
+            Tab::Schedule => "排班诊断与负载",
+            Tab::Notes => "大纲 · 反链 · 版本",
+            Tab::Reports => "报表摘要",
+            Tab::Ai => "待审批变更",
+            Tab::SyncConflicts => "冲突队列",
+            Tab::Settings => "桌面与关于",
+            Tab::Timeline => "计时与待办",
+        })
+        .side(cpui::Side::Right)
+        .size(380)
+        .children(|ui| {
+            if tab == Tab::Tasks {
+                crate::views::timeline::render_workbench_pane(app, ui, layout);
+            } else {
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.column().w_fill().gap(10).children(|ui| match tab {
+                        Tab::Timeline => crate::views::timeline::render_right(app, ui),
+                        Tab::Schedule => crate::views::schedule::render_right(app, ui),
+                        Tab::Notes => crate::views::notes::render_right(app, ui),
+                        Tab::Reports => crate::views::reports::render_right(app, ui),
+                        Tab::Ai => crate::views::ai::render_right(app, ui),
+                        Tab::SyncConflicts => crate::views::sync_conflicts::render_right(app, ui),
+                        Tab::Settings => crate::views::settings::render_right(app, ui),
+                        Tab::Tasks => {}
+                    });
+                });
+            }
+        });
+    if app.close_right_sheet_req {
+        app.close_right_sheet_req = false;
+        ui.close_dialog(DLG_RIGHT_PANEL_SHEET);
     }
 }
 
@@ -693,6 +1011,10 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
         )
         .collect();
 
+    let ctx = crate::views::short_syntax_ui::local_parse_context();
+    let projects_snap = app.snap.projects.clone();
+    let known_tags = crate::views::short_syntax_ui::collect_known_tags_from_snap(&app.snap);
+
     let mut save_now = false;
     let mut cancel_now = false;
     let mut delete_now = false;
@@ -702,15 +1024,18 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let mut snap_next_now = false;
     let mut sync_duration_from_bounds = false;
     let mut apply_duration_to_end = false;
+    let mut sync_from_syntax = false;
+    let mut create_proj_req: Option<String> = None;
 
     let tr_body_h = (ui.window_size().1 - 230.0).clamp(240.0, 480.0);
-    ui.dialog(DLG_TIME_RECORD_EDIT)
-        .title(dlg_title)
-        .children(|ui| {
-            ui.column().w_fill().gap(12).children(|ui| {
-                ui.scroll().w_fill().h(tr_body_h).children(|ui| {
+    ui.dialog(DLG_TIME_RECORD_EDIT).children(|ui| {
+        ui.column().w_fill().gap(12).children(|ui| {
+            if dialog_header(ui, dlg_title, None) {
+                cancel_now = true;
+            }
+            ui.scroll().w_fill().h(tr_body_h).children(|ui| {
                     ui.column().w_fill().gap(12).children(|ui| {
-                // ── 1. 描述（对齐 TimeTagger：图标标题 + 自动聚焦输入框 + 最近/标签/预设快捷条 + 实时标签回显）──
+                // ── 1. 描述（图标标题 + 自动聚焦 + #标签/+项目/@时间 自动补全与实时预览）──
                 ui.column().w_fill().gap(6).children(|ui| {
                     ui.row().gap(6).items_center().children(|ui| {
                         ui.icon(IconName::Edit).size(14).text_color(accent);
@@ -718,9 +1043,10 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                     });
                     let desc_resp = ui
                         .text_input(&mut app.time_record_modal.description)
-                        .placeholder("输入工作内容，支持 #标签 与 +项目名…")
+                        .placeholder("输入工作内容，支持 #标签 +项目 @明天下午2点到4点…")
                         .w_fill()
                         .response();
+                    let desc_changed = desc_resp.changed();
                     if app.time_record_modal.focus_desc_req {
                         ui.focus(&desc_resp);
                         app.time_record_modal.focus_desc_req = false;
@@ -729,7 +1055,34 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         save_now = true;
                     }
 
-                    // 描述栏下方：左 = 实时标签回显，右 = 最近/标签/预设 快捷开关
+                    let ac = crate::views::short_syntax_ui::render_autocomplete_popup(
+                        ui,
+                        "tr-ac",
+                        &desc_resp,
+                        &app.time_record_modal.description,
+                        &projects_snap,
+                        &known_tags,
+                        true,
+                        &ctx,
+                    );
+                    if let Some(pid) = ac.selected_project_id {
+                        app.time_record_modal.project_id_str = pid.to_string();
+                    }
+                    if let Some(new_name) = ac.create_project_name {
+                        create_proj_req = Some(new_name);
+                    }
+                    if ac.refocus_input {
+                        app.time_record_modal.focus_desc_req = true;
+                    }
+                    if desc_changed || ac.completed {
+                        sync_from_syntax = true;
+                    }
+
+                    // 描述栏下方：左 = 实时快捷语法胶囊预览，右 = 最近/标签/项目 快捷开关
+                    let parsed_rich = kejian_core::short_syntax::parse_rich(
+                        &app.time_record_modal.description,
+                        &ctx,
+                    );
                     let parsed_tags = extract_inline_tags(&app.time_record_modal.description);
                     ui.row()
                         .w_fill()
@@ -737,19 +1090,16 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         .justify_between()
                         .gap(8)
                         .children(|ui| {
-                            ui.flow()
+                            ui.row()
                                 .w(Sizing::FILL)
-                                .gap(4)
                                 .items_center()
                                 .children(|ui| {
-                                    ui.text("标签：").text_sm().muted();
-                                    if parsed_tags.is_empty() {
-                                        ui.badge("#未分类").tone(Tone::Neutral);
-                                    } else {
-                                        for tg in &parsed_tags {
-                                            ui.badge(format!("#{tg}")).tone(Tone::Warning);
-                                        }
-                                    }
+                                    crate::views::short_syntax_ui::render_parsed_preview_strip(
+                                        ui,
+                                        &parsed_rich,
+                                        &projects_snap,
+                                        true,
+                                    );
                                 });
                             ui.row().gap(4).items_center().children(|ui| {
                                 for (tab, lbl) in [
@@ -804,19 +1154,39 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                                         ui.button(format!("#{tg}"))
                                                             .primary()
                                                             .small()
+                                                            .tooltip("点击移除标签")
                                                     } else {
                                                         ui.button(format!("#{tg}"))
                                                             .outline()
                                                             .small()
+                                                            .tooltip("点击添加标签")
                                                     };
-                                                    if btn.clicked() && !exists {
+                                                    if btn.clicked() {
                                                         let d =
                                                             &mut app.time_record_modal.description;
-                                                        if !d.is_empty() && !d.ends_with(' ') {
-                                                            d.push(' ');
+                                                        if exists {
+                                                            let target = tg.to_lowercase();
+                                                            let kept: Vec<&str> = d
+                                                                .split_whitespace()
+                                                                .filter(|tok| {
+                                                                    let stripped = tok
+                                                                        .strip_prefix('#')
+                                                                        .or_else(|| {
+                                                                            tok.strip_prefix('＃')
+                                                                        });
+                                                                    !stripped.is_some_and(|s| {
+                                                                        s.to_lowercase() == target
+                                                                    })
+                                                                })
+                                                                .collect();
+                                                            *d = kept.join(" ");
+                                                        } else {
+                                                            if !d.is_empty() && !d.ends_with(' ') {
+                                                                d.push(' ');
+                                                            }
+                                                            d.push('#');
+                                                            d.push_str(tg);
                                                         }
-                                                        d.push('#');
-                                                        d.push_str(tg);
                                                     }
                                                 });
                                             }
@@ -911,7 +1281,7 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                 .button("+")
                                 .outline()
                                 .small()
-                                .tooltip("增加 5 分钟（Shift +15m）")
+                                .tooltip("增加 5 分钟（按住 Shift 步进 15 分钟）")
                                 .clicked()
                                 && let Some(s) = parse_hhmm(&app.time_record_modal.start_hhmm)
                             {
@@ -923,7 +1293,7 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                 .button("−")
                                 .outline()
                                 .small()
-                                .tooltip("减少 5 分钟（Shift -15m）")
+                                .tooltip("减少 5 分钟（按住 Shift 步进 15 分钟）")
                                 .clicked()
                                 && let Some(s) = parse_hhmm(&app.time_record_modal.start_hhmm)
                             {
@@ -964,7 +1334,7 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                     .button("+")
                                     .outline()
                                     .small()
-                                    .tooltip("增加 5 分钟（Shift +15m）")
+                                    .tooltip("增加 5 分钟（按住 Shift 步进 15 分钟）")
                                     .clicked()
                                     && let Some(e) = parse_hhmm(&app.time_record_modal.end_hhmm)
                                 {
@@ -976,7 +1346,7 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                     .button("−")
                                     .outline()
                                     .small()
-                                    .tooltip("减少 5 分钟（Shift -15m）")
+                                    .tooltip("减少 5 分钟（按住 Shift 步进 15 分钟）")
                                     .clicked()
                                     && let Some(e) = parse_hhmm(&app.time_record_modal.end_hhmm)
                                 {
@@ -1179,6 +1549,66 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
             });
         });
 
+    if let Some(new_name) = create_proj_req {
+        if let Some(pid) = app.create_project_inline(&new_name) {
+            app.time_record_modal.project_id_str = pid.to_string();
+        }
+        app.time_record_modal.focus_desc_req = true;
+    }
+    if sync_from_syntax {
+        let parsed =
+            kejian_core::short_syntax::parse_rich(&app.time_record_modal.description, &ctx);
+        if let Some(ref pname) = parsed.directive.project
+            && let Some(matched) =
+                crate::views::short_syntax_ui::match_project(&app.snap.projects, pname)
+        {
+            app.time_record_modal.project_id_str = matched.id.to_string();
+        }
+        if let Some(range) = parsed.directive.time {
+            let s_loc = range.start.with_timezone(&chrono::Local);
+            let e_loc = range.end.with_timezone(&chrono::Local);
+            let sm = (s_loc.hour() * 60 + s_loc.minute()) as i32;
+            let em = (e_loc.hour() * 60 + e_loc.minute()) as i32;
+            app.time_record_modal.mode = TimeRecordMode::AlreadyDone;
+            app.time_record_modal.date_str = s_loc.date_naive().format("%Y-%m-%d").to_string();
+            app.time_record_modal.end_date_str = e_loc.date_naive().format("%Y-%m-%d").to_string();
+            app.time_record_modal.start_hhmm = format_hhmm(sm);
+            app.time_record_modal.end_hhmm = format_hhmm(em);
+            let dur_m = ((range.end - range.start).num_minutes()).max(1) as i32;
+            app.time_record_modal.duration_str = format_duration_hm(dur_m);
+        } else if parsed.is_now && !locked_completed {
+            app.time_record_modal.mode = TimeRecordMode::StartNow;
+        } else if let Some(st_utc) = parsed.scheduled_at {
+            let s_loc = st_utc.with_timezone(&chrono::Local);
+            app.time_record_modal.date_str = s_loc.date_naive().format("%Y-%m-%d").to_string();
+            if parsed.scheduled_time.is_some() {
+                let prev_dur = parse_duration_input(&app.time_record_modal.duration_str)
+                    .or(parsed.directive.estimate_minutes)
+                    .unwrap_or(60)
+                    .clamp(5, 720);
+                let sm = (s_loc.hour() * 60 + s_loc.minute()) as i32;
+                app.time_record_modal.start_hhmm = format_hhmm(sm);
+                let total = sm + prev_dur;
+                if total <= 1440 {
+                    app.time_record_modal.end_date_str = app.time_record_modal.date_str.clone();
+                    app.time_record_modal.end_hhmm = format_hhmm(total);
+                } else {
+                    app.time_record_modal.end_date_str = (s_loc.date_naive()
+                        + chrono::Duration::days(i64::from(total / 1440)))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                    app.time_record_modal.end_hhmm = format_hhmm(total % 1440);
+                }
+                app.time_record_modal.duration_str = format_duration_hm(prev_dur);
+            } else {
+                app.time_record_modal.end_date_str = app.time_record_modal.date_str.clone();
+            }
+        } else if let Some(d) = parsed.directive.date {
+            let ds = d.format("%Y-%m-%d").to_string();
+            app.time_record_modal.date_str = ds.clone();
+            app.time_record_modal.end_date_str = ds;
+        }
+    }
     if sync_duration_from_bounds
         && let (Some(s), Some(e)) = (
             parse_hhmm(&app.time_record_modal.start_hhmm),
@@ -1389,11 +1819,12 @@ fn render_timeline_colors_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let mut pick_new_tag_col: Option<Option<u32>> = None;
     let prev_tab = app.timeline_color_modal.tab;
 
-    ui.dialog(DLG_TIMELINE_COLORS)
-        .title("时间块配色方案")
-        .children(|ui| {
-            ui.column().w_fill().gap(10).children(|ui| {
-                // 优先级切换
+    ui.dialog(DLG_TIMELINE_COLORS).children(|ui| {
+        ui.column().w_fill().gap(10).children(|ui| {
+            if dialog_header(ui, "时间块配色方案", None) {
+                close_now = true;
+            }
+            // 优先级切换
                 ui.row()
                     .w_fill()
                     .items_center()
@@ -1402,8 +1833,8 @@ fn render_timeline_colors_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                     .children(|ui| {
                         ui.text("配色优先级").text_sm().font_semibold();
                         ui.segmented(&mut priority_val).small().children(|g| {
-                            g.item(TimelineColorPriority::TagFirst, "标签优先 (#tag > 项目)");
-                            g.item(TimelineColorPriority::ProjectFirst, "项目优先 (项目 > #tag)");
+                            g.item(TimelineColorPriority::TagFirst, "标签优先（#标签 > 项目）");
+                            g.item(TimelineColorPriority::ProjectFirst, "项目优先（项目 > #标签）");
                         });
                     });
 
@@ -1696,7 +2127,7 @@ fn render_timeline_colors_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                 .justify_between()
                                 .children(|ui| {
                                     ui.text(format!(
-                                        "当前可见记录中有 {override_count} 条设置了独立颜色覆盖（存于 time_entries.color）"
+                                        "当前可见记录中有 {override_count} 条设置了独立颜色覆盖"
                                     ))
                                     .text_sm()
                                     .muted();
@@ -1843,12 +2274,273 @@ fn render_timeline_colors_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
     if reset_all {
         app.reset_timeline_color_prefs();
     }
-    if close_now {
+    let dismissed = ui.dialog_dismissed(DLG_TIMELINE_COLORS);
+    if close_now || dismissed {
         app.timeline_color_modal.focused_tag = None;
         app.timeline_color_modal.focused_project_id = None;
         app.timeline_color_modal.tag_hex_draft.clear();
         app.timeline_color_modal.project_hex_draft.clear();
-        ui.close_dialog(DLG_TIMELINE_COLORS);
+        if close_now {
+            ui.close_dialog(DLG_TIMELINE_COLORS);
+        }
+    }
+}
+
+fn render_ai_goal_planner_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
+    if app.show_ai_goal_planner_modal {
+        app.show_ai_goal_planner_modal = false;
+        app.ai_goal_planner_focus_req = true;
+        ui.open_dialog(DLG_AI_GOAL_PLANNER);
+    }
+
+    let t = ui.theme();
+    let border = t.border;
+    let accent = t.accent;
+    let body_h = (ui.window_size().1 - 240.0).clamp(240.0, 440.0);
+
+    let mut proj_opts: Vec<(String, String)> = vec![("".into(), "收件箱（不绑定项目）".into())];
+    for p in &app.snap.projects {
+        proj_opts.push((p.id.to_string(), p.name.clone()));
+    }
+    let mut proj_key = app
+        .ai_goal_planner
+        .project_id
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+
+    let mut gen_local = false;
+    let mut send_to_llm = false;
+    let mut apply_now = false;
+    let mut close_now = false;
+    let mut fill_idea: Option<&'static str> = None;
+
+    ui.dialog(DLG_AI_GOAL_PLANNER).children(|ui| {
+        ui.column().w_fill().gap(10).children(|ui| {
+            if dialog_header(ui, "✨ AI 国风目标与功课规划器", None) {
+                close_now = true;
+            }
+            ui.scroll().w_fill().h(body_h).children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.text("输入一个阶段目标（如「三个月掌握 Rust 异步并保持每天运动」），可一键离线智能生成，或交由已配置的 AI 模型深度规划。")
+                    .text_sm()
+                    .muted();
+
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    let resp = ui
+                        .text_input(&mut app.ai_goal_planner.goal_draft)
+                        .placeholder("描述你想养成的习惯或达成的阶段目标…")
+                        .w_fill()
+                        .response();
+                    if app.ai_goal_planner_focus_req {
+                        ui.focus(&resp);
+                        app.ai_goal_planner_focus_req = false;
+                    }
+                    if resp.submitted() {
+                        gen_local = true;
+                    }
+                });
+
+                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
+                        for (label, sample) in [
+                            ("学习进阶", "三个月掌握 Rust 异步并坚持技术输出"),
+                            ("体魄精进", "每天坚持运动拉伸与早睡早起"),
+                            ("作品交付", "一个月内完成新版本开发上线并复盘"),
+                            ("作息调养", "减少熬夜刷屏，养成晨读与静茗复盘习惯"),
+                        ] {
+                            ui.key(label, |ui| {
+                                if ui.button(label).outline().small().clicked() {
+                                    fill_idea = Some(sample);
+                                }
+                            });
+                        }
+                    });
+
+                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
+                        ui.text("项目").text_sm().muted();
+                        if ui.select(&mut proj_key, &proj_opts).small().w(160).changed() {
+                            app.ai_goal_planner.project_id =
+                                uuid::Uuid::parse_str(&proj_key).ok();
+                        }
+                        if ui
+                            .button("⚡ 离线智能生成")
+                            .primary()
+                            .small()
+                            .clicked()
+                        {
+                            gen_local = true;
+                        }
+                        if ui
+                            .button("✨ AI 深度规划")
+                            .outline()
+                            .small()
+                            .icon(IconName::Sparkle)
+                            .clicked()
+                        {
+                            send_to_llm = true;
+                        }
+                    });
+
+                    if let Some(ref mut draft) = app.ai_goal_planner.draft {
+                        divider_h(ui, border);
+                        ui.container(inner_card_style(&t).p(10).gap(4)).children(|ui| {
+                            ui.text("方案总纲").text_sm().font_bold().text_color(accent);
+                            ui.text(&draft.summary).text_sm();
+                        });
+
+                        if !draft.tasks.is_empty() {
+                            ui.text(format!("重复任务（{}）", draft.tasks.len()))
+                                .text_sm()
+                                .font_semibold();
+                            for (idx, tk) in draft.tasks.iter_mut().enumerate() {
+                                ui.key(format!("pt-{idx}"), |ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .gap(6)
+                                        .items_center()
+                                        .justify_between()
+                                        .children(|ui| {
+                                            ui.checkbox(&mut tk.selected, &tk.title);
+                                            ui.row().gap(4).items_center().children(|ui| {
+                                                if let Some(lbl) =
+                                                    kejian_core::recurrence::format_recurrence_label(
+                                                        tk.recurrence_rule.as_deref(),
+                                                    )
+                                                {
+                                                    ui.badge(lbl).tone(Tone::Accent);
+                                                }
+                                                let dl = kejian_core::gamification::TaskDifficulty::parse(
+                                                    &tk.difficulty,
+                                                )
+                                                .map(|d| d.label_zh())
+                                                .unwrap_or("常");
+                                                ui.badge(dl).tone(Tone::Neutral);
+                                            });
+                                        });
+                                });
+                            }
+                        }
+
+                        if !draft.habits.is_empty() {
+                            ui.text(format!("功课 / 日课（{}）", draft.habits.len()))
+                                .text_sm()
+                                .font_semibold();
+                            for (idx, hb) in draft.habits.iter_mut().enumerate() {
+                                ui.key(format!("ph-{idx}"), |ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .gap(8)
+                                        .items_center()
+                                        .justify_between()
+                                        .children(|ui| {
+                                            ui.checkbox(&mut hb.selected, &hb.title);
+                                            ui.row().gap(4).items_center().children(|ui| {
+                                                let kl = if hb.kind == "negative" {
+                                                    "戒律"
+                                                } else if hb.kind == "both" {
+                                                    "双修"
+                                                } else {
+                                                    "修身"
+                                                };
+                                                ui.badge(kl).tone(if hb.kind == "negative" {
+                                                    Tone::Warning
+                                                } else {
+                                                    Tone::Success
+                                                });
+                                                if let Some(lbl) =
+                                                    kejian_core::recurrence::format_recurrence_label(
+                                                        Some(&hb.cadence_rule),
+                                                    )
+                                                {
+                                                    ui.badge(lbl).tone(Tone::Neutral);
+                                                }
+                                            });
+                                        });
+                                });
+                            }
+                        }
+
+                        if !draft.rewards.is_empty() {
+                            ui.text(format!("雅赏阁自赏（{}）", draft.rewards.len()))
+                                .text_sm()
+                                .font_semibold();
+                            for (idx, rw) in draft.rewards.iter_mut().enumerate() {
+                                ui.key(format!("pr-{idx}"), |ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .gap(8)
+                                        .items_center()
+                                        .justify_between()
+                                        .children(|ui| {
+                                            ui.checkbox(&mut rw.selected, &rw.title);
+                                            ui.badge(format!("{} 青蚨", rw.cost_coins))
+                                                .tone(Tone::Warning);
+                                        });
+                                });
+                            }
+                        }
+                    }
+                });
+            });
+
+            divider_h(ui, border);
+            let has_draft = app.ai_goal_planner.draft.is_some();
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .children(|ui| {
+                    if ui.button("取消").ghost().small().clicked() {
+                        close_now = true;
+                    }
+                    if has_draft
+                        && ui
+                            .button("一键落库选中项")
+                            .primary()
+                            .small()
+                            .icon(IconName::Check)
+                            .clicked()
+                    {
+                        apply_now = true;
+                    }
+                });
+            });
+        });
+
+    if let Some(sample) = fill_idea {
+        app.ai_goal_planner.goal_draft = sample.to_string();
+        app.ai_goal_planner.draft = Some(kejian_core::gamification::generate_local_gamified_plan(sample));
+    } else if gen_local {
+        let g = app.ai_goal_planner.goal_draft.clone();
+        app.ai_goal_planner.draft = Some(kejian_core::gamification::generate_local_gamified_plan(&g));
+    }
+    if send_to_llm {
+        let goal = app.ai_goal_planner.goal_draft.trim().to_string();
+        let topic = if goal.is_empty() {
+            "日常精进与作息优化".to_string()
+        } else {
+            goal
+        };
+        app.ai_input_draft = format!(
+            "请围绕我的目标「{topic}」，为我生成一套国风游戏化方案：包含 2–3 个带重复周期与难度的任务、3 个正向或戒律功课，以及 2 个青蚨雅赏奖励，供我审核确认后落库。"
+        );
+        app.active_tab = Tab::Ai;
+        close_now = true;
+        app.push_toast(
+            crate::bus::ToastTone::Info,
+            "已填入 AI 规划提示词，点击「发送」即可生成待确认卡片",
+        );
+    }
+    if apply_now {
+        if let Some(plan) = app.ai_goal_planner.draft.take() {
+            let pid = app.ai_goal_planner.project_id;
+            app.apply_gamified_plan(pid, plan);
+            app.workbench_center_view = crate::state::WorkbenchCenterView::HabitsRewards;
+            close_now = true;
+        }
+    }
+    if close_now {
+        ui.close_dialog(DLG_AI_GOAL_PLANNER);
     }
 }
 
@@ -1862,6 +2554,349 @@ fn help_row(ui: &mut Ui<'_>, syntax: &str, desc: &str) {
             ui.badge(syntax).tone(Tone::Accent);
             ui.text(desc).text_sm().muted();
         });
+}
+
+fn render_equation_edit_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
+    if app.close_equation_modal {
+        app.close_equation_modal = false;
+        ui.close_dialog(DLG_EQUATION_EDIT);
+    }
+    if app.show_equation_modal {
+        app.show_equation_modal = false;
+        if app.editing_equation.is_some() {
+            ui.open_dialog(DLG_EQUATION_EDIT);
+        }
+    }
+
+    let t = ui.theme();
+    let dark = app.settings.dark_mode;
+    let is_open = ui.is_dialog_open(DLG_EQUATION_EDIT);
+    let can_toggle = app.eq_modal_can_toggle_mode;
+    let is_display = app.eq_modal_is_display;
+
+    // 提前按 (src, is_display, dark) 更新 STIX TeX 预览位图缓存，避免在 dialog 闭包内产生借用冲突
+    let preview_state: Option<Result<(cpui::Bitmap, f32, f32), String>> =
+        if is_open && let Some((_, ref src)) = app.editing_equation {
+            let trimmed = src.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let needs_rebuild = match app.eq_preview_cache.as_ref() {
+                    Some((cached_src, cached_disp, cached_dark, _)) => {
+                        cached_src != src || *cached_disp != is_display || *cached_dark != dark
+                    }
+                    None => true,
+                };
+                if needs_rebuild {
+                    let fg_rgb = if dark {
+                        if is_display {
+                            [232, 237, 245]
+                        } else {
+                            [165, 180, 252]
+                        }
+                    } else if is_display {
+                        [24, 24, 27]
+                    } else {
+                        [67, 56, 202]
+                    };
+                    let font_px = if is_display { 24.0 } else { 20.0 };
+                    let rendered = kejian_notes::rasterize_math_to_rgba(
+                        src, is_display, font_px, fg_rgb, 440.0, 2.0,
+                    )
+                    .and_then(|mb| {
+                        let lw = mb.bitmap.logical_w;
+                        let lh = mb.bitmap.logical_h;
+                        cpui::Bitmap::from_rgba(mb.bitmap.width, mb.bitmap.height, mb.bitmap.rgba)
+                            .map(|bmp| (bmp, lw, lh))
+                            .ok_or_else(|| "公式位图尺寸无效".to_string())
+                    });
+                    app.eq_preview_cache = Some((src.clone(), is_display, dark, rendered));
+                }
+                app.eq_preview_cache.as_ref().map(|(_, _, _, r)| r.clone())
+            }
+        } else {
+            None
+        };
+
+    let mode_badge_txt = if is_display {
+        "块级公式 ($$...$$)"
+    } else {
+        "行内公式 ($...$)"
+    };
+    let unicode_fallback = app
+        .editing_equation
+        .as_ref()
+        .map(|(_, s)| kejian_notes::render_latex_unicode(s))
+        .unwrap_or_default();
+
+    let mut apply_now = false;
+    let mut cancel_now = false;
+    let mut delete_now = false;
+    let mut append_sym: Option<&'static str> = None;
+
+    ui.dialog(DLG_EQUATION_EDIT).children(|ui| {
+        if let Some((_, ref mut eq_src)) = app.editing_equation {
+            let eq_empty = eq_src.trim().is_empty();
+            ui.column().w_fill().gap(10).children(|ui| {
+                // 1. 跨平台关闭顶栏（macOS 左上角 × / Windows & Linux 右上角 ×）
+                if dialog_header(ui, "编辑 LaTeX 公式", Some(mode_badge_txt)) {
+                    cancel_now = true;
+                }
+
+                // 2. 实时 STIX Two Math 渲染预览区
+                let preview_bg = if dark {
+                    Color::hex(0x191D2C)
+                } else {
+                    Color::hex(0xF5F6FC)
+                };
+                let preview_border = match preview_state.as_ref() {
+                    Some(Err(_)) => Color::hex(0xEF4444).alpha(0.55),
+                    _ => Color::hex(0x6366F1).alpha(if dark { 0.40 } else { 0.25 }),
+                };
+                ui.container(
+                    inner_card_style(&t)
+                        .bg(preview_bg)
+                        .border(1.0, preview_border)
+                        .w_fill()
+                        .h(92.0)
+                        .p(8)
+                        .items_center()
+                        .justify_center(),
+                )
+                .children(|ui| match preview_state.as_ref() {
+                    None => {
+                        ui.text("输入 LaTeX 源码以实时预览")
+                            .text_sm()
+                            .muted();
+                    }
+                    Some(Ok((bmp, lw, lh))) => {
+                        let scale = (440.0 / lw.max(1.0)).min(76.0 / lh.max(1.0)).min(1.0);
+                        let dw = (lw * scale).max(1.0);
+                        let dh = (lh * scale).max(1.0);
+                        ui.image(bmp).size(dw, dh).alt("LaTeX 公式预览");
+                    }
+                    Some(Err(err)) => {
+                        ui.column()
+                            .w_fill()
+                            .gap(4)
+                            .items_center()
+                            .justify_center()
+                            .children(|ui| {
+                                ui.text(format!("语法提示：{err}"))
+                                    .text_sm()
+                                    .text_color(Color::hex(0xEF4444))
+                                    .truncate();
+                                if !unicode_fallback.is_empty() {
+                                    ui.text(&unicode_fallback).text_sm().muted().truncate();
+                                }
+                            });
+                    }
+                });
+
+                // 3. 模式切换（仅段落唯一公式时允许切换行内 ↔ 块级）
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.text("显示模式").text_sm().muted();
+                        if can_toggle {
+                            ui.segmented(&mut app.eq_modal_is_display)
+                                .small()
+                                .children(|g| {
+                                    g.item(false, "行内公式 ($...$)");
+                                    g.item(true, "块级公式 ($$...$$)");
+                                });
+                        } else {
+                            ui.row().gap(6).items_center().children(|ui| {
+                                ui.badge("行内公式 ($...$)").tone(Tone::Accent);
+                                ui.text("嵌于段落正文中").text_sm().muted();
+                            });
+                        }
+                    });
+
+                // 4. 自动聚焦 LaTeX 输入框（Enter 应用）
+                let inp = ui
+                    .text_input(eq_src)
+                    .placeholder(r"例如 \sum_{i=1}^n x_i^2 或 \frac{a+b}{c}")
+                    .w_fill()
+                    .response();
+                if app.eq_modal_focus_req {
+                    ui.focus(&inp);
+                    app.eq_modal_focus_req = false;
+                }
+                if let Some(cursor_pos) = app.eq_modal_cursor_req.take() {
+                    let mut c = cursor_pos.min(eq_src.len());
+                    while c > 0 && !eq_src.is_char_boundary(c) {
+                        c -= 1;
+                    }
+                    ui.select_text(&inp, c..c);
+                }
+                if inp.submitted() && !eq_empty {
+                    apply_now = true;
+                }
+
+                // 5. 常用符号快捷芯片
+                ui.flow().gap(4).items_center().children(|ui| {
+                    for (lbl, sym) in [
+                        ("分式", r"\frac{a}{b}"),
+                        ("根号", r"\sqrt{x}"),
+                        ("求和", r"\sum_{i=1}^n"),
+                        ("积分", r"\int_{0}^{1}"),
+                        ("极限", r"\lim_{x \to 0}"),
+                        ("矩阵", r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}"),
+                        ("上下标", r"x_{i}^{2}"),
+                        ("α", r"\alpha"),
+                        ("β", r"\beta"),
+                        ("θ", r"\theta"),
+                        ("π", r"\pi"),
+                        ("≤", r"\le"),
+                        ("≥", r"\ge"),
+                        ("≠", r"\ne"),
+                        ("→", r"\to"),
+                        ("∞", r"\infty"),
+                    ] {
+                        ui.key(format!("eq-dlg-sym-{lbl}"), |ui| {
+                            if ui.button(lbl).outline().small().clicked() {
+                                append_sym = Some(sym);
+                            }
+                        });
+                    }
+                });
+
+                divider_h(ui, t.border);
+
+                // 6. 底部状态与动作按钮
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.row().gap(6).items_center().children(|ui| {
+                            match preview_state.as_ref() {
+                                None => {
+                                    ui.badge("等待输入").tone(Tone::Neutral);
+                                }
+                                Some(Ok(_)) => {
+                                    ui.badge("✓ TeX 排版就绪").tone(Tone::Success);
+                                }
+                                Some(Err(_)) => {
+                                    ui.badge("⚠ 语法提示").tone(Tone::Warning);
+                                }
+                            }
+                            ui.text("Enter 应用 · Esc 取消").text_sm().muted();
+                        });
+                        ui.row().gap(6).items_center().children(|ui| {
+                            if ui.button("删除公式").ghost().small().clicked() {
+                                delete_now = true;
+                            }
+                            if ui.button("取消").ghost().small().clicked() {
+                                cancel_now = true;
+                            }
+                            let apply_btn = ui
+                                .button("应用")
+                                .primary()
+                                .small()
+                                .disabled(eq_empty);
+                            let apply_btn = if eq_empty {
+                                apply_btn.tooltip("请输入 LaTeX 公式源码，或点击「删除公式」")
+                            } else {
+                                apply_btn
+                            };
+                            if apply_btn.clicked() && !eq_empty {
+                                apply_now = true;
+                            }
+                        });
+                    });
+            });
+        }
+    });
+
+    // 严格置于 ui.dialog(...) 声明之后处理结果与 dialog_dismissed（CPUI 0.4.3 规范）
+    let dismissed = ui.dialog_dismissed(DLG_EQUATION_EDIT);
+    if let Some(sym) = append_sym
+        && let Some((_, ref mut src)) = app.editing_equation
+    {
+        if !src.is_empty() && !src.ends_with(' ') {
+            src.push(' ');
+        }
+        src.push_str(sym);
+        app.eq_modal_focus_req = true;
+        app.eq_modal_cursor_req = Some(src.len());
+    }
+    if delete_now
+        && let Some((pos, _)) = app.editing_equation.take()
+    {
+        if app.note_canvas.session.delete_equation_at(pos) {
+            app.note_canvas.dirty = true;
+            app.note_canvas.invalidate_layout();
+            app.note_body_draft = app.note_canvas.to_markdown();
+        } else {
+            app.push_toast(
+                crate::bus::ToastTone::Warning,
+                "当前文档已被后台同步更新，未能删除该公式",
+            );
+        }
+        app.note_canvas.set_editing_equation_preview(None);
+        app.eq_preview_cache = None;
+        app.eq_modal_focus_req = false;
+        app.eq_modal_cursor_req = None;
+        ui.close_dialog(DLG_EQUATION_EDIT);
+    } else if apply_now
+        && let Some((pos, src)) = app.editing_equation.take()
+    {
+        if src.trim().is_empty() {
+            app.editing_equation = Some((pos, src));
+            app.push_toast(
+                crate::bus::ToastTone::Warning,
+                "请输入 LaTeX 公式源码，或点击「删除公式」",
+            );
+        } else if app.note_canvas.session.equation_at(pos).is_none() {
+            app.note_canvas.set_editing_equation_preview(None);
+            app.eq_preview_cache = None;
+            app.eq_modal_focus_req = false;
+            app.eq_modal_cursor_req = None;
+            app.push_toast(
+                crate::bus::ToastTone::Warning,
+                "当前文档已被后台同步更新，请重新点击公式编辑",
+            );
+            ui.close_dialog(DLG_EQUATION_EDIT);
+        } else {
+            app.note_canvas.session.set_equation_at(pos, &src);
+            if app.eq_modal_can_toggle_mode {
+                let align = if app.eq_modal_is_display {
+                    kejian_notes::rich_editor::Align::Center
+                } else {
+                    kejian_notes::rich_editor::Align::Left
+                };
+                app.note_canvas.session.set_block_align(pos.block, align);
+            }
+            app.note_canvas.set_editing_equation_preview(None);
+            app.note_canvas.dirty = true;
+            app.note_canvas.invalidate_layout();
+            app.note_body_draft = app.note_canvas.to_markdown();
+            app.eq_preview_cache = None;
+            app.eq_modal_focus_req = false;
+            app.eq_modal_cursor_req = None;
+            ui.close_dialog(DLG_EQUATION_EDIT);
+        }
+    } else if cancel_now || dismissed {
+        app.editing_equation = None;
+        app.eq_preview_cache = None;
+        app.eq_modal_focus_req = false;
+        app.eq_modal_cursor_req = None;
+        app.note_canvas.set_editing_equation_preview(None);
+        if cancel_now {
+            ui.close_dialog(DLG_EQUATION_EDIT);
+        }
+    } else if ui.is_dialog_open(DLG_EQUATION_EDIT)
+        && let Some((pos, src)) = app.editing_equation.as_ref()
+    {
+        app.note_canvas
+            .set_editing_equation_preview(Some((*pos, src.clone())));
+    }
 }
 
 #[cfg(test)]

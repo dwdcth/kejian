@@ -258,9 +258,9 @@ fn save_offscreen_png(snapshot: &cpui::Snapshot, path: &std::path::Path) {
 
 #[test]
 fn slash_dropdown_renders_anchored_below_caret_and_flips_near_bottom() {
-    let shot_dir = std::env::var_os("SJGL_SLASH_SHOT_DIR").map(|d| {
+    let shot_dir = std::env::var_os("KEJIAN_SLASH_SHOT_DIR").map(|d| {
         let p = std::path::PathBuf::from(d);
-        std::fs::create_dir_all(&p).expect("create SJGL_SLASH_SHOT_DIR");
+        std::fs::create_dir_all(&p).expect("create KEJIAN_SLASH_SHOT_DIR");
         p
     });
 
@@ -369,9 +369,9 @@ fn slash_dropdown_renders_anchored_below_caret_and_flips_near_bottom() {
 
 #[test]
 fn image_select_drag_resize_and_presets_work() {
-    let shot_dir = std::env::var_os("SJGL_SLASH_SHOT_DIR").map(|d| {
+    let shot_dir = std::env::var_os("KEJIAN_SLASH_SHOT_DIR").map(|d| {
         let p = std::path::PathBuf::from(d);
-        std::fs::create_dir_all(&p).expect("create SJGL_SLASH_SHOT_DIR");
+        std::fs::create_dir_all(&p).expect("create KEJIAN_SLASH_SHOT_DIR");
         p
     });
 
@@ -495,9 +495,9 @@ fn image_select_drag_resize_and_presets_work() {
 
 #[test]
 fn wikilink_dropdown_and_heading_fold_work() {
-    let shot_dir = std::env::var_os("SJGL_SLASH_SHOT_DIR").map(|d| {
+    let shot_dir = std::env::var_os("KEJIAN_SLASH_SHOT_DIR").map(|d| {
         let p = std::path::PathBuf::from(d);
-        std::fs::create_dir_all(&p).expect("create SJGL_SLASH_SHOT_DIR");
+        std::fs::create_dir_all(&p).expect("create KEJIAN_SLASH_SHOT_DIR");
         p
     });
 
@@ -507,7 +507,7 @@ fn wikilink_dropdown_and_heading_fold_work() {
     app.canvas.set_wikilink_candidates(vec![
         (uuid::Uuid::from_u128(0x4001), "M6 发布与验收清单".into()),
         (uuid::Uuid::from_u128(0x4002), "同步协议 3-way 合并记录".into()),
-        (uuid::Uuid::from_u128(0x4003), "Quiet.md patch 维护指南".into()),
+        (uuid::Uuid::from_u128(0x4003), "知识库补丁维护指南".into()),
     ]);
     let mut target = Offscreen::new(820.0, 500.0, 1.0).expect("offscreen");
     let mut ctx = Context::new(app.theme);
@@ -570,8 +570,8 @@ fn quiet_md_columns_align_drag_and_readonly_work() {
     use kejian_notes::fdl_core::editor::core::Pos;
     use kejian_notes::fdl_core::model::{Align, Block, BlockKind, RichText};
 
-    let shot_dir = std::env::var_os("SJGL_SHOTS_DIR")
-        .or_else(|| std::env::var_os("SJGL_SLASH_SHOT_DIR"))
+    let shot_dir = std::env::var_os("KEJIAN_SHOTS_DIR")
+        .or_else(|| std::env::var_os("KEJIAN_SLASH_SHOT_DIR"))
         .map(|d| {
             let p = std::path::PathBuf::from(d);
             std::fs::create_dir_all(&p).expect("create shot dir");
@@ -715,7 +715,7 @@ fn quiet_md_columns_align_drag_and_readonly_work() {
 fn slash_menu_stays_below_with_room_and_scrolls_by_wheel_and_keyboard() {
     use kejian_notes::fdl_core::editor::core::Pos;
 
-    let shot_dir = std::env::var_os("SJGL_SHOTS_DIR").map(std::path::PathBuf::from);
+    let shot_dir = std::env::var_os("KEJIAN_SHOTS_DIR").map(std::path::PathBuf::from);
     if let Some(ref dir) = shot_dir {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -818,7 +818,7 @@ fn slash_menu_stays_below_with_room_and_scrolls_by_wheel_and_keyboard() {
 fn notion_database_and_equation_render_and_interact() {
     use kejian_notes::fdl_core::editor::core::Pos;
 
-    let shot_dir = std::env::var_os("SJGL_SHOTS_DIR").map(std::path::PathBuf::from);
+    let shot_dir = std::env::var_os("KEJIAN_SHOTS_DIR").map(std::path::PathBuf::from);
     if let Some(ref dir) = shot_dir {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -1085,7 +1085,7 @@ fn nested_columns_click_navigation_multi_cols_and_ctrl_enter_escape() {
     use kejian_notes::fdl_core::editor::core::Pos;
     use kejian_notes::fdl_core::model::RichText;
 
-    let shot_dir = std::env::var_os("SJGL_SHOTS_DIR").map(std::path::PathBuf::from);
+    let shot_dir = std::env::var_os("KEJIAN_SHOTS_DIR").map(std::path::PathBuf::from);
     if let Some(ref dir) = shot_dir {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -1305,4 +1305,396 @@ fn right_click_opens_context_menu_at_pointer_and_runs_quick_insert() {
         app.canvas.to_docxml().contains("<kejian-db>"),
         "expected +数据表 quick action to insert inline database"
     );
+}
+
+#[test]
+fn code_lang_picker_click_filter_apply_and_disable_auto() {
+    let md = concat!(
+        "```\n",
+        "use thiserror::Error;\n\n",
+        "#[derive(Debug, Error)]\n",
+        "pub enum AiError {\n",
+        "    #[error(\"unknown AI strategy: {0}\")]\n",
+        "    UnknownStrategy(String),\n",
+        "}\n",
+        "```\n",
+    );
+    let mut app = HarnessApp::new(md, false);
+    app.canvas.set_visible_viewport(0.0, 600.0);
+    let code_id = app
+        .canvas
+        .session
+        .doc()
+        .blocks
+        .iter()
+        .find(|b| matches!(b.kind, kejian_notes::fdl_core::model::BlockKind::Code { .. }))
+        .map(|b| b.id)
+        .expect("code block");
+    let orig_code = app
+        .canvas
+        .session
+        .core()
+        .block(code_id)
+        .expect("code block ref")
+        .text
+        .text
+        .clone();
+
+    let mut target = Offscreen::new(820.0, 600.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(app.theme);
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+
+    // 点击语言角标打开专用可搜索语言选择器
+    let badge = app
+        .canvas
+        .code_lang_badge_rect(code_id)
+        .expect("code lang badge rect");
+    ctx.input.pointer = Some((badge.x + badge.w * 0.5, badge.y + badge.h * 0.5));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+    assert!(app.canvas.lang_picker_visible(), "lang picker should open on badge click");
+
+    // 输入过滤词 "py"，验证只进入搜索框而不修改代码正文
+    ctx.input.text.push_str("py");
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.canvas.lang_picker_query(), Some("py"));
+    assert_eq!(
+        app.canvas.session.core().block(code_id).unwrap().text.text,
+        orig_code,
+        "typing in lang picker must not mutate code block body"
+    );
+
+    // 回车应用 Python
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    assert!(!app.canvas.lang_picker_visible());
+    assert!(matches!(
+        &app.canvas.session.core().block(code_id).unwrap().kind,
+        kejian_notes::fdl_core::model::BlockKind::Code { lang, .. } if lang == "python"
+    ));
+
+    // 再次打开并选择 "none"（关闭自动识别）
+    let badge2 = app
+        .canvas
+        .code_lang_badge_rect(code_id)
+        .expect("code lang badge rect after switch");
+    ctx.input.pointer = Some((badge2.x + badge2.w * 0.5, badge2.y + badge2.h * 0.5));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+    assert!(app.canvas.lang_picker_visible());
+
+    ctx.input.text.push_str("none");
+    ctx.frame(&mut target, &mut app);
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    assert!(matches!(
+        &app.canvas.session.core().block(code_id).unwrap().kind,
+        kejian_notes::fdl_core::model::BlockKind::Code { lang, .. } if lang == "none"
+    ));
+
+    // DocxXML 往返必须完整保留 lang="none"
+    let xml = app.canvas.to_docxml();
+    assert!(xml.contains("lang=\"none\""), "expected lang=\"none\" in docxml: {xml}");
+    let reloaded = kejian_notes::RichEditorSession::from_docxml(&xml, "复载").expect("reload docxml");
+    assert!(reloaded.doc().blocks.iter().any(|b| {
+        matches!(&b.kind, kejian_notes::fdl_core::model::BlockKind::Code { lang, .. } if lang == "none")
+    }));
+}
+
+#[test]
+fn lone_dollar_inline_equation_stays_inline_and_allows_typing_after() {
+    let mut app = HarnessApp::new("", false);
+    app.canvas.set_visible_viewport(0.0, 600.0);
+    let mut target = Offscreen::new(820.0, 600.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(app.theme);
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+
+    // 聚焦首段并粘贴单行 `$\sum_{i=1}^n x_i^2$`
+    ctx.input.pointer = Some((120.0, 26.0));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+
+    app.canvas.paste_plain_text(r"$\sum_{i=1}^n x_i^2$");
+    ctx.frame(&mut target, &mut app);
+
+    let eq_block = app
+        .canvas
+        .session
+        .doc()
+        .blocks
+        .iter()
+        .find(|b| b.id != kejian_notes::fdl_core::editor::core::TITLE)
+        .expect("equation block");
+    assert_eq!(
+        eq_block.align,
+        kejian_notes::rich_editor::Align::Left,
+        "lone single-dollar equation must remain left-aligned inline, not display"
+    );
+    let xml_inline = app.canvas.to_docxml();
+    assert!(
+        xml_inline.contains("<latex>") && !xml_inline.contains("align=\"center\""),
+        "unexpected docxml for inline equation: {xml_inline}"
+    );
+    let md_inline = app.canvas.to_markdown();
+    assert!(
+        !md_inline.contains("$$\n"),
+        "lone single-dollar equation must not serialize as display block: {md_inline}"
+    );
+
+    // 继续在右侧同行输入文字，应自然接在同一段内
+    ctx.input.text.push_str(" 是平方和");
+    ctx.frame(&mut target, &mut app);
+    let body_blocks: Vec<_> = app
+        .canvas
+        .session
+        .doc()
+        .blocks
+        .iter()
+        .filter(|b| b.id != kejian_notes::fdl_core::editor::core::TITLE)
+        .collect();
+    assert_eq!(body_blocks.len(), 1, "text after inline equation must stay in same paragraph");
+    assert!(body_blocks[0].text.text.contains("是平方和"));
+
+    // 另起空行输入 `$$` + Enter 应生成居中块级公式并触发 EditEquation 动作
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.text.push_str("$$");
+    ctx.frame(&mut target, &mut app);
+    app.actions.clear();
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.actions
+            .iter()
+            .any(|a| matches!(a, CanvasAction::EditEquation { source, .. } if source.is_empty())),
+        "$$ + Enter should emit EditEquation to open modal, got {:?}",
+        app.actions
+    );
+    let disp_blk = app
+        .canvas
+        .session
+        .doc()
+        .blocks
+        .iter()
+        .last()
+        .expect("display equation block");
+    assert_eq!(disp_blk.align, kejian_notes::rich_editor::Align::Center);
+}
+
+#[test]
+fn clicking_equation_moves_caret_and_lang_picker_commit_skips_caret_scroll() {
+    let md = concat!(
+        "# 顶部标题\n\n",
+        "第一段文字。\n\n",
+        "测试行内公式 $\\sum_{i=1}^n x_i^2$ 后续文字。\n\n",
+        "```\nfn hello() {}\n```\n",
+    );
+    let mut app = HarnessApp::new(md, false);
+    app.canvas.set_visible_viewport(0.0, 600.0);
+    let mut target = Offscreen::new(820.0, 600.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(app.theme);
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+
+    // 将光标停留在首段（模拟用户滚动浏览后未先点正文就点公式/代码块语言徽章）
+    let first_para = app
+        .canvas
+        .session
+        .doc()
+        .blocks
+        .iter()
+        .find(|b| b.text.text.contains("第一段"))
+        .expect("first para")
+        .id;
+    app.canvas
+        .session
+        .set_caret(kejian_notes::fdl_core::editor::core::Pos::new(first_para, 0));
+
+    let eq_block = app
+        .canvas
+        .session
+        .doc()
+        .blocks
+        .iter()
+        .find(|b| b.text.text.contains('\u{fffc}'))
+        .expect("eq block")
+        .id;
+    let eq_off = app
+        .canvas
+        .session
+        .core()
+        .block(eq_block)
+        .expect("eq block")
+        .text
+        .text
+        .find('\u{fffc}')
+        .expect("eq char");
+    let eq_pos = kejian_notes::fdl_core::editor::core::Pos::new(eq_block, eq_off);
+    let eq_rect = app
+        .canvas
+        .equation_hit_rect(eq_pos)
+        .expect("equation hit rect");
+
+    app.actions.clear();
+    ctx.input.pointer = Some((eq_rect.x + eq_rect.w * 0.5, eq_rect.y + eq_rect.h * 0.5));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+
+    assert!(
+        app.actions
+            .iter()
+            .any(|a| matches!(a, CanvasAction::EditEquation { pos, .. } if *pos == eq_pos)),
+        "expected EditEquation action, got {:?}",
+        app.actions
+    );
+    assert!(
+        !app.actions
+            .iter()
+            .any(|a| matches!(a, CanvasAction::EnsureCaretVisible { .. })),
+        "clicking inline equation must not emit EnsureCaretVisible, got {:?}",
+        app.actions
+    );
+    assert_eq!(
+        app.canvas.session.core().sel.head,
+        kejian_notes::fdl_core::editor::core::Pos::new(eq_block, eq_off + '\u{fffc}'.len_utf8()),
+        "caret must move right after clicked inline equation"
+    );
+
+    // 把光标移回顶部首段，然后通过语言下拉框键盘回车修改代码块语言，不应触发 EnsureCaretVisible
+    app.canvas
+        .session
+        .set_caret(kejian_notes::fdl_core::editor::core::Pos::new(first_para, 0));
+    let code_bid = app
+        .canvas
+        .session
+        .doc()
+        .blocks
+        .iter()
+        .find(|b| matches!(b.kind, kejian_notes::fdl_core::model::BlockKind::Code { .. }))
+        .expect("code block")
+        .id;
+    assert!(app.canvas.open_lang_picker_for_block(code_bid));
+    ctx.frame(&mut target, &mut app);
+
+    app.actions.clear();
+    ctx.input.text.push_str("py");
+    ctx.frame(&mut target, &mut app);
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+
+    assert!(
+        !app.actions
+            .iter()
+            .any(|a| matches!(a, CanvasAction::EnsureCaretVisible { .. })),
+        "committing code language via Enter must not emit EnsureCaretVisible, got {:?}",
+        app.actions
+    );
+    let updated_lang = app
+        .canvas
+        .session
+        .doc()
+        .blocks
+        .iter()
+        .find(|b| b.id == code_bid)
+        .and_then(|b| match &b.kind {
+            kejian_notes::fdl_core::model::BlockKind::Code { lang, .. } => Some(lang.as_str()),
+            _ => None,
+        });
+    assert_eq!(updated_lang, Some("python"));
+}
+
+#[test]
+fn focus_match_y_scrolls_deep_into_code_block_and_delete_equation_works() {
+    let mut code = String::from("```rust\n");
+    for i in 0..30 {
+        code.push_str(&format!("let line_{i} = {i};\n"));
+    }
+    code.push_str("let needle_target = 999;\n");
+    code.push_str("```\n\n");
+    code.push_str("末尾公式 $E = mc^2$ 后文。");
+
+    let mut app = HarnessApp::new(&code, false);
+    app.canvas.set_visible_viewport(0.0, 900.0);
+    let mut target = Offscreen::new(820.0, 900.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(app.theme);
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+
+    let code_blk = app
+        .canvas
+        .session
+        .doc()
+        .blocks
+        .iter()
+        .find(|b| matches!(b.kind, kejian_notes::fdl_core::model::BlockKind::Code { .. }))
+        .expect("code block");
+    let code_bid = code_blk.id;
+    let needle_off = code_blk.text.text.find("needle_target").expect("needle offset");
+
+    let block_top = app.canvas.focus_block_y(code_bid).expect("code block top");
+    let match_y = app
+        .canvas
+        .focus_match_y(code_bid, needle_off)
+        .expect("match line y");
+    assert!(
+        match_y > block_top + 200.0,
+        "expected deep match y ({match_y}) well below block top ({block_top})"
+    );
+    assert_eq!(
+        app.canvas.session.core().sel.head,
+        kejian_notes::fdl_core::editor::core::Pos::new(code_bid, needle_off)
+    );
+
+    // 验证公式删除 helper 与 external_update 清理 editing_eq_preview
+    let eq_blk = app
+        .canvas
+        .session
+        .doc()
+        .blocks
+        .iter()
+        .find(|b| b.text.text.contains('\u{fffc}'))
+        .expect("eq block");
+    let eq_bid = eq_blk.id;
+    let eq_off = eq_blk.text.text.find('\u{fffc}').expect("eq offset");
+    let eq_pos = kejian_notes::fdl_core::editor::core::Pos::new(eq_bid, eq_off);
+    app.canvas
+        .set_editing_equation_preview(Some((eq_pos, "E = mc^2".into())));
+    assert!(app.canvas.session.delete_equation_at(eq_pos));
+    assert!(
+        app.canvas.session.equation_at(eq_pos).is_none(),
+        "equation should be deleted"
+    );
+
+    // 同笔记外部更新（dirty=false 且正文变化）必须清理 editing_eq_preview，避免旧 Pos 静默 no-op
+    app.canvas.dirty = false;
+    app.canvas
+        .set_editing_equation_preview(Some((eq_pos, "stale".into())));
+    let before_rev = app.canvas.paint_rev(false);
+    app.canvas.sync_from_note(
+        None,
+        "测试标题",
+        "外部同步新内容",
+        kejian_core::NoteFormat::Markdown,
+    );
+    let after_rev = app.canvas.paint_rev(false);
+    assert_ne!(before_rev, after_rev);
+    assert!(app.canvas.session.doc().blocks.iter().any(|b| b.text.text.contains("外部同步新内容")));
 }

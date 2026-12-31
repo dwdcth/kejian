@@ -1,4 +1,4 @@
-//! 时间聚合（`solidtime/rust/src/aggregation.rs` 迁入 + sjgl 双口径扩展）。
+//! 时间聚合（`solidtime/rust/src/aggregation.rs` 迁入 + kejian 双口径扩展）。
 //!
 //! - [`get_aggregated_time_entries`]：solidtime `AggregationService` 语义
 //!   原样迁入（12 分组键、tag 展开、tag 双计守卫、gap 填充）——任务累计
@@ -242,7 +242,7 @@ fn raw_entry_totals(
     (seconds, cost)
 }
 
-// ——— sjgl 双口径（D9）———————————————————————————————————————
+// ——— kejian 双口径（D9）———————————————————————————————————————
 
 /// 双口径聚合条目：任务累计 vs 去重墙钟。
 #[derive(Clone, Debug, serde::Serialize)]

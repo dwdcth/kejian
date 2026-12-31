@@ -6,6 +6,7 @@ pub mod notes;
 pub mod reports;
 pub mod schedule;
 pub mod settings;
+pub mod short_syntax_ui;
 pub mod sync_conflicts;
 pub mod tasks;
 pub mod timeline;

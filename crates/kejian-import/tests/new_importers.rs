@@ -577,7 +577,7 @@ async fn cross_org_email_never_contaminates_and_cjk_harvest_users_distinct() {
 async fn pagico3_soft_deleted_task_revives_on_reimport() {
     use sea_orm::{ActiveModelTrait, Set};
 
-    let dir = TempDirGuard::new("sjgl-pagico-revive");
+    let dir = TempDirGuard::new("kejian-pagico-revive");
     let db_path = dir.path.join("pagico.db");
     {
         let mut opts = ConnectOptions::new(format!("sqlite://{}?mode=rwc", db_path.display()));
@@ -685,7 +685,7 @@ async fn siyuan_prose_parens_stay_literal_and_harvest_rejects_bad_hours() {
 async fn quiet_md_soft_deleted_note_is_not_revived_on_reimport() {
     use sea_orm::{ActiveModelTrait, Set};
 
-    let dir = TempDirGuard::new("sjgl-qmd-no-revive");
+    let dir = TempDirGuard::new("kejian-qmd-no-revive");
     let note_id = Uuid::new_v4();
     let note_path = dir.path.join("kept.md");
     std::fs::write(

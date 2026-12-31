@@ -14,10 +14,6 @@ fn main() -> Result<(), cpui::Error> {
     };
     platform::init_macos_process_name();
 
-    // 在读取配置与判定 first_run 之前无损迁移旧版 sjgl 数据与配置（保留原文件作备份）
-    kejian_core::config::migrate_legacy_data_if_needed();
-    UiSettings::migrate_legacy_config_if_needed();
-
     let args: Vec<String> = std::env::args().skip(1).collect();
     let first_run = !UiSettings::default_path().exists();
     let (settings, config_corrupted) = UiSettings::load_default_with_status();

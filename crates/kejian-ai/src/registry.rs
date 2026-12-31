@@ -1,4 +1,4 @@
-//! 统一 AI / MCP `ToolRegistry`（23 工具：Read 10 + WriteLow 6 + WriteHigh 7）。
+//! 统一 AI / MCP `ToolRegistry`（30 工具：Read 13 + WriteLow 9 + WriteHigh 8）。
 //!
 //! 安全不变量（每个工具强制执行）：
 //! 1. 必须校验 `ctx.user_id` 是 `ctx.organization_id` 的活跃成员，并通过
@@ -84,7 +84,7 @@ impl ToolRegistry {
         }
     }
 
-    /// 预注册全部 23 个内置工具的默认注册表。
+    /// 预注册全部 30 个内置工具的默认注册表。
     pub fn with_default_tools() -> Self {
         let mut reg = Self::new();
         reg.register_defaults("ai");
@@ -117,21 +117,28 @@ impl ToolRegistry {
         self.register(Arc::new(GetNoteTool));
         self.register(Arc::new(PreviewScheduleTool));
         self.register(Arc::new(ListSyncConflictsTool));
-        // WriteLow (6)
+        self.register(Arc::new(ListHabitsTool));
+        self.register(Arc::new(ListRewardsTool));
+        self.register(Arc::new(GetGamificationStatusTool));
+        // WriteLow (9)
         self.register(Arc::new(StartTimerTool(dev.clone())));
         self.register(Arc::new(StopTimerTool(dev.clone())));
         self.register(Arc::new(CreateTaskTool(dev.clone())));
         self.register(Arc::new(CreateNoteTool(dev.clone())));
         self.register(Arc::new(AppendNoteTool(dev.clone())));
         self.register(Arc::new(LogTimeEntryTool(dev.clone())));
-        // WriteHigh (7)
+        self.register(Arc::new(CreateHabitTool(dev.clone())));
+        self.register(Arc::new(CheckinHabitTool(dev.clone())));
+        self.register(Arc::new(CreateRewardTool(dev.clone())));
+        // WriteHigh (8)
         self.register(Arc::new(UpdateTaskTool(dev.clone())));
         self.register(Arc::new(DeleteTaskTool(dev.clone())));
         self.register(Arc::new(UpdateNoteTool(dev.clone())));
         self.register(Arc::new(ApplyScheduleTool(dev.clone())));
         self.register(Arc::new(CreateProjectTool(dev.clone())));
         self.register(Arc::new(AddDependencyTool(dev.clone())));
-        self.register(Arc::new(ResolveConflictTool(dev)));
+        self.register(Arc::new(ResolveConflictTool(dev.clone())));
+        self.register(Arc::new(PlanGamifiedGoalsTool(dev)));
     }
 
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
@@ -379,6 +386,34 @@ impl ToolRegistry {
                 (
                     format!("Resolve conflict {} ({})", c.id, c.entity_type),
                     conflict_json(&c),
+                    clean.clone(),
+                )
+            }
+            "create_habit" => {
+                require_permission(&perms, "tasks:view")?;
+                let title = req_str(&clean, "title")?;
+                (format!("Create habit: {title}"), Value::Null, clean.clone())
+            }
+            "checkin_habit" => {
+                require_permission(&perms, "tasks:view")?;
+                let hid = req_uuid(&clean, "habit_id")?;
+                let dir = req_str(&clean, "direction")?;
+                (format!("Check in habit {hid} ({dir})"), Value::Null, clean.clone())
+            }
+            "create_reward" => {
+                require_permission(&perms, "tasks:view")?;
+                let title = req_str(&clean, "title")?;
+                (format!("Create reward: {title}"), Value::Null, clean.clone())
+            }
+            "plan_gamified_goals" => {
+                require_permission(&perms, "tasks:create")?;
+                let summary = opt_str(&clean, "goal_summary").unwrap_or_else(|| "国风目标与功课规划".into());
+                let tc = clean.get("tasks").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+                let hc = clean.get("habits").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+                let rc = clean.get("rewards").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+                (
+                    format!("Apply gamified plan: {summary} ({tc} tasks, {hc} habits, {rc} rewards)"),
+                    Value::Null,
                     clean.clone(),
                 )
             }
@@ -750,6 +785,8 @@ fn task_json(t: &tasks::Model) -> Value {
         "assignee_id": t.assignee_id,
         "parent_id": t.parent_id,
         "order_key": t.order_key,
+        "recurrence_rule": t.recurrence_rule,
+        "difficulty": t.difficulty,
         "done_at": t.done_at.map(|d| d.to_string()),
     })
 }
@@ -1851,7 +1888,9 @@ impl Tool for CreateTaskTool {
                 "priority": { "type": "integer" },
                 "assignee_id": { "type": "string" },
                 "parent_id": { "type": "string" },
-                "due_at": { "type": "string" }
+                "due_at": { "type": "string" },
+                "recurrence_rule": { "type": ["string", "null"], "description": "daily|weekdays|weekly:1,3,5|monthly:15|interval:3d|after_done:7d" },
+                "difficulty": { "type": "string", "enum": ["trivial", "easy", "normal", "hard"] }
             }
         })
     }
@@ -1891,8 +1930,10 @@ impl Tool for CreateTaskTool {
                 .as_deref()
                 .map(parse_datetime_utc)
                 .transpose()?;
+            let recurrence_rule = opt_str(&args, "recurrence_rule");
+            let difficulty = opt_str(&args, "difficulty");
             let mut task = backend
-                .create_task(
+                .create_task_with_gamification(
                     ctx.organization_id,
                     &name,
                     project_id,
@@ -1902,6 +1943,8 @@ impl Tool for CreateTaskTool {
                     priority,
                     assignee_id,
                     parent_id,
+                    recurrence_rule.as_deref(),
+                    difficulty.as_deref(),
                 )
                 .await?;
             if due_at.is_some() {
@@ -2188,7 +2231,9 @@ impl Tool for UpdateTaskTool {
                 "parent_id": { "type": ["string", "null"] },
                 "due_at": { "type": ["string", "null"] },
                 "schedule_pinned": { "type": "boolean" },
-                "order_key": { "type": ["string", "null"] }
+                "order_key": { "type": ["string", "null"] },
+                "recurrence_rule": { "type": ["string", "null"] },
+                "difficulty": { "type": "string", "enum": ["trivial", "easy", "normal", "hard"] }
             }
         })
     }
@@ -2208,6 +2253,15 @@ impl Tool for UpdateTaskTool {
                 ensure_project_visible(&backend, ctx, &perms, pid, "tasks:update:all").await?;
             }
 
+            let was_done = existing.status_enum() == TaskStatus::Done;
+            let requested_status = match opt_str(&args, "status") {
+                Some(s) => Some(
+                    TaskStatus::parse(&s)
+                        .ok_or_else(|| KejianError::BadRequest(format!("invalid status: {s}")))?,
+                ),
+                None => None,
+            };
+            let transitioning_to_done = !was_done && requested_status == Some(TaskStatus::Done);
             let new_version = existing.sync_version + 1;
             let mut am: tasks::ActiveModel = existing.into();
             am = am.reset_all();
@@ -2217,9 +2271,9 @@ impl Tool for UpdateTaskTool {
                 }
                 am.name = Set(n.trim().to_string());
             }
-            if let Some(s) = opt_str(&args, "status") {
-                let st = TaskStatus::parse(&s)
-                    .ok_or_else(|| KejianError::BadRequest(format!("invalid status: {s}")))?;
+            if !transitioning_to_done
+                && let Some(st) = requested_status
+            {
                 am.set_status(st);
             }
             if args.get("project_id").is_some() {
@@ -2276,12 +2330,40 @@ impl Tool for UpdateTaskTool {
             if args.get("order_key").is_some() {
                 am.order_key = Set(opt_str(&args, "order_key"));
             }
+            if args.get("recurrence_rule").is_some() {
+                let raw = opt_str(&args, "recurrence_rule");
+                am.recurrence_rule = Set(kejian_core::recurrence::normalize_recurrence_rule(raw.as_deref())?);
+            }
+            if let Some(diff) = opt_str(&args, "difficulty") {
+                am.difficulty = Set(kejian_core::gamification::TaskDifficulty::normalize(Some(&diff))?);
+            }
             am.sync_version = Set(new_version);
             am.updated_at = Set(Some(Utc::now().naive_utc()));
             am.last_modified_by = Set(Some(ctx.user_id));
             am.last_device_id = Set(Some(device_id.clone()));
-            let updated = am.update(&ctx.db).await?;
-            let payload = task_json(&updated);
+            let mut updated = am.update(&ctx.db).await?;
+            let mut extra_spawned = None;
+            let mut extra_gam = None;
+            if transitioning_to_done {
+                let outcome = backend
+                    .complete_task_with_gamification(
+                        ctx.organization_id,
+                        ctx.user_id,
+                        task_id,
+                        TaskStatus::Done,
+                    )
+                    .await?;
+                updated = outcome.task;
+                extra_spawned = outcome.spawned_task.as_ref().map(task_json);
+                if outcome.delta_xp > 0 || outcome.delta_coins > 0 {
+                    extra_gam = Some(json!({
+                        "delta_xp": outcome.delta_xp,
+                        "delta_coins": outcome.delta_coins,
+                        "leveled_up": outcome.leveled_up,
+                    }));
+                }
+            }
+            let sync_payload = task_json(&updated);
             append_change(
                 &ctx.db,
                 None,
@@ -2293,11 +2375,18 @@ impl Tool for UpdateTaskTool {
                     version: updated.sync_version,
                     device_id: &device_id,
                     actor_user_id: Some(ctx.user_id),
-                    payload: &payload,
+                    payload: &sync_payload,
                 },
             )
             .await?;
-            Ok(payload)
+            let mut resp = sync_payload;
+            if let Some(sp) = extra_spawned {
+                resp["spawned_task"] = sp;
+            }
+            if let Some(g) = extra_gam {
+                resp["gamification"] = g;
+            }
+            Ok(resp)
         })
     }
 }
@@ -2780,4 +2869,443 @@ async fn save_note_body_revision_only(
         .refresh_note_links(updated.organization_id, updated.id)
         .await;
     Ok(updated)
+}
+
+// ===========================================================================
+// 国风游戏化 / 功课 / 雅赏 / AI 目标规划工具（M0006，共 7 个）
+// ===========================================================================
+
+struct ListHabitsTool;
+impl Tool for ListHabitsTool {
+    fn name(&self) -> &'static str {
+        "list_habits"
+    }
+    fn description(&self) -> &'static str {
+        "List the authenticated user's active habits (功课/日课) in the current organization."
+    }
+    fn risk(&self) -> RiskLevel {
+        RiskLevel::Read
+    }
+    fn args_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "include_archived": { "type": "boolean" }
+            }
+        })
+    }
+    fn call<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let (_member, perms) = require_member(ctx).await?;
+            require_permission(&perms, "tasks:view")?;
+            let include_archived = opt_bool(&args, "include_archived").unwrap_or(false);
+            let backend = KejianBackend::new(ctx.db.clone(), "ai");
+            let rows = backend
+                .list_habits(ctx.organization_id, ctx.user_id, include_archived)
+                .await?;
+            let data: Vec<Value> = rows
+                .iter()
+                .map(kejian_core::resources::habit_json)
+                .collect();
+            Ok(json!({ "habits": data, "count": data.len() }))
+        })
+    }
+}
+
+struct ListRewardsTool;
+impl Tool for ListRewardsTool {
+    fn name(&self) -> &'static str {
+        "list_rewards"
+    }
+    fn description(&self) -> &'static str {
+        "List the authenticated user's custom rewards (雅赏阁) redeemable with 青蚨 coins."
+    }
+    fn risk(&self) -> RiskLevel {
+        RiskLevel::Read
+    }
+    fn args_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "include_archived": { "type": "boolean" }
+            }
+        })
+    }
+    fn call<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let (_member, perms) = require_member(ctx).await?;
+            require_permission(&perms, "tasks:view")?;
+            let include_archived = opt_bool(&args, "include_archived").unwrap_or(false);
+            let backend = KejianBackend::new(ctx.db.clone(), "ai");
+            let rows = backend
+                .list_rewards(ctx.organization_id, ctx.user_id, include_archived)
+                .await?;
+            let data: Vec<Value> = rows
+                .iter()
+                .map(kejian_core::resources::reward_json)
+                .collect();
+            Ok(json!({ "rewards": data, "count": data.len() }))
+        })
+    }
+}
+
+struct GetGamificationStatusTool;
+impl Tool for GetGamificationStatusTool {
+    fn name(&self) -> &'static str {
+        "get_gamification_status"
+    }
+    fn description(&self) -> &'static str {
+        "Get the caller's Chinese-style gamification profile (品阶/修为/心力/青蚨/休沐模式/篆印徽章)."
+    }
+    fn risk(&self) -> RiskLevel {
+        RiskLevel::Read
+    }
+    fn args_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+    fn call<'a>(&'a self, ctx: &'a ToolContext, _args: Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let (_member, perms) = require_member(ctx).await?;
+            require_permission(&perms, "tasks:view")?;
+            let backend = KejianBackend::new(ctx.db.clone(), "ai");
+            let prof = backend
+                .get_or_create_gamification_profile(ctx.organization_id, ctx.user_id)
+                .await?;
+            let habits = backend.list_habits(ctx.organization_id, ctx.user_id, true).await?;
+            let rewards = backend.list_rewards(ctx.organization_id, ctx.user_id, true).await?;
+            let best_streak = habits.iter().map(|h| h.best_streak).max().unwrap_or(0);
+            let total_pos = habits.iter().map(|h| h.positive_count).sum();
+            let total_redeemed = rewards.iter().map(|r| r.redeemed_count).sum();
+            let seals = kejian_core::gamification::evaluate_seals(
+                prof.level,
+                best_streak,
+                prof.total_focus_xp_minutes,
+                total_redeemed,
+                total_pos,
+            );
+            let mut val = kejian_core::resources::gamification_profile_json(&prof);
+            val["seals"] = Value::Array(
+                seals
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "code": s.code,
+                            "name": s.name,
+                            "condition": s.condition,
+                            "unlocked": s.unlocked,
+                        })
+                    })
+                    .collect(),
+            );
+            Ok(val)
+        })
+    }
+}
+
+struct CreateHabitTool(String);
+impl Tool for CreateHabitTool {
+    fn name(&self) -> &'static str {
+        "create_habit"
+    }
+    fn description(&self) -> &'static str {
+        "Create a new habit (功课/日课) for the authenticated user."
+    }
+    fn risk(&self) -> RiskLevel {
+        RiskLevel::WriteLow
+    }
+    fn args_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+                "title": { "type": "string" },
+                "project_id": { "type": ["string", "null"] },
+                "kind": { "type": "string", "enum": ["positive", "negative", "both"] },
+                "cadence_rule": { "type": "string", "description": "daily|weekdays|weekly:1,3,5|monthly:1|interval:2d|free" },
+                "difficulty": { "type": "string", "enum": ["trivial", "easy", "normal", "hard"] },
+                "target_time": { "type": "string" },
+                "color": { "type": "string" }
+            }
+        })
+    }
+    fn call<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> ToolFuture<'a> {
+        let device_id = self.0.clone();
+        Box::pin(async move {
+            let (_member, perms) = require_member(ctx).await?;
+            require_permission(&perms, "tasks:view")?;
+            let title = req_str(&args, "title")?;
+            let project_id = opt_uuid(&args, "project_id")?;
+            let backend = KejianBackend::new(ctx.db.clone(), &device_id);
+            let h = backend
+                .create_habit(
+                    ctx.organization_id,
+                    ctx.user_id,
+                    project_id,
+                    &title,
+                    opt_str(&args, "kind").as_deref(),
+                    opt_str(&args, "cadence_rule").as_deref(),
+                    opt_str(&args, "difficulty").as_deref(),
+                    opt_str(&args, "target_time").as_deref(),
+                    opt_str(&args, "color").as_deref(),
+                )
+                .await?;
+            Ok(kejian_core::resources::habit_json(&h))
+        })
+    }
+}
+
+struct CheckinHabitTool(String);
+impl Tool for CheckinHabitTool {
+    fn name(&self) -> &'static str {
+        "checkin_habit"
+    }
+    fn description(&self) -> &'static str {
+        "Check in a habit (direction: pos|neg|skip) and update streaks, XP (修为), HP (心力), and coins (青蚨)."
+    }
+    fn risk(&self) -> RiskLevel {
+        RiskLevel::WriteLow
+    }
+    fn args_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "required": ["habit_id", "direction"],
+            "properties": {
+                "habit_id": { "type": "string" },
+                "direction": { "type": "string", "enum": ["pos", "neg", "skip"] },
+                "log_date": { "type": "string", "description": "YYYY-MM-DD" },
+                "note": { "type": "string" }
+            }
+        })
+    }
+    fn call<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> ToolFuture<'a> {
+        let device_id = self.0.clone();
+        Box::pin(async move {
+            let (_member, perms) = require_member(ctx).await?;
+            require_permission(&perms, "tasks:view")?;
+            let habit_id = req_uuid(&args, "habit_id")?;
+            let direction = req_str(&args, "direction")?;
+            let date = opt_str(&args, "log_date")
+                .as_deref()
+                .map(|s| {
+                    NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                        .map_err(|_| KejianError::BadRequest("invalid log_date".into()))
+                })
+                .transpose()?;
+            let backend = KejianBackend::new(ctx.db.clone(), &device_id);
+            let out = backend
+                .checkin_habit(
+                    ctx.organization_id,
+                    ctx.user_id,
+                    habit_id,
+                    &direction,
+                    date,
+                    opt_str(&args, "note").as_deref(),
+                )
+                .await?;
+            Ok(json!({
+                "habit": kejian_core::resources::habit_json(&out.habit),
+                "log": kejian_core::resources::habit_log_json(&out.log),
+                "profile": kejian_core::resources::gamification_profile_json(&out.profile),
+                "leveled_up": out.leveled_up,
+                "hp_reset": out.hp_reset,
+            }))
+        })
+    }
+}
+
+struct CreateRewardTool(String);
+impl Tool for CreateRewardTool {
+    fn name(&self) -> &'static str {
+        "create_reward"
+    }
+    fn description(&self) -> &'static str {
+        "Create a custom redeemable reward (雅赏) in the caller's reward shop."
+    }
+    fn risk(&self) -> RiskLevel {
+        RiskLevel::WriteLow
+    }
+    fn args_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+                "title": { "type": "string" },
+                "description": { "type": "string" },
+                "cost_coins": { "type": "integer", "minimum": 1, "maximum": 100000 },
+                "color": { "type": "string" }
+            }
+        })
+    }
+    fn call<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> ToolFuture<'a> {
+        let device_id = self.0.clone();
+        Box::pin(async move {
+            let (_member, perms) = require_member(ctx).await?;
+            require_permission(&perms, "tasks:view")?;
+            let title = req_str(&args, "title")?;
+            let cost = opt_i32(&args, "cost_coins").unwrap_or(20);
+            let backend = KejianBackend::new(ctx.db.clone(), &device_id);
+            let rw = backend
+                .create_reward(
+                    ctx.organization_id,
+                    ctx.user_id,
+                    &title,
+                    opt_str(&args, "description").as_deref(),
+                    cost,
+                    opt_str(&args, "color").as_deref(),
+                )
+                .await?;
+            Ok(kejian_core::resources::reward_json(&rw))
+        })
+    }
+}
+
+struct PlanGamifiedGoalsTool(String);
+impl Tool for PlanGamifiedGoalsTool {
+    fn name(&self) -> &'static str {
+        "plan_gamified_goals"
+    }
+    fn description(&self) -> &'static str {
+        "Batch-create a cohesive Chinese-style gamified plan (recurring tasks, habits, and custom rewards) for a user goal. Always staged for human approval."
+    }
+    fn risk(&self) -> RiskLevel {
+        RiskLevel::WriteHigh
+    }
+    fn args_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "required": ["goal_summary"],
+            "properties": {
+                "goal_summary": { "type": "string" },
+                "project_id": { "type": ["string", "null"] },
+                "tasks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["title"],
+                        "properties": {
+                            "title": { "type": "string" },
+                            "recurrence_rule": { "type": ["string", "null"] },
+                            "difficulty": { "type": "string", "enum": ["trivial", "easy", "normal", "hard"] },
+                            "estimate_minutes": { "type": "integer", "minimum": 5, "maximum": 480 }
+                        }
+                    }
+                },
+                "habits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["title"],
+                        "properties": {
+                            "title": { "type": "string" },
+                            "kind": { "type": "string", "enum": ["positive", "negative", "both"] },
+                            "cadence_rule": { "type": "string" },
+                            "difficulty": { "type": "string", "enum": ["trivial", "easy", "normal", "hard"] }
+                        }
+                    }
+                },
+                "rewards": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["title"],
+                        "properties": {
+                            "title": { "type": "string" },
+                            "description": { "type": "string" },
+                            "cost_coins": { "type": "integer", "minimum": 1, "maximum": 100000 }
+                        }
+                    }
+                }
+            }
+        })
+    }
+    fn call<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> ToolFuture<'a> {
+        let device_id = self.0.clone();
+        Box::pin(async move {
+            let (_member, perms) = require_member(ctx).await?;
+            require_permission(&perms, "tasks:create")?;
+            let project_id = opt_uuid(&args, "project_id")?;
+            let summary = opt_str(&args, "goal_summary").unwrap_or_else(|| "AI 目标规划".into());
+            let mut draft = kejian_core::gamification::GamifiedPlanDraft {
+                summary: summary.clone(),
+                tasks: Vec::new(),
+                habits: Vec::new(),
+                rewards: Vec::new(),
+            };
+            if let Some(arr) = args.get("tasks").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(title) = item.get("title").and_then(Value::as_str) {
+                        draft.tasks.push(kejian_core::gamification::PlannedTaskDraft {
+                            title: title.to_string(),
+                            recurrence_rule: item
+                                .get("recurrence_rule")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            difficulty: item
+                                .get("difficulty")
+                                .and_then(Value::as_str)
+                                .unwrap_or("normal")
+                                .to_string(),
+                            estimate_minutes: item
+                                .get("estimate_minutes")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(30) as i32,
+                            selected: true,
+                        });
+                    }
+                }
+            }
+            if let Some(arr) = args.get("habits").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(title) = item.get("title").and_then(Value::as_str) {
+                        draft.habits.push(kejian_core::gamification::PlannedHabitDraft {
+                            title: title.to_string(),
+                            kind: item
+                                .get("kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("positive")
+                                .to_string(),
+                            cadence_rule: item
+                                .get("cadence_rule")
+                                .and_then(Value::as_str)
+                                .unwrap_or("daily")
+                                .to_string(),
+                            difficulty: item
+                                .get("difficulty")
+                                .and_then(Value::as_str)
+                                .unwrap_or("normal")
+                                .to_string(),
+                            selected: true,
+                        });
+                    }
+                }
+            }
+            if let Some(arr) = args.get("rewards").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(title) = item.get("title").and_then(Value::as_str) {
+                        draft.rewards.push(kejian_core::gamification::PlannedRewardDraft {
+                            title: title.to_string(),
+                            description: item
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            cost_coins: item
+                                .get("cost_coins")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(20) as i32,
+                            selected: true,
+                        });
+                    }
+                }
+            }
+            let backend = KejianBackend::new(ctx.db.clone(), &device_id);
+            let applied = backend
+                .apply_gamified_plan(ctx.organization_id, ctx.user_id, project_id, &draft)
+                .await?;
+            Ok(json!({
+                "summary": summary,
+                "applied": applied,
+            }))
+        })
+    }
 }

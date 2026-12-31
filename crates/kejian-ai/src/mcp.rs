@@ -94,24 +94,41 @@ impl McpServer {
 
         let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
         match method {
-            "initialize" => Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {
-                        "tools": {}
-                    },
-                    "serverInfo": {
-                        "name": "kejian-mcp",
-                        "version": env!("CARGO_PKG_VERSION"),
+            "initialize" => {
+                let requested = params.get("protocolVersion").and_then(Value::as_str);
+                let negotiated = match requested {
+                    Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18")) => v,
+                    _ => PROTOCOL_VERSION,
+                };
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": negotiated,
+                        "capabilities": {
+                            "tools": {}
+                        },
+                        "serverInfo": {
+                            "name": "kejian-mcp",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        }
                     }
-                }
-            })),
+                }))
+            }
             "ping" => Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {}
+            })),
+            "resources/list" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "resources": [] }
+            })),
+            "prompts/list" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "prompts": [] }
             })),
             "tools/list" => Some(self.handle_tools_list(ctx, id).await),
             "tools/call" => Some(self.handle_tools_call(ctx, id, params).await),

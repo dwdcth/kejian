@@ -1,4 +1,4 @@
-//! 共享 SeaORM 测试基座——内存 SQLite（可经 `SJGL_TEST_DATABASE_URL` 切后端）。
+//! 共享 SeaORM 测试基座——内存 SQLite（可经 `KEJIAN_TEST_DATABASE_URL` 切后端）。
 #![allow(dead_code)]
 
 use sea_orm::entity::prelude::*;
@@ -8,7 +8,6 @@ use uuid::Uuid;
 
 pub async fn test_db() -> DatabaseConnection {
     let url = std::env::var("KEJIAN_TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("SJGL_TEST_DATABASE_URL"))
         .unwrap_or_else(|_| "sqlite::memory:".into());
     let mut opts = ConnectOptions::new(url);
     opts.max_connections(1).sqlx_logging(false);

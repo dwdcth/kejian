@@ -1,8 +1,8 @@
-# sjgl 冻结架构与实施规格书（v1.0）
+# 刻简（kejian）冻结架构与实施规格书（v1.0）
 
 > 生成日期：2026-12-26 · 全部决策已与用户逐项确认。
 > 许可证：`AGPL-3.0-or-later`（整合 `solidtime/rust`）。
-> `APP_ID`：`io.sjgl.desktop` · 配置目录：`dirs::config_dir()/sjgl` · 数据目录：`dirs::data_local_dir()/sjgl`。
+> `APP_ID`：`io.kejian.desktop` · 配置目录：`dirs::config_dir()/kejian` · 数据目录：`dirs::data_local_dir()/kejian`。
 
 ---
 
@@ -21,7 +21,7 @@
 | D9 | 计时与重叠规则 | **组织级策略开关**：默认允许同一成员**多并行计时器 + 时间块交叉**（时间轴自动分 lane），聚合统计双口径输出（「任务累计时长」+「去重墙钟时长」）；组织可切换为严格互斥模式（兼容 `solidtime` 默认 `still-running`/重叠守卫）。 |
 | D10 | 平台与桌面集成 | 跨平台代码规范（`decorations(true)` 原生标题栏、`cpui-desktop` 托盘 + close-to-tray + 单实例 + 全局快速录入热键 + `cpui-notify` 久跑/逾期提醒，兼容 `cargo-zigbuild`），**一期真机/无头验收以 Linux（Wayland + `cpui::Offscreen` 离屏 PNG 回归测试）为主**。 |
 | D11 | `solidtime` 裁剪与导入 | **删除** `inertia.rs` 与 `ziggy_routes.json`；**保留** `oauth`/`twofactor`/`mail`（桌面默认不启 SMTP）/`storage`（S3 feature-gated）与原 10 个导入器；**新增** `pagico3` v3 SQLite 导入器、`quiet.md` 库导入器、`SiYuan` 数据库/笔记本导入器（复用 `fdl_core::siyuan` 并按需扩展）。 |
-| D12 | 仓库与执行方式 | `sjgl/` Cargo Workspace（edition 2024）；分阶段推进 **M0 → M6**，每阶段自测绿灯与审查验收后提交。 |
+| D12 | 仓库与执行方式 | `kejian/` Cargo Workspace（edition 2024）；分阶段推进 **M0 → M6**，每阶段自测绿灯与审查验收后提交。 |
 | D13 | 笔记内随时记录任务与时间（2026-12-26 增补，均选 A） | ① **自动提取开关**：`notes.auto_extract_tasks`（`bool`, default `true`）；保存笔记时自动提取 `- [ ]`/`- [x]` 任务行（复用 Short Syntax：`+项目 #tag 30m @日期 !deadline`）与 `- @time <HH:MM-HH:MM \| YYYY-MM-DD HH:MM-HH:MM \| @45m> <描述>` 工时行；普通清单加 `#nolink` 或关闭该笔记开关即跳过，避免误建垃圾任务。② **行尾短锚点**：已同步入库的任务/工时行尾自动附加 `^t_<8hex>` / `^e_<8hex>` 块 ID（导出 `.md` 仍可读；预览区隐藏锚点、渲染为状态/工时胶囊 + `▶` 开表按钮）。严禁文本模糊匹配重复创建——统一走 DB 锚点关联表 `note_entity_refs`（`anchor_id` per-org 唯一）保证幂等与双向联动；删除行不物理删历史任务/工时，仅解绑 ref。 |
 
 ---
@@ -45,7 +45,7 @@
 ## 3. Workspace 目录结构
 
 ```text
-sjgl/
+kejian/
 ├── Cargo.toml                  # Workspace (edition = 2024, resolver = "3")
 ├── AGENTS.md
 ├── LICENSE                     # AGPL-3.0-or-later
@@ -59,25 +59,25 @@ sjgl/
 │   ├── quiet-md/               # 0001-*.patch ... (可重放)
 │   └── utf8proj/               # （按需）
 └── crates/
-    ├── sjgl-core/              # 领域模型、SeaORM 实体与迁移、RBAC、solidtime 业务服务、
+    ├── kejian-core/              # 领域模型、SeaORM 实体与迁移、RBAC、solidtime 业务服务、
     │                           #   并行计时策略+双口径聚合、QuickCapture 自然语言解析、
-    │                           #   工作流(触发器/条件/动作可选骨架)、SjglBackend 统一门面
-    ├── sjgl-sync/              # change_log、sync_seq 游标、推拉协议、tombstone、
+    │                           #   工作流(触发器/条件/动作可选骨架)、KejianBackend 统一门面
+    ├── kejian-sync/              # change_log、sync_seq 游标、推拉协议、tombstone、
     │                           #   sync_conflicts 三方快照/字段 diff/裁决器、同步客户端与服务端内核
-    ├── sjgl-notes/             # 封装 patched fdl_core（model/markdown/docxml/search/pinyin/links/diff）、
+    ├── kejian-notes/             # 封装 patched fdl_core（model/markdown/docxml/search/pinyin/links/diff）、
     │                           #   notes/note_revisions 服务、双向链接索引、.md 目录导出/导入
-    ├── sjgl-sched/             # 封装 utf8proj-core/utf8proj-solver + 任务依赖(task_edges/project_edges)、
+    ├── kejian-sched/             # 封装 utf8proj-core/utf8proj-solver + 任务依赖(task_edges/project_edges)、
     │                           #   工作日历/请假/成员容量 + 小时/15min 时间块装箱器(Slot Packer)、
     │                           #   计划块锁定保护、变更 diff 预览与应用、.proj 导出
-    ├── sjgl-import/            # 保留 solidtime 10 个导入器 + 新增 pagico3 v3 SQLite /
+    ├── kejian-import/            # 保留 solidtime 10 个导入器 + 新增 pagico3 v3 SQLite /
     │                           #   quiet.md 库 / SiYuan 数据库与笔记本导入器
-    ├── sjgl-ai/                # 统一 ToolRegistry（RBAC+org_id）、OpenAI-compatible LLM 客户端、
+    ├── kejian-ai/                # 统一 ToolRegistry（RBAC+org_id）、OpenAI-compatible LLM 客户端、
     │                           #   分层确认 PendingAction、MCP 协议层（stdio + Streamable HTTP）
-    ├── sjgl-server/            # axum 0.8 REST API(/api/v1/*) + /sync/* + /mcp + /events(SSE) +
+    ├── kejian-server/            # axum 0.8 REST API(/api/v1/*) + /sync/* + /mcp + /events(SSE) +
     │                           #   HTMX 离线内嵌两栏 WebUI（Accept 协商）
-    ├── sjgl-ui/                # CPUI 0.4.3 纯 CPU 原生桌面壳（两栏工作台 + 托盘/热键/通知/单实例 +
+    ├── kejian-ui/                # CPUI 0.4.3 纯 CPU 原生桌面壳（两栏工作台 + 托盘/热键/通知/单实例 +
     │                           #   本地 SQLite + 后台同步线程 + 离屏 PNG 测试）
-    └── sjgl-cli/               # CLI：serve / mcp-stdio / sync / import / export / sched / db-check
+    └── kejian-cli/               # CLI：serve / mcp-stdio / sync / import / export / sched / db-check
 ```
 
 ---
@@ -137,7 +137,7 @@ sjgl/
 
 ## 5. 关键子系统契约
 
-### 5.1 双向同步与冲突可视化（`sjgl-sync`）
+### 5.1 双向同步与冲突可视化（`kejian-sync`）
 - **端点**：
   - `POST /api/v1/sync/push`：接收 `{ device_id, organization_id, changes: [...] }`，按 RBAC 逐条校验权限：
     - 校验 `base_version` == 服务端当前 `sync_version`（无冲突直接应用并分配新 `sync_seq`）；
@@ -146,7 +146,7 @@ sjgl/
   - `GET /api/v1/sync/conflicts` / `POST /api/v1/sync/conflicts/{id}/resolve`：支持 `keep_local`、`keep_remote`、`merge`（传入字段选择或手工合并后的笔记正文）。
 - **实时性**：服务端每提交一条 `change_log`，通过 `tokio::sync::broadcast` 推到 `GET /events`（SSE），携带 `{ org_id, seq, entity_type, entity_id, op }`，驱动 HTMX WebUI 局部刷新 & 桌面端触发增量拉取。
 
-### 5.2 笔记引擎（`sjgl-notes` + `upstream/quiet-md`）
+### 5.2 笔记引擎（`kejian-notes` + `upstream/quiet-md`）
 - 在 `upstream/quiet-md` 通过最小 patch 为 `fdl_core` 添加/调整 feature，确保默认构建：
   - **零 `rusqlite` / `sqlite-wasm-rs` / `gix` / `keyring` / `ureq` / `tungstenite` / `ml-kem` / `pele-rs` 路径冲突**；
   - 保留 `model`、`markdown`、`docxml`、`diff`/`changes`、`search`、`spell`（拼音搜索）、`links`、`siyuan`（如依赖轻量）。
@@ -162,7 +162,7 @@ sjgl/
 - `update_note_line_from_entity(entity_type, entity_id)`：任务板/时间轴改完成态或停表回填耗时时，同步回写笔记行（`- [ ]`→`- [x]`、更新工时胶囊信息）。
 - **M3 测试门禁**：围栏代码块忽略、`#nolink` 跳过、重复保存幂等（不重复建任务/工时）、`- [x]`↔`done` 双向回写、`@time` 解析与项目继承、删行不误删 `time_entries`、多端同步不撞锚点。
 
-### 5.3 自动求解与排班（`sjgl-sched` + `utf8proj`）
+### 5.3 自动求解与排班（`kejian-sched` + `utf8proj`）
 - `Scheduler::preview(&ScheduleRequest) -> SchedulePreview`（纯函数，无副作用）：
   1. 将组织内活跃项目/任务、`task_dependencies`、`resource_calendars`、`member_leaves` 转为 `utf8proj_core::Project`；
   2. 调用 `utf8proj_solver::CpmSolver::with_leveling()` 计算 CPM、关键路径、时差、资源平衡与可解释诊断码；
@@ -171,22 +171,22 @@ sjgl/
 - `Scheduler::apply(&preview_id_or_changes)`：在事务内更新未锁定任务并写入 `change_log` + 审计。
 - 若发现 `utf8proj` crates.io 版本无法满足关键需求，立即拉入 `upstream/utf8proj`（`@ 92d96268159035cc2b53a34467dab6c64d1f0a98`）+ `patches/utf8proj/*.patch`。
 
-### 5.4 导入器（`sjgl-import`）
+### 5.4 导入器（`kejian-import`）
 - 保留 `solidtime/rust` 全部 10 个导入器（Solidtime ZIP、Toggl CSV/JSON ZIP、Clockify、Harvest、generic CSV 等）与导出 ZIP/CSV。
 - 新增 3 个导入器（全部支持 `--dry-run` / 预览报告 + 幂等 ID 映射防重复导入）：
   1. **`pagico3` v3 SQLite 导入器**：读取 `tasks`、`time_records`、`projects`、`project_edges`（映射到 `task_dependencies`），`project_id IS NULL` 保持收件箱语义。
   2. **`quiet.md` 库导入器**：读取 Quiet.md 目录库，利用 `fdl_core` 解析文档正文/标题/附件引用/历史并导入 `notes` + `note_revisions`。
   3. **`SiYuan` 导入器**：解析 SiYuan 笔记本导出包/工作空间 `.sy` JSON 与资源（利用 `fdl_core::siyuan` 模块，如缺失结构则补齐解析），保留目录层级、`((块引用))` 转换及文档属性。
 
-### 5.5 AI & MCP（`sjgl-ai`）
+### 5.5 AI & MCP（`kejian-ai`）
 - `ToolRegistry` 统一工具清单（每项标 `RiskLevel::Read | WriteLow | WriteHigh`、JSON Schema、RBAC 权限校验）：
   - 读工具：`list_orgs`, `list_projects`, `list_tasks`, `get_today_summary`, `list_time_entries`, `aggregate_time`, `search_notes`, `get_note`, `preview_schedule`, `list_sync_conflicts`。
   - 写工具（Low 默认可按白名单放开）：`start_timer`, `stop_timer`, `create_task`, `create_note`, `append_note`, `log_time_entry`。
   - 写工具（High 默认必须确认卡片）：`update_task`, `delete_task`, `update_note`, `apply_schedule`, `create_project`, `add_dependency`, `resolve_conflict`。
-- MCP 协议实现 JSON-RPC 2.0：`sjgl-cli mcp-stdio`（stdin/stdout）与 `POST /mcp`（Streamable HTTP，Bearer API Token）。
+- MCP 协议实现 JSON-RPC 2.0：`kejian-cli mcp-stdio`（stdin/stdout）与 `POST /mcp`（Streamable HTTP，Bearer API Token）。
 - OpenAI-compatible 客户端（`reqwest` 或 `ureq` rustls）：多轮 tool-calling 循环，自动拦截写操作生成 `ai_pending_actions` 卡片（用户勾选确认后统一执行并写入 `change_log` + 审计）。
 
-### 5.6 桌面端（`sjgl-ui`, CPUI 0.4.3）与 HTMX WebUI（`sjgl-server`）
+### 5.6 桌面端（`kejian-ui`, CPUI 0.4.3）与 HTMX WebUI（`kejian-server`）
 - **统一两栏架构（桌面与 Web 完全同构）**：
   - 顶栏：组织切换 · 主视图切换（`时间轴` / `任务与收件箱` / `项目排班` / `笔记` / `报表` / `AI 助手` / `同步与冲突` / `团队与设置`）· 全局快速录入框（支持 Short Syntax：`#tag +项目 30m @日期 !deadline`）· 运行中计时胶囊（`N ⏱`，支持 Stop-all）· 冲突/同步状态徽章。
   - 左主区 + 可折叠右栏上下文面板：
@@ -211,23 +211,23 @@ sjgl/
 - **M0：Workspace 骨架 + `upstream/` patch 零冲突验证**
   - 初始化 Cargo Workspace、拉取并精简 `upstream/quiet-md`（生成 `patches/quiet-md/*.patch` 与 `docs/UPSTREAM.md`）、确认 `utf8proj` 依赖可用（如不足则同样建 `upstream/utf8proj`）。
   - 门禁：`cargo check --workspace` 零错误；验证单个测试二进制同时链接 `sea-orm(sqlx-sqlite)` + `fdl_core` **无 `libsqlite3-sys` 符号冲突**。
-- **M1：`sjgl-core` 迁移 + 扩展 Schema + 并行计时/策略**
-  - 从 `solidtime/rust` 迁移核心模块（删除 `inertia.rs`/`ziggy_routes.json`），拆出 `SjglBackend` 门面，完成 M0003+ 扩展迁移（同步列/tasks/task_dependencies/calendars/fixed_events/notes/change_log/sync_conflicts/ai_*/settings，**含 D13：`notes.auto_extract_tasks` 列与 `note_entity_refs` 表**），实现组织级并行计时开关 + 双口径聚合（累计 vs 去重墙钟）+ Short Syntax 解析器。
+- **M1：`kejian-core` 迁移 + 扩展 Schema + 并行计时/策略**
+  - 从 `solidtime/rust` 迁移核心模块（删除 `inertia.rs`/`ziggy_routes.json`），拆出 `KejianBackend` 门面，完成 M0003+ 扩展迁移（同步列/tasks/task_dependencies/calendars/fixed_events/notes/change_log/sync_conflicts/ai_*/settings，**含 D13：`notes.auto_extract_tasks` 列与 `note_entity_refs` 表**），实现组织级并行计时开关 + 双口径聚合（累计 vs 去重墙钟）+ Short Syntax 解析器。
   - 门禁：原有 `solidtime` 核心测试全部迁入并绿灯 + 新增并行计时/重叠策略/双口径聚合/DAG 环检测/Short Syntax 单测。
-- **M2：`sjgl-sync` 双向增量同步 + 3-way 合并 + 冲突可视化内核**
+- **M2：`kejian-sync` 双向增量同步 + 3-way 合并 + 冲突可视化内核**
   - 实现 `change_log`、push/pull、RBAC 写入校验、tombstone、3-way 字段级合并、`sync_conflicts` 生成与裁决（`keep_local`/`keep_remote`/`merge`）、SSE 事件广播通道。
   - 门禁：双内存/临时 SQLite 实例回环集成测试（离线互改不同字段自动合并；同字段双改生成冲突不丢数据；笔记正文冲突 diff 裁决；删除墓碑传播；RBAC 越权拒绝；断续分页拉取 `sync_seq`）。
-- **M3：`sjgl-notes` + `sjgl-sched` + `sjgl-import`**
-  - `sjgl-notes` 封装 patched `fdl_core`（CRUD/修订/diff/拼音搜索/双向链接/sanitize HTML/`.md` 导入导出）+ **D13：`parse_note_directives`/`sync_note_directives`/`update_note_line_from_entity` 与全套测试门禁**。
-  - `sjgl-sched` 封装 `utf8proj` + `SlotPacker`（锁定块保护、预览 diff、应用、`.proj` 导出）。
-  - `sjgl-import` 迁入 10 个 `solidtime` 导入器 + 新增 `pagico3` v3、`quiet.md`、`SiYuan` 导入器（带 dry-run 与幂等去重）。
+- **M3：`kejian-notes` + `kejian-sched` + `kejian-import`**
+  - `kejian-notes` 封装 patched `fdl_core`（CRUD/修订/diff/拼音搜索/双向链接/sanitize HTML/`.md` 导入导出）+ **D13：`parse_note_directives`/`sync_note_directives`/`update_note_line_from_entity` 与全套测试门禁**。
+  - `kejian-sched` 封装 `utf8proj` + `SlotPacker`（锁定块保护、预览 diff、应用、`.proj` 导出）。
+  - `kejian-import` 迁入 10 个 `solidtime` 导入器 + 新增 `pagico3` v3、`quiet.md`、`SiYuan` 导入器（带 dry-run 与幂等去重）。
   - 门禁：各 crate 单测与端到端样本导入/往返测试全绿（测试自造临时样本文件）。
-- **M4：`sjgl-ai` + MCP（`stdio` + `Streamable HTTP`）**
+- **M4：`kejian-ai` + MCP（`stdio` + `Streamable HTTP`）**
   - `ToolRegistry`（RBAC + 风险分层）、OpenAI-compatible 客户端（支持 mock HTTP 服务测试）、`ai_pending_actions` 确认/拒绝/白名单直写、MCP JSON-RPC 2.0 `stdio` 与 HTTP 处理器。
   - 门禁：mock LLM 端到端 tool-calling 确认流测试 + MCP 协议契约测试（工具枚举/读调用/写拦截/RBAC 拒绝）。
-- **M5：`sjgl-server` REST + Sync + MCP + SSE + 离线 HTMX 两栏 WebUI**
+- **M5：`kejian-server` REST + Sync + MCP + SSE + 离线 HTMX 两栏 WebUI**
   - 完整 Axum 路由、vendored `htmx.min.js` + `include_str!` 模板/CSS/轻量 JS、`Accept` 内容协商、SSE 实时刷新、全量两栏视图（含冲突可视化裁决、AI 预览卡片、甘特/时间轴/笔记双栏、团队管理、导入导出；**D13：笔记预览区渲染任务行 `▶`/`✓` 与 `@time` 工时胶囊（隐藏锚点）、笔记级自动提取开关、一键「为当前笔记开表」**）。
   - 门禁：API/HTMX/SSE/Accept 协商/XSS 转义/BodyLimit 集成测试全绿；确认零外部 CDN URL。
-- **M6：`sjgl-ui` CPUI 0.4.3 两栏桌面壳 + `sjgl-cli` + 全面验收**
-  - 完成 CPUI 桌面壳（全部 8 大视图两栏化 + 明/暗主题 + `UiBus` + 托盘/close-to-tray/热键/单实例/通知 + 后台同步循环）、`sjgl-cli` 子命令、`cargo test --workspace` 全绿、离屏 PNG 导出（1280×800 全部主视图明/暗 + 关键弹窗）并核验 `ldd` 零 `webkit`/`gtk`/`soup`。
+- **M6：`kejian-ui` CPUI 0.4.3 两栏桌面壳 + `kejian-cli` + 全面验收**
+  - 完成 CPUI 桌面壳（全部 8 大视图两栏化 + 明/暗主题 + `UiBus` + 托盘/close-to-tray/热键/单实例/通知 + 后台同步循环）、`kejian-cli` 子命令、`cargo test --workspace` 全绿、离屏 PNG 导出（1280×800 全部主视图明/暗 + 关键弹窗）并核验 `ldd` 零 `webkit`/`gtk`/`soup`。
   - 门禁：全 workspace 零错误零新增警告构建 + 全测试二次复跑无抖动 + `ldd` 审计报告 + 离屏 PNG 产物清单。

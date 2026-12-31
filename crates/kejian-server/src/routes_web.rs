@@ -1,13 +1,14 @@
 //! 离线 HTMX 两栏 WebUI 路由与表单动作处理（`GET /` 内容协商 + `/web/*`）。
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use axum::body::Bytes;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use axum::Router;
+use axum::{Json, Router};
 use chrono::{NaiveDate, NaiveTime, Offset, TimeZone, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::Deserialize;
@@ -74,6 +75,10 @@ pub fn router() -> Router<ServerState> {
         .route("/web/leaves", post(web_leave_create))
         .route("/web/schedule/apply", post(web_schedule_apply))
         .route("/web/notes", get(web_tab_notes).post(web_note_create))
+        .route(
+            "/web/notes/render-rich",
+            post(web_note_render_rich).layer(DefaultBodyLimit::max(192 * 1024)),
+        )
         .route("/web/notes/{id}/save", post(web_note_save))
         .route("/web/notes/{id}/delete", post(web_note_delete))
         .route("/web/notes/{id}/auto-extract", post(web_note_auto_extract))
@@ -106,17 +111,41 @@ pub fn router() -> Router<ServerState> {
         .layer(axum::middleware::from_fn(crate::auth_mw::csrf_same_origin_guard))
 }
 
+fn render_semaphore() -> Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| {
+        let permits = std::thread::available_parallelism()
+            .map(|n| (n.get() * 2).clamp(4, 16))
+            .unwrap_or(8);
+        Arc::new(tokio::sync::Semaphore::new(permits))
+    })
+    .clone()
+}
+
+fn header_prefers_dark(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|cookie| {
+            cookie
+                .split(';')
+                .any(|kv| matches!(kv.trim(), "kejian_theme=dark" | "theme=dark"))
+        })
+}
+
 /// 静态路径 GET /web/tasks 复用 `web_tab`（避免仅注册 POST 遮蔽 `/web/{tab}` 返回 405）。
 async fn web_tab_tasks(
     State(state): State<ServerState>,
     OptionalAuthUser(opt_auth): OptionalAuthUser,
     Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
     web_tab(
         State(state),
         OptionalAuthUser(opt_auth),
         Path("tasks".to_string()),
         Query(q),
+        headers,
     )
     .await
 }
@@ -126,12 +155,14 @@ async fn web_tab_notes(
     State(state): State<ServerState>,
     OptionalAuthUser(opt_auth): OptionalAuthUser,
     Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
     web_tab(
         State(state),
         OptionalAuthUser(opt_auth),
         Path("notes".to_string()),
         Query(q),
+        headers,
     )
     .await
 }
@@ -175,9 +206,14 @@ async fn web_tab(
     OptionalAuthUser(opt_auth): OptionalAuthUser,
     Path(tab_slug): Path<String>,
     Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
+    let dark = header_prefers_dark(&headers);
     match opt_auth {
-        Some(auth) => render_tab_response(&state, &auth, ViewTab::parse(&tab_slug), &q, None).await,
+        Some(auth) => {
+            render_tab_response_themed(&state, &auth, ViewTab::parse(&tab_slug), &q, None, dark)
+                .await
+        }
         None => views::render_auth_page(None).into_response(),
     }
 }
@@ -220,6 +256,17 @@ async fn render_tab_response(
     q: &HashMap<String, String>,
     override_flash: Option<(String, String)>,
 ) -> Response {
+    render_tab_response_themed(state, auth, tab, q, override_flash, false).await
+}
+
+async fn render_tab_response_themed(
+    state: &ServerState,
+    auth: &AuthUser,
+    tab: ViewTab,
+    q: &HashMap<String, String>,
+    override_flash: Option<(String, String)>,
+    dark: bool,
+) -> Response {
     let flash = override_flash.or_else(|| {
         q.get("msg").map(|m| {
             let var = q.get("v").cloned().unwrap_or_else(|| "info".into());
@@ -230,10 +277,11 @@ async fn render_tab_response(
         Ok(c) => c,
         Err(err) => return err.into_response(),
     };
-    let (main_html, aside_html) = match render_tab_inner(state, &ctx, q, None, None).await {
-        Ok(pair) => pair,
-        Err(err) => return err.into_response(),
-    };
+    let (main_html, aside_html) =
+        match render_tab_inner_themed(state, &ctx, q, None, None, dark).await {
+            Ok(pair) => pair,
+            Err(err) => return err.into_response(),
+        };
     if q.get("partial").is_some_and(|v| v == "1") {
         views::render_shell_grid_fragment(&main_html, &aside_html).into_response()
     } else {
@@ -247,6 +295,17 @@ async fn render_tab_inner(
     q: &HashMap<String, String>,
     issued_token_once: Option<String>,
     twofa_setup_secret: Option<String>,
+) -> ApiResult<(crate::html::Html, crate::html::Html)> {
+    render_tab_inner_themed(state, ctx, q, issued_token_once, twofa_setup_secret, false).await
+}
+
+async fn render_tab_inner_themed(
+    state: &ServerState,
+    ctx: &ShellCtx,
+    q: &HashMap<String, String>,
+    issued_token_once: Option<String>,
+    twofa_setup_secret: Option<String>,
+    dark: bool,
 ) -> ApiResult<(crate::html::Html, crate::html::Html)> {
     let repos = Repositories { db: &state.db };
     let org_id = ctx.org_id();
@@ -463,6 +522,47 @@ async fn render_tab_inner(
                 } else {
                     (Vec::new(), Vec::new(), HashMap::new(), Vec::new(), None)
                 };
+            let precomputed_preview = if let Some(ref sel) = selected {
+                let body = sel.body.clone();
+                let title = sel.title.clone();
+                let fmt = sel.format_enum();
+                let sem = render_semaphore();
+                if let Ok(Ok(_permit)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), sem.acquire_owned())
+                        .await
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let is_docxml = fmt == kejian_core::NoteFormat::Docxml
+                            || kejian_notes::engine::looks_like_docxml(&body);
+                        if is_docxml {
+                            let sess = kejian_notes::RichEditorSession::from_note_body(
+                                &body, &title, fmt,
+                            );
+                            crate::html::TrustedHtml::from_escaped_builder(
+                                kejian_notes::sanitize::document_to_safe_html_themed(
+                                    sess.doc(),
+                                    dark,
+                                ),
+                            )
+                        } else {
+                            let md_view = kejian_notes::engine::doc_to_markdown(&body, &title, fmt);
+                            let cleaned =
+                                views::notes::strip_d13_anchors_for_preview(&md_view);
+                            crate::html::TrustedHtml::from_escaped_builder(
+                                kejian_notes::sanitize::render_markdown_safe_themed(
+                                    &cleaned, &title, dark,
+                                ),
+                            )
+                        }
+                    })
+                    .await
+                    .ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             Ok(views::notes::render(
                 ctx,
                 &views::notes::NotesData {
@@ -475,6 +575,7 @@ async fn render_tab_inner(
                     linked_tasks,
                     revisions,
                     revision_diff,
+                    precomputed_preview,
                 },
             ))
         }
@@ -1370,6 +1471,101 @@ async fn web_note_save(
     )
     .await?;
     Ok(Redirect::to(&format!("/web/notes?selected={id}")))
+}
+
+#[derive(Deserialize)]
+struct RenderRichReq {
+    kind: String,
+    #[serde(default)]
+    lang: String,
+    source: String,
+    #[serde(default)]
+    display: bool,
+    #[serde(default)]
+    dark: bool,
+}
+
+#[derive(serde::Serialize)]
+struct RenderRichResp {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(default)]
+    prefer_light_paper: bool,
+}
+
+/// 已登录鉴权的离线图表/五线谱/公式 SVG 渲染端点（限并发 + `spawn_blocking` + 仅返回白名单 `data:image/svg+xml;base64,...`）。
+async fn web_note_render_rich(
+    _auth: AuthUser,
+    Json(req): Json<RenderRichReq>,
+) -> Json<RenderRichResp> {
+    let sem = render_semaphore();
+    let permit = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        sem.acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            return Json(RenderRichResp {
+                ok: false,
+                data_uri: None,
+                error: Some("渲染队列繁忙，请稍后重试".to_string()),
+                prefer_light_paper: false,
+            });
+        }
+    };
+
+    let task = tokio::task::spawn_blocking(move || {
+        let _keep = permit;
+        let rendered: Result<(String, bool), String> = if req.kind == "math" {
+            let pt = if req.display { 16.0 } else { 14.0 };
+            kejian_notes::math_render::render_latex_svg(&req.source, req.display, pt, [24, 24, 27])
+                .map(|m| (m.svg, false))
+        } else if let Some(dk) = kejian_notes::diagram_render::detect_diagram_kind(&req.lang) {
+            kejian_notes::diagram_render::render_diagram_svg(dk, &req.source, req.dark, 780.0)
+                .map(|d| (d.svg, d.prefer_light_paper))
+        } else {
+            Err("不支持的渲染类型".to_string())
+        };
+        match rendered {
+            Ok((svg, prefer_light_paper)) => {
+                match kejian_notes::sanitize::svg_to_safe_data_uri(&svg) {
+                    Some(uri) => RenderRichResp {
+                        ok: true,
+                        data_uri: Some(uri),
+                        error: None,
+                        prefer_light_paper,
+                    },
+                    None => RenderRichResp {
+                        ok: false,
+                        data_uri: None,
+                        error: Some("SVG 未通过安全校验".to_string()),
+                        prefer_light_paper: false,
+                    },
+                }
+            }
+            Err(err) => RenderRichResp {
+                ok: false,
+                data_uri: None,
+                error: Some(err),
+                prefer_light_paper: false,
+            },
+        }
+    });
+
+    match task.await {
+        Ok(resp) => Json(resp),
+        Err(_) => Json(RenderRichResp {
+            ok: false,
+            data_uri: None,
+            error: Some("后台渲染任务异常退出".to_string()),
+            prefer_light_paper: false,
+        }),
+    }
 }
 
 async fn web_note_delete(

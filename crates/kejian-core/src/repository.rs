@@ -961,7 +961,7 @@ impl Repositories<'_> {
 
     /// 任务列表。`project_id`：`Some(pid)` 指定项目；`inbox=true` 只看收件箱
     ///（`project_id IS NULL`）；两者都空 = 全部。`done`：`"true"|"false"|"all"`
-    ///（对 sjgl 的 `status` 映射：done ⟺ status=done 或 done_at 非空）。
+    ///（对 kejian 的 `status` 映射：done ⟺ status=done 或 done_at 非空）。
     #[allow(clippy::too_many_arguments)]
     pub async fn task_list_page(
         &self,
@@ -1528,6 +1528,16 @@ impl Repositories<'_> {
     }
 }
 
+/// 生成个人默认工作空间名称（不再拼接 `'s Organization`）。
+pub fn default_personal_org_name(user_name: &str) -> String {
+    let first = user_name.split(' ').next().unwrap_or("").trim();
+    if first.is_empty() {
+        "个人空间".into()
+    } else {
+        first.to_string()
+    }
+}
+
 /// Localization defaults（config('app.localization')）。
 #[derive(Clone, Debug)]
 pub struct LocalizationDefaults {
@@ -1539,17 +1549,32 @@ pub struct LocalizationDefaults {
     pub time_format: String,
 }
 
-impl Default for LocalizationDefaults {
-    fn default() -> Self {
-        // config/app.php 默认值。
+impl LocalizationDefaults {
+    pub fn for_locale(locale: &str) -> Self {
+        Self::with_currency(crate::permissions::currency_for_locale(locale))
+    }
+
+    pub fn with_currency(currency: &str) -> Self {
+        let code = currency.trim().to_ascii_uppercase();
+        let currency = if code.is_empty() {
+            "CNY".into()
+        } else {
+            code
+        };
         LocalizationDefaults {
-            currency: "EUR".into(),
+            currency,
             number_format: "point-comma".into(),
-            currency_format: "iso-code-after-with-space".into(),
+            currency_format: "symbol-before".into(),
             date_format: "hyphen-separated-yyyy-mm-dd".into(),
             interval_format: "hours-minutes".into(),
             time_format: "24-hours".into(),
         }
+    }
+}
+
+impl Default for LocalizationDefaults {
+    fn default() -> Self {
+        Self::with_currency(crate::permissions::default_currency_for_env_locale())
     }
 }
 
@@ -1803,10 +1828,7 @@ impl Repositories<'_> {
         if count > 0 {
             return Ok(());
         }
-        let name = format!(
-            "{}'s Organization",
-            user.name.split(' ').next().unwrap_or("")
-        );
+        let name = default_personal_org_name(&user.name);
         let defaults = LocalizationDefaults::default();
         let org = self
             .create_organization(&name, user, true, None, &defaults)
@@ -2239,7 +2261,7 @@ impl Repositories<'_> {
             .count(self.db)
             .await?;
         if memberships == 0 {
-            let name = format!("{}'s Organization", name.split(' ').next().unwrap_or(""));
+            let name = default_personal_org_name(&name);
             let defaults = LocalizationDefaults::default();
             let org = self
                 .create_organization(&name, &user, true, None, &defaults)

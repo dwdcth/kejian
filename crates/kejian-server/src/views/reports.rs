@@ -31,12 +31,12 @@ pub struct ReportsData {
     pub currency_symbol: String,
 }
 
-pub fn render(ctx: &ShellCtx, data: &ReportsData) -> (Html, Html) {
+pub fn render(_ctx: &ShellCtx, data: &ReportsData) -> (Html, Html) {
     let mut group_opts = String::new();
     let mut sub_opts = select_option("", "无二级分组", data.sub_group.is_empty()).0;
     for (k, lbl) in GROUP_KEYS {
-        group_opts.push_str(&select_option(k, &format!("{lbl} ({k})"), data.group == k).0);
-        sub_opts.push_str(&select_option(k, &format!("{lbl} ({k})"), data.sub_group == k).0);
+        group_opts.push_str(&select_option(k, lbl, data.group == k).0);
+        sub_opts.push_str(&select_option(k, lbl, data.sub_group == k).0);
     }
 
     let filter_form = format!(
@@ -91,15 +91,10 @@ pub fn render(ctx: &ShellCtx, data: &ReportsData) -> (Html, Html) {
     }
     let table = data_table(&["分组键", "任务累计", "去重墙钟", "金额"], &rows);
 
-    let export_links = Html(format!(
-        "<div class=\"inline-form\"><a class=\"btn btn-sm\" href=\"/api/v1/export/detailed.csv?organization_id={org}\">导出 CSV</a><a class=\"btn btn-sm\" href=\"/api/v1/export/solidtime.zip?organization_id={org}\">导出 Solidtime ZIP</a></div>",
-        org = esc(&ctx.org_id().to_string()),
-    ));
-
     let main_html = card(
         "工时双口径聚合报表",
         Some("支持全部 12 种分组键与累计/墙钟并行口径"),
-        Some(&export_links),
+        None,
         &Html(format!("{filter_form}{kpis}{}", table.0)),
     );
 

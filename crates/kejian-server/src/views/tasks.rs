@@ -75,7 +75,7 @@ pub fn render(_ctx: &ShellCtx, data: &TasksData) -> (Html, Html) {
     main_blocks.push_str(
         &card(
             "收件箱（未归属项目）",
-            Some("project_id IS NULL，随时收集后归档到具体项目"),
+            Some("尚未归属项目，随时收集后归档到具体项目"),
             Some(&badge(&format!("{}", data.tasks.iter().filter(|t| t.is_inbox()).count()), "accent")),
             &inbox_add,
         )

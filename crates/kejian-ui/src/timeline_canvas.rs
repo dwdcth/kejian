@@ -32,11 +32,21 @@ const RIGHT_PAD: f32 = 10.0;
 const BOTTOM_PAD: f32 = 12.0;
 const TOP_PAD_DAY: f32 = 14.0;
 const TOP_PAD_WEEK: f32 = 34.0;
-const EDGE_HIT_PX: f32 = 7.0;
+const EDGE_HIT_PX: f32 = 10.0;
 const MIN_VIEW_SPAN_MIN: f32 = 120.0;
 const MAX_VIEW_SPAN_MIN: f32 = 1440.0;
 const MIN_BLOCK_MIN: i32 = 5;
 const MAGNET_RADIUS_PX: f32 = 8.0;
+
+/// 根据画布宽度返回日视图 `(轨道宽度, 斜角连接颈宽度)`，渲染与命中测试共享同一来源。
+#[inline]
+fn day_rail_metrics(w: f32) -> (f32, f32) {
+    if w < 380.0 {
+        (24.0, 14.0)
+    } else {
+        (RAIL_W, NECK_W)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeEdge {
@@ -81,6 +91,8 @@ enum TimelineDrag {
         col: usize,
         date: NaiveDate,
         anchor_min: i32,
+        start_ptr: (f32, f32),
+        active: bool,
         cur_start: i32,
         cur_end: i32,
         snap_line: Option<i32>,
@@ -176,7 +188,8 @@ pub struct TimelineCanvasState {
     drag: Option<TimelineDrag>,
     pointer_down: bool,
     pub consumed_wheel: bool,
-    ctx_target: Option<TimelineContextTarget>,
+    pub ctx_target: Option<TimelineContextTarget>,
+    pub drop_preview: Option<(usize, i32, i32, String)>,
     last_rect_size: (f32, f32),
     color_prefs: TimelineColorPrefs,
     color_prefs_rev: u64,
@@ -197,6 +210,7 @@ impl Default for TimelineCanvasState {
             pointer_down: false,
             consumed_wheel: false,
             ctx_target: None,
+            drop_preview: None,
             last_rect_size: (720.0, 520.0),
             color_prefs: TimelineColorPrefs::default(),
             color_prefs_rev: 0,
@@ -243,6 +257,7 @@ impl TimelineCanvasState {
     /// 关窗退居托盘时释放渲染快照与瞬态交互状态，保留视口缩放位置、标签筛选与配色偏好。
     pub fn release_render_caches(&mut self) {
         self.render_snap = TimelineRenderSnapshot::default();
+        self.drop_preview = None;
         self.drag = None;
         self.pointer_down = false;
         self.hovered_block_id = None;
@@ -306,6 +321,29 @@ impl TimelineCanvasState {
         let delta_min = (dy / plot_h) * self.view_span_min;
         self.view_start_min =
             (self.view_start_min + delta_min).clamp(0.0, MAX_VIEW_SPAN_MIN - self.view_span_min);
+    }
+
+    /// 将归一化坐标 `(rx, ry)` 映射为目标列下标、日期与 15 分钟对齐的起始分钟数。
+    pub fn drop_slot_from_relative(
+        &self,
+        w: f32,
+        h: f32,
+        visible_dates: &[NaiveDate],
+        rx: f32,
+        ry: f32,
+    ) -> Option<(usize, NaiveDate, i32)> {
+        if visible_dates.is_empty() || w <= 1.0 || h <= 1.0 {
+            return None;
+        }
+        let is_week = visible_dates.len() > 1;
+        let plot = self.plot_rect(w, h, is_week);
+        let px = (rx.clamp(0.0, 1.0)) * w;
+        let py = (ry.clamp(0.0, 1.0)) * h;
+        let col = self.x_to_col(px, plot, visible_dates.len());
+        let date = visible_dates.get(col).copied()?;
+        let raw_m = self.y_to_min(py, plot);
+        let (snapped, _) = snap_minute(raw_m, 15, &[], 0.0);
+        Some((col, date, snapped.clamp(0, 1425)))
     }
 
     /// 返回当前可见绘图区矩形（画布局部坐标）。
@@ -390,6 +428,7 @@ impl TimelineCanvasState {
             match d {
                 TimelineDrag::Create {
                     col,
+                    active,
                     cur_start,
                     cur_end,
                     snap_line,
@@ -397,6 +436,7 @@ impl TimelineCanvasState {
                 } => {
                     1u8.hash(&mut h);
                     col.hash(&mut h);
+                    active.hash(&mut h);
                     cur_start.hash(&mut h);
                     cur_end.hash(&mut h);
                     snap_line.hash(&mut h);
@@ -432,6 +472,13 @@ impl TimelineCanvasState {
                     snap_line.hash(&mut h);
                 }
             }
+        }
+        if let Some((col, sm, em, ref title)) = self.drop_preview {
+            9u8.hash(&mut h);
+            col.hash(&mut h);
+            sm.hash(&mut h);
+            em.hash(&mut h);
+            title.hash(&mut h);
         }
         h.finish()
     }
@@ -507,7 +554,7 @@ impl TimelineCanvasState {
             }
             if hit.kind == BlockKind::Actual {
                 let target_r = if in_rail { hit.rail_rect } else { hit.card_rect };
-                let edge_h = EDGE_HIT_PX.min(target_r.h * 0.34);
+                let edge_h = EDGE_HIT_PX.min(target_r.h * 0.35);
                 if py - target_r.y <= edge_h {
                     return Some((hit.clone(), Some(ResizeEdge::Start)));
                 }
@@ -542,7 +589,8 @@ impl TimelineCanvasState {
                 return;
             };
             let rail_x = plot.x;
-            let card_x = rail_x + RAIL_W + NECK_W;
+            let (rail_w, neck_w) = day_rail_metrics(w);
+            let card_x = rail_x + rail_w + neck_w;
             let card_w = (w - card_x - RIGHT_PAD).max(120.0);
 
             let mut day_blocks: Vec<&TimelineBlock> = blocks
@@ -597,7 +645,7 @@ impl TimelineCanvasState {
                     .min_to_y(b.end_min as f32, plot)
                     .clamp(y0 + 6.0, (plot.y + plot.h).max(y0 + 6.0));
                 let lane_cnt = b.lane_count.max(1) as f32;
-                let inner_rail_w = (RAIL_W - 6.0).max(8.0);
+                let inner_rail_w = (rail_w - 6.0).max(8.0);
                 let lw = inner_rail_w / lane_cnt;
                 let rx = rail_x + 3.0 + b.lane as f32 * lw;
                 let rw = (lw - if lane_cnt > 1.5 { 1.5 } else { 0.0 }).max(5.0);
@@ -688,6 +736,7 @@ impl TimelineCanvasState {
         let drag_ghost = self.drag.as_ref().and_then(|d| match d {
             TimelineDrag::Create {
                 col,
+                active: true,
                 cur_start,
                 cur_end,
                 snap_line,
@@ -706,6 +755,7 @@ impl TimelineCanvasState {
                 snap_line: *snap_line,
                 is_create: true,
             }),
+            TimelineDrag::Create { active: false, .. } => None,
             TimelineDrag::Resize {
                 col,
                 cur_start,
@@ -950,6 +1000,8 @@ impl TimelineCanvasState {
                             col,
                             date,
                             anchor_min: anchor,
+                            start_ptr: (px, py),
+                            active: false,
                             cur_start: anchor,
                             cur_end: (anchor + step).min(1440),
                             snap_line,
@@ -964,22 +1016,31 @@ impl TimelineCanvasState {
                     TimelineDrag::Create {
                         date,
                         anchor_min,
+                        start_ptr,
+                        active,
                         cur_start,
                         cur_end,
                         snap_line,
                         ..
                     } => {
-                        let targets =
-                            Self::collect_magnet_targets(blocks, *date, None, today, now_min);
-                        let (snapped, sl) = snap_minute(raw_min, step, &targets, mag_r);
-                        if snapped >= *anchor_min {
-                            *cur_start = *anchor_min;
-                            *cur_end = snapped.max((*anchor_min + MIN_BLOCK_MIN).min(1440));
-                        } else {
-                            *cur_start = snapped.min((*anchor_min - MIN_BLOCK_MIN).max(0));
-                            *cur_end = *anchor_min;
+                        if !*active
+                            && ((px - start_ptr.0).abs() > 4.0 || (py - start_ptr.1).abs() > 4.0)
+                        {
+                            *active = true;
                         }
-                        *snap_line = sl;
+                        if *active {
+                            let targets =
+                                Self::collect_magnet_targets(blocks, *date, None, today, now_min);
+                            let (snapped, sl) = snap_minute(raw_min, step, &targets, mag_r);
+                            if snapped >= *anchor_min {
+                                *cur_start = *anchor_min;
+                                *cur_end = snapped.max((*anchor_min + MIN_BLOCK_MIN).min(1440));
+                            } else {
+                                *cur_start = snapped.min((*anchor_min - MIN_BLOCK_MIN).max(0));
+                                *cur_end = *anchor_min;
+                            }
+                            *snap_line = sl;
+                        }
                     }
                     TimelineDrag::Resize {
                         block_id,
@@ -1084,11 +1145,12 @@ impl TimelineCanvasState {
                 match drag {
                     TimelineDrag::Create {
                         date,
+                        active,
                         cur_start,
                         cur_end,
                         ..
                     } => {
-                        if cur_end - cur_start >= MIN_BLOCK_MIN {
+                        if active && cur_end - cur_start >= MIN_BLOCK_MIN {
                             actions.push(TimelineCanvasAction::OpenCreateDialog {
                                 date,
                                 start_min: cur_start,
@@ -1218,12 +1280,13 @@ impl TimelineCanvasState {
         let snap = &self.render_snap;
         let ox = rect.x;
         let oy = rect.y;
+        let (rail_w, neck_w) = day_rail_metrics(rect.w);
         let rail_x = ox + plot.x;
-        let rail_right = rail_x + RAIL_W;
-        let card_x = rail_right + NECK_W;
-        let rail_capsule = Rect::new(rail_x, oy + plot.y, RAIL_W, plot.h);
+        let rail_right = rail_x + rail_w;
+        let card_x = rail_right + neck_w;
+        let rail_capsule = Rect::new(rail_x, oy + plot.y, rail_w, plot.h);
 
-        // 1. 竖直时间轨道底槽（融合 sjgl 明暗主题）
+        // 1. 竖直时间轨道底槽（融合 kejian 明暗主题）
         frame.rounded(
             rail_capsule,
             7.0,
@@ -1250,7 +1313,7 @@ impl TimelineCanvasState {
                 let is_major = tick % 60 == 0;
                 // 轨道内部刻度
                 frame.rect(
-                    Rect::new(rail_x + 1.0, y, RAIL_W - 2.0, 1.0),
+                    Rect::new(rail_x + 1.0, y, rail_w - 2.0, 1.0),
                     theme.border.alpha(if is_major {
                         if dark { 0.75 } else { 0.9 }
                     } else {
@@ -1260,7 +1323,7 @@ impl TimelineCanvasState {
                 // 画布背景极淡辅助横线
                 if is_major {
                     frame.rect(
-                        Rect::new(rail_right, y, (plot.w - RAIL_W).max(0.0), 1.0),
+                        Rect::new(rail_right, y, (plot.w - rail_w).max(0.0), 1.0),
                         theme.border.alpha(if dark { 0.2 } else { 0.28 }),
                     );
                 }
@@ -1592,7 +1655,7 @@ impl TimelineCanvasState {
                 let gh = (gy1 - gy0).max(12.0);
                 let gc = Color::hex(ghost.color);
 
-                let g_rail = Rect::new(rail_x + 3.0, gy0, RAIL_W - 6.0, gh);
+                let g_rail = Rect::new(rail_x + 3.0, gy0, (rail_w - 6.0).max(8.0), gh);
                 frame.rounded(g_rail, 3.5, gc.alpha(if ghost.is_create { 0.45 } else { 0.55 }));
                 frame.stroke_rounded(g_rail, 3.5, StrokeStyle::new(1.5), gc, plot_abs);
 
@@ -1626,8 +1689,35 @@ impl TimelineCanvasState {
 
                 if let Some(sl) = ghost.snap_line {
                     let sy = oy + self.min_to_y(sl as f32, plot);
-                    frame.rect(Rect::new(rail_x - 2.0, sy - 0.75, RAIL_W + NECK_W + 40.0, 1.5), theme.warning);
+                    frame.rect(Rect::new(rail_x - 2.0, sy - 0.75, rail_w + neck_w + 40.0, 1.5), theme.warning);
                 }
+            }
+
+            // 7. 外部任务拖入悬停预览幽灵块
+            if let Some((_, sm, em, ref title)) = self.drop_preview {
+                let gy0 = oy + self.min_to_y(sm as f32, plot);
+                let gy1 = oy + self.min_to_y(em as f32, plot);
+                let gh = (gy1 - gy0).max(24.0);
+                let gc = theme.accent;
+                let g_card = Rect::new(
+                    card_x,
+                    gy0,
+                    (rect.x + rect.w - card_x - RIGHT_PAD).max(80.0),
+                    gh,
+                );
+                frame.rounded(g_card, 7.0, gc.alpha(if dark { 0.26 } else { 0.14 }));
+                frame.stroke_rounded(g_card, 7.0, StrokeStyle::new(1.8), gc, plot_abs);
+                let label = format!("{}–{} {}", format_hhmm(sm), format_hhmm(em), title);
+                let lf = Font::ui(11.0).bold();
+                let lm = frame.metrics(lf);
+                frame.text_line(
+                    lf,
+                    (g_card.x + 10.0, g_card.y + (g_card.h - lm.ascent - lm.descent) * 0.5 + lm.ascent),
+                    &label,
+                    TextDirection::Ltr,
+                    if dark { Color::hex(0xFFFFFF) } else { gc },
+                    g_card,
+                );
             }
         });
 
@@ -1917,6 +2007,31 @@ impl TimelineCanvasState {
                     frame.rect(Rect::new(cx, sy - 0.75, col_w, 1.5), theme.warning);
                 }
             }
+
+            if let Some((dcol, sm, em, ref title)) = self.drop_preview
+                && dcol < snap.visible_dates.len()
+            {
+                let cx = ox + plot.x + dcol as f32 * col_w;
+                let gy0 = oy + self.min_to_y(sm as f32, plot);
+                let gy1 = oy + self.min_to_y(em as f32, plot);
+                let gr = Rect::new(cx + 3.0, gy0, (col_w - 6.0).max(20.0), (gy1 - gy0).max(22.0));
+                let gc = theme.accent;
+                frame.rounded(gr, 6.0, gc.alpha(if dark { 0.28 } else { 0.16 }));
+                frame.stroke_rounded(gr, 6.0, StrokeStyle::new(1.8), gc, plot_abs);
+                let label = format!("{}–{} {}", format_hhmm(sm), format_hhmm(em), title);
+                let lf = Font::ui(10.5).bold();
+                let lm = frame.metrics(lf);
+                frame.within(gr, |frame| {
+                    frame.text_line(
+                        lf,
+                        (gr.x + 7.0, gr.y + 4.0 + lm.ascent),
+                        &label,
+                        TextDirection::Ltr,
+                        if dark { Color::hex(0xFFFFFF) } else { gc },
+                        gr,
+                    );
+                });
+            }
         });
     }
 }
@@ -2193,4 +2308,40 @@ pub fn parse_duration_input(s: &str) -> Option<i32> {
     }
     let mins: i32 = t.parse().ok()?;
     (1..=1440).contains(&mins).then_some(mins)
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    #[test]
+    fn day_rail_metrics_shrinks_on_narrow_panes() {
+        assert_eq!(day_rail_metrics(340.0), (24.0, 14.0));
+        assert_eq!(day_rail_metrics(520.0), (RAIL_W, NECK_W));
+    }
+
+    #[test]
+    fn drop_slot_from_relative_maps_single_and_dual_day_columns() {
+        let state = TimelineCanvasState::default();
+        let d0 = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+
+        let (col0, date0, min0) = state
+            .drop_slot_from_relative(360.0, 500.0, &[d0], 0.5, 0.5)
+            .expect("single day drop");
+        assert_eq!(col0, 0);
+        assert_eq!(date0, d0);
+        assert_eq!(min0 % 15, 0);
+        assert!(min0 > 450 && min0 < 1140);
+
+        let (cl, dl, _) = state
+            .drop_slot_from_relative(540.0, 500.0, &[d0, d1], 0.3, 0.4)
+            .expect("dual left drop");
+        assert_eq!((cl, dl), (0, d0));
+
+        let (cr, dr, _) = state
+            .drop_slot_from_relative(540.0, 500.0, &[d0, d1], 0.8, 0.4)
+            .expect("dual right drop");
+        assert_eq!((cr, dr), (1, d1));
+    }
 }

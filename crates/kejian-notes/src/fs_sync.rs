@@ -1,7 +1,7 @@
 //! `.md` 目录导出/导入（SPEC D4：支持导出/导入本地 `.md` 目录）。
 //!
 //! - 导出：每笔记一个 `<slug>.md`（同名冲突追加 id 前 8 位），YAML
-//!   frontmatter 保留 `sjgl_id`/`title`/`visibility`/`tags`/关联 id
+//!   frontmatter 保留 `kejian_id`/`title`/`visibility`/`tags`/关联 id
 //!   （project/task/time_entry/parent）/标记位；正文原样（锚点、附件相对
 //!   路径都保留——导出不动 `body` 一个字节）。附件文件本身不复制（一期，
 //!   见汇报已知限制）。
@@ -82,7 +82,7 @@ impl NoteFrontMatter {
             let Some((k, v)) = line.split_once(':') else { continue };
             let (k, v) = (k.trim(), v.trim());
             match k {
-                "kejian_id" | "sjgl_id" => fm.id = v.parse().ok(),
+                "kejian_id" => fm.id = v.parse().ok(),
                 "title" => fm.title = Some(v.to_string()),
                 "visibility" => fm.visibility = v.to_string(),
                 "tags" => fm.tags = parse_tags(v),

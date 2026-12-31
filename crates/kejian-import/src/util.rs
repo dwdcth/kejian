@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 /// Derive a stable RFC 4122-shaped UUID from `(org, namespace, key)` using SHA-1.
 pub fn deterministic_id(org: Id, namespace: &str, key: &str) -> Id {
-    let input = format!("sjgl-import:{org}:{namespace}:{key}");
+    let input = format!("kejian-import:{org}:{namespace}:{key}");
     let hex = blob_sha(input.as_bytes());
     let mut bytes = [0u8; 16];
     for (idx, byte) in bytes.iter_mut().enumerate() {
@@ -474,7 +474,7 @@ pub async fn import_user_member<C: ConnectionTrait>(
             "import:empty-email",
             &format!("{}:{}", external.unwrap_or(""), name.trim()),
         );
-        format!("imported-{}@sjgl.invalid", sid.simple())
+        format!("imported-{}@kejian.invalid", sid.simple())
     } else {
         trimmed_email
     };
@@ -494,14 +494,14 @@ pub async fn import_user_member<C: ConnectionTrait>(
                 .is_some();
             if already_member || u.is_placeholder {
                 let is_org_shadow = already_member
-                    || u.email.ends_with("@sjgl.invalid")
+                    || u.email.ends_with("@kejian.invalid")
                     || u.email.ends_with("@solidtime-import.test");
-                if already_member || is_org_shadow && u.email.ends_with("@sjgl.invalid") {
+                if already_member || is_org_shadow && u.email.ends_with("@kejian.invalid") {
                     (u, false)
                 } else {
                     let shadow_id =
                         deterministic_id(organization_id, "import:shadow-email", &normalized_email);
-                    let shadow_email = format!("imported-{}@sjgl.invalid", shadow_id.simple());
+                    let shadow_email = format!("imported-{}@kejian.invalid", shadow_id.simple());
                     match users::Entity::find()
                         .filter(users::Column::Email.eq(&shadow_email))
                         .one(db)
@@ -530,7 +530,7 @@ pub async fn import_user_member<C: ConnectionTrait>(
             } else {
                 let shadow_id =
                     deterministic_id(organization_id, "import:shadow-email", &normalized_email);
-                let shadow_email = format!("imported-{}@sjgl.invalid", shadow_id.simple());
+                let shadow_email = format!("imported-{}@kejian.invalid", shadow_id.simple());
                 match users::Entity::find()
                     .filter(users::Column::Email.eq(&shadow_email))
                     .one(db)
@@ -803,7 +803,7 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_readonly_uri_handles_chinese_path() {
-        let root = std::env::temp_dir().join(format!("sjgl-uri-test-{}", Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("kejian-uri-test-{}", Uuid::new_v4()));
         let dir = root.join("中文目录");
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("测试 笔记.db");

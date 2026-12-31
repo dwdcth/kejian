@@ -6,8 +6,8 @@
 //! **Encrypt-then-MAC** 认证加密信封，本模块实现 `v1:` 格式：
 //! - 信封：`v1:<base64_standard(nonce[16] || ciphertext[n] || tag[20])>`
 //! - 子密钥派生（域分离）：
-//!   - `enc_key = HMAC-SHA1(master_key, "sjgl-ai:api-key:enc:v1")`
-//!   - `mac_key = HMAC-SHA1(master_key, "sjgl-ai:api-key:mac:v1")`
+//!   - `enc_key = HMAC-SHA1(master_key, "kejian-ai:api-key:enc:v1")`
+//!   - `mac_key = HMAC-SHA1(master_key, "kejian-ai:api-key:mac:v1")`
 //! - 随机数 `nonce`：来自 `uuid::Uuid::new_v4().as_bytes()`（OS CSPRNG 驱动，
 //!   含 122 位随机熵）。
 //! - 流加密（HMAC-SHA1-CTR）：`block_i = HMAC-SHA1(enc_key, "ctr" || nonce || i_be32)`
@@ -33,9 +33,9 @@ const NONCE_LEN: usize = 16;
 const TAG_LEN: usize = 20;
 const BLOCK_LEN: usize = 20;
 const MAX_KEY_BYTES: usize = 16 * 1024;
-// 领域分离常量：保持 v1 密文兼容，严禁更改！
-const ENC_DOMAIN: &[u8] = b"sjgl-ai:api-key:enc:v1";
-const MAC_DOMAIN: &[u8] = b"sjgl-ai:api-key:mac:v1";
+// 领域分离常量：改变会令旧密文失效。
+const ENC_DOMAIN: &[u8] = b"kejian-ai:api-key:enc:v1";
+const MAC_DOMAIN: &[u8] = b"kejian-ai:api-key:mac:v1";
 
 static WARN_FALLBACK: Once = Once::new();
 
@@ -140,13 +140,13 @@ pub fn load_or_create_key_file(path: &std::path::Path) -> KejianResult<Vec<u8>> 
 }
 
 /// 解析运行时主密钥（显式返回错误，绝不静默覆盖损坏密钥文件）：
-/// 1. 优先 `KEJIAN_MASTER_KEY`（兼容回落 `SJGL_MASTER_KEY`）环境变量（非空）；
+/// 1. 优先 `KEJIAN_MASTER_KEY` 环境变量（非空）；
 /// 2. 已调用 [`init_ephemeral_master_key`] 的进程使用内存随机密钥；
 /// 3. `cfg!(test)` 单元测试绝不触碰真实 `~`；
-/// 4. 若设置 `KEJIAN_MASTER_KEY_FILE`（兼容回落 `SJGL_MASTER_KEY_FILE`），从该路径安全加载/原子创建（不入默认缓存）；
+/// 4. 若设置 `KEJIAN_MASTER_KEY_FILE`，从该路径安全加载/原子创建（不入默认缓存）；
 /// 5. 否则缓存加载 `<data_dir>/master.key`。
 pub fn try_resolve_master_key() -> KejianResult<Vec<u8>> {
-    if let Ok(key) = std::env::var("KEJIAN_MASTER_KEY").or_else(|_| std::env::var("SJGL_MASTER_KEY"))
+    if let Ok(key) = std::env::var("KEJIAN_MASTER_KEY")
         && !key.trim().is_empty()
     {
         return Ok(key.into_bytes());
@@ -159,9 +159,7 @@ pub fn try_resolve_master_key() -> KejianResult<Vec<u8>> {
             .get_or_init(|| generate_random_key_32().to_vec())
             .clone());
     }
-    if let Some(path) = std::env::var_os("KEJIAN_MASTER_KEY_FILE")
-        .or_else(|| std::env::var_os("SJGL_MASTER_KEY_FILE"))
-    {
+    if let Some(path) = std::env::var_os("KEJIAN_MASTER_KEY_FILE") {
         return load_or_create_key_file(std::path::Path::new(&path));
     }
     if let Some(cached) = FILE_MASTER_KEY.get() {

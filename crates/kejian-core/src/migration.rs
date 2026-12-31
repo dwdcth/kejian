@@ -2,7 +2,7 @@
 //!
 //! - **M0001**（solidtime 语义保留）：核心业务表。唯一刻意偏差：
 //!   `tasks.project_id` 可空——SPEC §4.2 收件箱语义（`project_id IS NULL` 即
-//!   收件箱）。sjgl 全新建库、solidtime 数据只经导入器进入，无存量库负担；
+//!   收件箱）。kejian 全新建库、solidtime 数据只经导入器进入，无存量库负担；
 //!   SQLite 无法 ALTER 放宽 NOT NULL，必须在建表时即可空。
 //! - **M0002**（solidtime 语义保留）：infra + reports（reports/audits/sessions/
 //!   jobs/failed_jobs/oauth_auth_codes/oauth_refresh_tokens/password_reset_tokens）。
@@ -173,8 +173,8 @@ mod tests {
             .unwrap();
         assert_eq!(row2.try_get::<Option<String>>("", "color").unwrap().as_deref(), Some("#E11D48"));
 
-        // 验证 M0005 down -> up 可逆降级与再升级
-        Migrator::down(&db, Some(1)).await.unwrap();
+        // 验证 M0005 down -> up 可逆降级与再升级（当前最新为 M0006，需回退 2 步）
+        Migrator::down(&db, Some(2)).await.unwrap();
         let cols_down = db
             .query_all(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
@@ -203,6 +203,80 @@ mod tests {
             "M0005 re-up must restore color column"
         );
     }
+
+    #[tokio::test]
+    async fn m0006_upgrades_from_m0005_preserving_tasks() {
+        let mut opts = sea_orm::ConnectOptions::new("sqlite::memory:");
+        opts.max_connections(1).sqlx_logging(false);
+        let db = sea_orm::Database::connect(opts).await.unwrap();
+        Migrator::up(&db, Some(5)).await.unwrap();
+
+        let org_id = uuid::Uuid::new_v4();
+        let user_id = uuid::Uuid::new_v4();
+        let task_id = uuid::Uuid::new_v4();
+        db.execute_unprepared(&format!(
+            "INSERT INTO users (id, name, email, password, week_start, timezone, is_placeholder) VALUES ('{user_id}', 'Bob', 'bob@example.com', 'hash', 'monday', 'UTC', 0)"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO organizations (id, user_id, name, personal_team, currency, employees_can_see_billable_rates, employees_can_manage_tasks, prevent_overlapping_time_entries, breaks_enabled, number_format, currency_format, date_format, interval_format, time_format) VALUES ('{org_id}', '{user_id}', 'Org', 1, 'CNY', 1, 1, 0, 0, '1,000.00', 'symbol_first', 'YYYY-MM-DD', 'h:mm', '24h')"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO tasks (id, name, organization_id) VALUES ('{task_id}', 'legacy task', '{org_id}')"
+        ))
+        .await
+        .unwrap();
+
+        Migrator::up(&db, None).await.unwrap();
+
+        let row = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                format!("SELECT name, recurrence_rule, difficulty FROM tasks WHERE id = '{task_id}'"),
+            ))
+            .await
+            .unwrap()
+            .expect("legacy task preserved");
+        assert_eq!(row.try_get::<String>("", "name").unwrap(), "legacy task");
+        assert_eq!(
+            row.try_get::<Option<String>>("", "recurrence_rule").unwrap(),
+            None
+        );
+        assert_eq!(row.try_get::<String>("", "difficulty").unwrap(), "normal");
+
+        for table in ["habits", "habit_logs", "rewards", "gamification_profiles"] {
+            let tbl = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    format!("SELECT sql FROM sqlite_master WHERE tbl_name = '{table}'"),
+                ))
+                .await
+                .unwrap()
+                .expect(table);
+            let sql: String = tbl.try_get("", "sql").unwrap();
+            assert!(sql.contains("sync_seq"), "{table} lacks sync_seq: {sql}");
+        }
+
+        Migrator::down(&db, Some(1)).await.unwrap();
+        let cols_down = db
+            .query_all(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "PRAGMA table_info(tasks)",
+            ))
+            .await
+            .unwrap();
+        assert!(
+            cols_down.iter().all(|r| {
+                let n = r.try_get::<String>("", "name").unwrap();
+                n != "recurrence_rule" && n != "difficulty"
+            }),
+            "M0006 down must drop recurrence_rule & difficulty"
+        );
+        Migrator::up(&db, None).await.unwrap();
+    }
 }
 
 #[async_trait::async_trait]
@@ -212,8 +286,9 @@ impl MigratorTrait for Migrator {
             Box::new(M0001NetSchema),
             Box::new(M0002InfraAndReports),
             Box::new(M0003SyncColumnsAndExtensions),
-            Box::new(M0004SjglExtensions),
+            Box::new(M0004KejianExtensions),
             Box::new(M0005TimeEntryColor),
+            Box::new(M0006RecurrenceHabitsGamification),
         ]
     }
 }
@@ -583,7 +658,7 @@ impl MigrationTrait for M0001NetSchema {
                             .primary_key(),
                     )
                     .col(ColumnDef::new(Tasks::Name).string().not_null())
-                    // 收件箱语义：project_id 可空（sjgl 对 solidtime 的唯一
+                    // 收件箱语义：project_id 可空（kejian 对 solidtime 的唯一
                     // 建表偏差，见模块文档）。
                     .col(ColumnDef::new(Tasks::ProjectId).uuid().null())
                     .col(ColumnDef::new(Tasks::OrganizationId).uuid().not_null())
@@ -1291,16 +1366,16 @@ impl MigrationTrait for M0003SyncColumnsAndExtensions {
 
 // ——— M0004：全部新表 ———
 
-pub struct M0004SjglExtensions;
+pub struct M0004KejianExtensions;
 
-impl MigrationName for M0004SjglExtensions {
+impl MigrationName for M0004KejianExtensions {
     fn name(&self) -> &str {
-        "m0004_sjgl_extensions"
+        "m0004_kejian_extensions"
     }
 }
 
 #[async_trait::async_trait]
-impl MigrationTrait for M0004SjglExtensions {
+impl MigrationTrait for M0004KejianExtensions {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         // —— task_dependencies（SPEC §4.3，环检测在服务层 dag 模块）——
         manager
@@ -2455,6 +2530,362 @@ impl MigrationTrait for M0005TimeEntryColor {
     }
 }
 
+pub struct M0006RecurrenceHabitsGamification;
+
+impl MigrationName for M0006RecurrenceHabitsGamification {
+    fn name(&self) -> &str {
+        "m0006_recurrence_habits_gamification"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0006RecurrenceHabitsGamification {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        conn.execute_unprepared("ALTER TABLE tasks ADD COLUMN recurrence_rule text NULL")
+            .await?;
+        conn.execute_unprepared(
+            "ALTER TABLE tasks ADD COLUMN difficulty text NOT NULL DEFAULT 'normal'",
+        )
+        .await?;
+
+        manager
+            .create_table(
+                Table::create()
+                    .table(Habits::Table)
+                    .col(ColumnDef::new(Habits::Id).uuid().not_null().primary_key())
+                    .col(ColumnDef::new(Habits::OrganizationId).uuid().not_null())
+                    .col(ColumnDef::new(Habits::UserId).uuid().not_null())
+                    .col(ColumnDef::new(Habits::ProjectId).uuid().null())
+                    .col(ColumnDef::new(Habits::Title).string().not_null())
+                    .col(
+                        ColumnDef::new(Habits::Kind)
+                            .string_len(16)
+                            .not_null()
+                            .default("positive"),
+                    )
+                    .col(
+                        ColumnDef::new(Habits::CadenceRule)
+                            .string_len(64)
+                            .not_null()
+                            .default("daily"),
+                    )
+                    .col(
+                        ColumnDef::new(Habits::Difficulty)
+                            .string_len(16)
+                            .not_null()
+                            .default("normal"),
+                    )
+                    .col(ColumnDef::new(Habits::TargetTime).string_len(16).null())
+                    .col(ColumnDef::new(Habits::Color).string_len(16).null())
+                    .col(ColumnDef::new(Habits::Streak).integer().not_null().default(0))
+                    .col(
+                        ColumnDef::new(Habits::BestStreak)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(Habits::PositiveCount)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(Habits::NegativeCount)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(Habits::Archived)
+                            .boolean()
+                            .not_null()
+                            .default(false),
+                    )
+                    .col(ColumnDef::new(Habits::CreatedAt).timestamp().null())
+                    .col(ColumnDef::new(Habits::UpdatedAt).timestamp().null())
+                    .col(
+                        ColumnDef::new(Habits::SyncSeq)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(Habits::SyncVersion)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(ColumnDef::new(Habits::DeletedAt).timestamp().null())
+                    .col(ColumnDef::new(Habits::LastModifiedBy).uuid().null())
+                    .col(ColumnDef::new(Habits::LastDeviceId).text().null())
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("habits_org_user_index")
+                    .table(Habits::Table)
+                    .col(Habits::OrganizationId)
+                    .col(Habits::UserId)
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_table(
+                Table::create()
+                    .table(HabitLogs::Table)
+                    .col(ColumnDef::new(HabitLogs::Id).uuid().not_null().primary_key())
+                    .col(ColumnDef::new(HabitLogs::OrganizationId).uuid().not_null())
+                    .col(ColumnDef::new(HabitLogs::HabitId).uuid().not_null())
+                    .col(ColumnDef::new(HabitLogs::UserId).uuid().not_null())
+                    .col(ColumnDef::new(HabitLogs::LogDate).string_len(10).not_null())
+                    .col(ColumnDef::new(HabitLogs::Direction).string_len(16).not_null())
+                    .col(
+                        ColumnDef::new(HabitLogs::DeltaXp)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(HabitLogs::DeltaHp)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(HabitLogs::DeltaCoins)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(ColumnDef::new(HabitLogs::Note).text().null())
+                    .col(ColumnDef::new(HabitLogs::CreatedAt).timestamp().null())
+                    .col(ColumnDef::new(HabitLogs::UpdatedAt).timestamp().null())
+                    .col(
+                        ColumnDef::new(HabitLogs::SyncSeq)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(HabitLogs::SyncVersion)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(ColumnDef::new(HabitLogs::DeletedAt).timestamp().null())
+                    .col(ColumnDef::new(HabitLogs::LastModifiedBy).uuid().null())
+                    .col(ColumnDef::new(HabitLogs::LastDeviceId).text().null())
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("habit_logs_org_habit_date_index")
+                    .table(HabitLogs::Table)
+                    .col(HabitLogs::OrganizationId)
+                    .col(HabitLogs::HabitId)
+                    .col(HabitLogs::LogDate)
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_table(
+                Table::create()
+                    .table(Rewards::Table)
+                    .col(ColumnDef::new(Rewards::Id).uuid().not_null().primary_key())
+                    .col(ColumnDef::new(Rewards::OrganizationId).uuid().not_null())
+                    .col(ColumnDef::new(Rewards::UserId).uuid().not_null())
+                    .col(ColumnDef::new(Rewards::Title).string().not_null())
+                    .col(ColumnDef::new(Rewards::Description).text().null())
+                    .col(
+                        ColumnDef::new(Rewards::CostCoins)
+                            .integer()
+                            .not_null()
+                            .default(20),
+                    )
+                    .col(
+                        ColumnDef::new(Rewards::RedeemedCount)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(ColumnDef::new(Rewards::Color).string_len(16).null())
+                    .col(
+                        ColumnDef::new(Rewards::Archived)
+                            .boolean()
+                            .not_null()
+                            .default(false),
+                    )
+                    .col(ColumnDef::new(Rewards::CreatedAt).timestamp().null())
+                    .col(ColumnDef::new(Rewards::UpdatedAt).timestamp().null())
+                    .col(
+                        ColumnDef::new(Rewards::SyncSeq)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(Rewards::SyncVersion)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(ColumnDef::new(Rewards::DeletedAt).timestamp().null())
+                    .col(ColumnDef::new(Rewards::LastModifiedBy).uuid().null())
+                    .col(ColumnDef::new(Rewards::LastDeviceId).text().null())
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("rewards_org_user_index")
+                    .table(Rewards::Table)
+                    .col(Rewards::OrganizationId)
+                    .col(Rewards::UserId)
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_table(
+                Table::create()
+                    .table(GamificationProfiles::Table)
+                    .col(
+                        ColumnDef::new(GamificationProfiles::Id)
+                            .uuid()
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(
+                        ColumnDef::new(GamificationProfiles::OrganizationId)
+                            .uuid()
+                            .not_null(),
+                    )
+                    .col(ColumnDef::new(GamificationProfiles::UserId).uuid().not_null())
+                    .col(
+                        ColumnDef::new(GamificationProfiles::Enabled)
+                            .boolean()
+                            .not_null()
+                            .default(true),
+                    )
+                    .col(
+                        ColumnDef::new(GamificationProfiles::ForgivingMode)
+                            .boolean()
+                            .not_null()
+                            .default(false),
+                    )
+                    .col(
+                        ColumnDef::new(GamificationProfiles::Level)
+                            .integer()
+                            .not_null()
+                            .default(1),
+                    )
+                    .col(
+                        ColumnDef::new(GamificationProfiles::Xp)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(GamificationProfiles::Hp)
+                            .integer()
+                            .not_null()
+                            .default(50),
+                    )
+                    .col(
+                        ColumnDef::new(GamificationProfiles::MaxHp)
+                            .integer()
+                            .not_null()
+                            .default(50),
+                    )
+                    .col(
+                        ColumnDef::new(GamificationProfiles::Coins)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(GamificationProfiles::TotalFocusXpMinutes)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(GamificationProfiles::StreakFreezeCount)
+                            .integer()
+                            .not_null()
+                            .default(1),
+                    )
+                    .col(
+                        ColumnDef::new(GamificationProfiles::LastSettledDate)
+                            .string_len(10)
+                            .null(),
+                    )
+                    .col(ColumnDef::new(GamificationProfiles::CreatedAt).timestamp().null())
+                    .col(ColumnDef::new(GamificationProfiles::UpdatedAt).timestamp().null())
+                    .col(
+                        ColumnDef::new(GamificationProfiles::SyncSeq)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(GamificationProfiles::SyncVersion)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(ColumnDef::new(GamificationProfiles::DeletedAt).timestamp().null())
+                    .col(ColumnDef::new(GamificationProfiles::LastModifiedBy).uuid().null())
+                    .col(ColumnDef::new(GamificationProfiles::LastDeviceId).text().null())
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("gamification_profiles_org_user_unique")
+                    .table(GamificationProfiles::Table)
+                    .col(GamificationProfiles::OrganizationId)
+                    .col(GamificationProfiles::UserId)
+                    .unique()
+                    .to_owned(),
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(GamificationProfiles::Table).to_owned())
+            .await?;
+        manager
+            .drop_table(Table::drop().table(Rewards::Table).to_owned())
+            .await?;
+        manager
+            .drop_table(Table::drop().table(HabitLogs::Table).to_owned())
+            .await?;
+        manager
+            .drop_table(Table::drop().table(Habits::Table).to_owned())
+            .await?;
+        let conn = manager.get_connection();
+        conn.execute_unprepared("ALTER TABLE tasks DROP COLUMN difficulty")
+            .await?;
+        conn.execute_unprepared("ALTER TABLE tasks DROP COLUMN recurrence_rule")
+            .await?;
+        Ok(())
+    }
+}
+
 // ——— Iden 枚举 ————————————————————————————————————————————
 
 #[derive(DeriveIden)]
@@ -3047,6 +3478,101 @@ enum Settings {
     Scope,
     OrganizationId,
     ValueJson,
+    CreatedAt,
+    UpdatedAt,
+    SyncSeq,
+    SyncVersion,
+    DeletedAt,
+    LastModifiedBy,
+    LastDeviceId,
+}
+
+#[derive(DeriveIden)]
+enum Habits {
+    Table,
+    Id,
+    OrganizationId,
+    UserId,
+    ProjectId,
+    Title,
+    Kind,
+    CadenceRule,
+    Difficulty,
+    TargetTime,
+    Color,
+    Streak,
+    BestStreak,
+    PositiveCount,
+    NegativeCount,
+    Archived,
+    CreatedAt,
+    UpdatedAt,
+    SyncSeq,
+    SyncVersion,
+    DeletedAt,
+    LastModifiedBy,
+    LastDeviceId,
+}
+
+#[derive(DeriveIden)]
+enum HabitLogs {
+    Table,
+    Id,
+    OrganizationId,
+    HabitId,
+    UserId,
+    LogDate,
+    Direction,
+    DeltaXp,
+    DeltaHp,
+    DeltaCoins,
+    Note,
+    CreatedAt,
+    UpdatedAt,
+    SyncSeq,
+    SyncVersion,
+    DeletedAt,
+    LastModifiedBy,
+    LastDeviceId,
+}
+
+#[derive(DeriveIden)]
+enum Rewards {
+    Table,
+    Id,
+    OrganizationId,
+    UserId,
+    Title,
+    Description,
+    CostCoins,
+    RedeemedCount,
+    Color,
+    Archived,
+    CreatedAt,
+    UpdatedAt,
+    SyncSeq,
+    SyncVersion,
+    DeletedAt,
+    LastModifiedBy,
+    LastDeviceId,
+}
+
+#[derive(DeriveIden)]
+enum GamificationProfiles {
+    Table,
+    Id,
+    OrganizationId,
+    UserId,
+    Enabled,
+    ForgivingMode,
+    Level,
+    Xp,
+    Hp,
+    MaxHp,
+    Coins,
+    TotalFocusXpMinutes,
+    StreakFreezeCount,
+    LastSettledDate,
     CreatedAt,
     UpdatedAt,
     SyncSeq,

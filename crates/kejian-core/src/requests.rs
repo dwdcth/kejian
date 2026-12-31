@@ -155,7 +155,6 @@ impl PageQuery {
 /// 分页链接绝对基址（Laravel 用 APP_URL）。
 fn app_url() -> String {
     std::env::var("KEJIAN_APP_URL")
-        .or_else(|_| std::env::var("SJGL_APP_URL"))
         .or_else(|_| std::env::var("APP_URL"))
         .unwrap_or_default()
         .trim_end_matches('/')
@@ -352,17 +351,19 @@ impl ProjectIndexQuery {
 #[derive(Clone, Debug, Deserialize)]
 pub struct TaskStoreBody {
     pub name: String,
-    /// `None` = 收件箱（sjgl 扩展：project_id 可空）。
+    /// `None` = 收件箱（kejian 扩展：project_id 可空）。
     #[serde(default, deserialize_with = "double_option")]
     pub project_id: Option<Option<Uuid>>,
     pub estimated_time: Option<i32>,
-    /// sjgl 扩展：状态/估时/优先级/负责人/父任务。
+    /// kejian 扩展：状态/估时/优先级/负责人/父任务。
     pub status: Option<String>,
     pub estimate_minutes: Option<i32>,
     pub priority: Option<i32>,
     pub assignee_id: Option<Uuid>,
     pub parent_id: Option<Uuid>,
     pub due_at: Option<String>,
+    pub recurrence_rule: Option<String>,
+    pub difficulty: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -370,7 +371,7 @@ pub struct TaskUpdateBody {
     pub name: Option<String>,
     pub is_done: Option<bool>,
     pub estimated_time: Option<i32>,
-    /// sjgl 扩展。
+    /// kejian 扩展。
     pub status: Option<String>,
     pub estimate_minutes: Option<i32>,
     pub remaining_minutes: Option<i32>,
@@ -379,6 +380,9 @@ pub struct TaskUpdateBody {
     pub parent_id: Option<Uuid>,
     pub due_at: Option<String>,
     pub order_key: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub recurrence_rule: Option<Option<String>>,
+    pub difficulty: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -388,7 +392,7 @@ pub struct TaskIndexQuery {
     /// 收件箱。
     pub project_id: Option<Uuid>,
     pub done: Option<String>,
-    /// sjgl 扩展：`inbox=true` 只返回 `project_id IS NULL`。
+    /// kejian 扩展：`inbox=true` 只返回 `project_id IS NULL`。
     pub inbox: Option<String>,
     pub status: Option<String>,
 }
@@ -428,7 +432,7 @@ pub struct OrganizationUpdateBody {
     pub date_format: Option<String>,
     pub interval_format: Option<String>,
     pub time_format: Option<String>,
-    // —— sjgl 扩展（D9 策略 + 排班默认）——
+    // —— kejian 扩展（D9 策略 + 排班默认）——
     pub allow_overlapping_entries: Option<bool>,
     pub allow_multiple_running_timers: Option<bool>,
     pub default_daily_capacity_minutes: Option<i32>,

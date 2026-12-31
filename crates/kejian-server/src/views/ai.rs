@@ -47,13 +47,13 @@ pub fn render(_ctx: &ShellCtx, data: &AiData) -> (Html, Html) {
     <textarea name="message" rows="4" placeholder="输入问题，或粘贴长文本并包含“整理”以生成待确认变更卡片…" required></textarea>
     <div class="form-row">
       <button type="submit" class="btn btn-primary btn-sm">发送对话</button>
-      <span class="muted">读操作直通；写操作默认生成确认卡片（D8 分层确认）</span>
+      <span class="muted">读操作直通；写操作默认生成确认卡片（分层确认）</span>
     </div>
   </form>
 </div>"#
     );
 
-    let main_html = card("AI 助手", Some("OpenAI-compatible + 统一 ToolRegistry（RBAC / org_id 隔离）"), None, &Html(main_body));
+    let main_html = card("AI 助手", Some("兼容 OpenAI 接口与统一工具权限隔离"), None, &Html(main_body));
 
     // —— 右栏：PendingAction 确认/拒绝卡片 ——
     let mut pending_html = String::new();
@@ -87,9 +87,9 @@ pub fn render(_ctx: &ShellCtx, data: &AiData) -> (Html, Html) {
     let mut tools_html = String::new();
     for t in &data.tools {
         let (lbl, var) = match t.risk {
-            RiskLevel::Read => ("Read", "info"),
-            RiskLevel::WriteLow => ("WriteLow", "warn"),
-            RiskLevel::WriteHigh => ("WriteHigh", "danger"),
+            RiskLevel::Read => ("只读", "info"),
+            RiskLevel::WriteLow => ("低风险写入", "warn"),
+            RiskLevel::WriteHigh => ("高风险写入", "danger"),
         };
         tools_html.push_str(&format!(
             "<div class=\"item-row\"><div class=\"item-main\"><div class=\"mono\">{}</div><div class=\"item-meta\">{}</div></div>{}</div>",

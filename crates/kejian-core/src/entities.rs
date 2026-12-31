@@ -397,7 +397,7 @@ pub mod tasks {
         pub id: Uuid,
         pub name: String,
         /// 可空 = 收件箱（SPEC §4.2；对 solidtime 的唯一非兼容扩展，
-        /// sjgl 全新建库无存量迁移负担）。
+        /// kejian 全新建库无存量迁移负担）。
         pub project_id: Option<Uuid>,
         pub organization_id: Uuid,
         pub done_at: Option<NaiveDateTime>,
@@ -423,6 +423,10 @@ pub mod tasks {
         pub parent_id: Option<Uuid>,
         /// 拖拽排序键（分数字符串）。
         pub order_key: Option<String>,
+        /// 重复规则（M0006：`daily|weekdays|weekly:1,3,5|monthly:15|interval:3d|after_done:7d`）。
+        pub recurrence_rule: Option<String>,
+        /// 任务难度（M0006：`trivial|easy|normal|hard`）。
+        pub difficulty: String,
         pub created_at: Option<NaiveDateTime>,
         pub updated_at: Option<NaiveDateTime>,
         // —— 同步列 ——
@@ -1357,6 +1361,150 @@ pub mod settings {
         pub created_at: Option<NaiveDateTime>,
         pub updated_at: Option<NaiveDateTime>,
         // —— 同步列（scope=local 的行永不被推送）——
+        pub sync_seq: i64,
+        pub sync_version: i64,
+        pub deleted_at: Option<NaiveDateTime>,
+        pub last_modified_by: Option<Uuid>,
+        pub last_device_id: Option<String>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod habits {
+    use super::*;
+
+    /// 功课/习惯（M0006，国风 Habitica 化）。
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "habits")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: Uuid,
+        pub organization_id: Uuid,
+        pub user_id: Uuid,
+        pub project_id: Option<Uuid>,
+        pub title: String,
+        /// `positive | negative | both`。
+        pub kind: String,
+        /// `daily | weekdays | weekly:1,3,5 | monthly:1 | interval:2d | free`。
+        pub cadence_rule: String,
+        /// `trivial | easy | normal | hard`。
+        pub difficulty: String,
+        pub target_time: Option<String>,
+        pub color: Option<String>,
+        pub streak: i32,
+        pub best_streak: i32,
+        pub positive_count: i32,
+        pub negative_count: i32,
+        pub archived: bool,
+        pub created_at: Option<NaiveDateTime>,
+        pub updated_at: Option<NaiveDateTime>,
+        pub sync_seq: i64,
+        pub sync_version: i64,
+        pub deleted_at: Option<NaiveDateTime>,
+        pub last_modified_by: Option<Uuid>,
+        pub last_device_id: Option<String>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod habit_logs {
+    use super::*;
+
+    /// 功课每日打卡流水（M0006）。
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "habit_logs")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: Uuid,
+        pub organization_id: Uuid,
+        pub habit_id: Uuid,
+        pub user_id: Uuid,
+        /// `"YYYY-MM-DD"` 本地自然日。
+        pub log_date: String,
+        /// `pos | neg | skip`。
+        pub direction: String,
+        pub delta_xp: i32,
+        pub delta_hp: i32,
+        pub delta_coins: i32,
+        pub note: Option<String>,
+        pub created_at: Option<NaiveDateTime>,
+        pub updated_at: Option<NaiveDateTime>,
+        pub sync_seq: i64,
+        pub sync_version: i64,
+        pub deleted_at: Option<NaiveDateTime>,
+        pub last_modified_by: Option<Uuid>,
+        pub last_device_id: Option<String>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod rewards {
+    use super::*;
+
+    /// 雅赏阁自定义奖励（M0006）。
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "rewards")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: Uuid,
+        pub organization_id: Uuid,
+        pub user_id: Uuid,
+        pub title: String,
+        pub description: Option<String>,
+        pub cost_coins: i32,
+        pub redeemed_count: i32,
+        pub color: Option<String>,
+        pub archived: bool,
+        pub created_at: Option<NaiveDateTime>,
+        pub updated_at: Option<NaiveDateTime>,
+        pub sync_seq: i64,
+        pub sync_version: i64,
+        pub deleted_at: Option<NaiveDateTime>,
+        pub last_modified_by: Option<Uuid>,
+        pub last_device_id: Option<String>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod gamification_profiles {
+    use super::*;
+
+    /// 用户级国风修为档案（M0006，按 `(organization_id, user_id)` 唯一）。
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "gamification_profiles")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: Uuid,
+        pub organization_id: Uuid,
+        pub user_id: Uuid,
+        pub enabled: bool,
+        pub forgiving_mode: bool,
+        pub level: i32,
+        pub xp: i32,
+        pub hp: i32,
+        pub max_hp: i32,
+        pub coins: i32,
+        pub total_focus_xp_minutes: i32,
+        pub streak_freeze_count: i32,
+        pub last_settled_date: Option<String>,
+        pub created_at: Option<NaiveDateTime>,
+        pub updated_at: Option<NaiveDateTime>,
         pub sync_seq: i64,
         pub sync_version: i64,
         pub deleted_at: Option<NaiveDateTime>,

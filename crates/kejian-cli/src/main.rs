@@ -50,21 +50,21 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// 启动 HTTP + HTMX WebUI + Sync + MCP 服务端
+    /// 启动 HTTP + HTMX WebUI + Sync + MCP 服务端（缺省使用桌面端默认 SQLite）
     Serve {
         #[arg(long, default_value = "127.0.0.1:8787")]
         addr: SocketAddr,
         #[arg(long)]
-        db: PathBuf,
+        db: Option<PathBuf>,
     },
-    /// 启动 MCP JSON-RPC 2.0 stdio 服务（日志输出至 stderr，stdout 保持纯净 JSON-RPC）
+    /// 启动 MCP JSON-RPC 2.0 stdio 服务（缺省自动发现桌面端本地库/用户/组织；日志走 stderr）
     McpStdio {
         #[arg(long)]
-        db: PathBuf,
+        db: Option<PathBuf>,
         #[arg(long)]
-        org: Id,
+        org: Option<Id>,
         #[arg(long)]
-        user: Id,
+        user: Option<Id>,
     },
     /// 与远端 kejian-server 执行增量双向同步
     Sync {
@@ -435,24 +435,77 @@ async fn run_db_check(backend: &KejianBackend) -> KejianResult<()> {
     Ok(())
 }
 
+async fn resolve_stdio_context(
+    backend: &KejianBackend,
+    org: Option<Id>,
+    user: Option<Id>,
+) -> KejianResult<(Id, Id)> {
+    let resolved_user = if let Some(uid) = user {
+        uid
+    } else {
+        let existing = users::Entity::find()
+            .filter(users::Column::IsPlaceholder.eq(false))
+            .one(backend.db())
+            .await?;
+        if let Some(u) = existing {
+            u.id
+        } else {
+            let (u, o) = backend
+                .bootstrap_local_user("本地用户", "local@kejian.local", "local-pass")
+                .await?;
+            return Ok((org.unwrap_or(o.id), u.id));
+        }
+    };
+    let resolved_org = if let Some(oid) = org {
+        oid
+    } else {
+        let memberships = backend.repos().memberships_of_user(resolved_user).await?;
+        if let Some((_, o)) = memberships.into_iter().next() {
+            o.id
+        } else {
+            let u = users::Entity::find_by_id(resolved_user)
+                .one(backend.db())
+                .await?
+                .ok_or_else(|| KejianError::NotFound("未找到 MCP 对应的本地用户".into()))?;
+            u.current_team_id
+                .ok_or_else(|| KejianError::NotFound("该用户尚未加入任何工作空间".into()))?
+        }
+    };
+    Ok((resolved_org, resolved_user))
+}
+
 async fn run(cli: Cli) -> KejianResult<()> {
     match cli.command {
         Commands::Serve { addr, db } => {
-            let backend = open_backend(&db).await?;
+            let db_path = db.unwrap_or_else(kejian_core::config::default_database_path);
+            let backend = open_backend(&db_path).await?;
             let bus = Arc::new(SyncEventBus::new());
             let storage = Arc::new(Storage::default());
             let state = ServerState::new(backend.db().clone(), bus, storage, backend.device_id());
-            tracing::info!(%addr, db = %db.display(), "启动 kejian-server");
+            tracing::info!(%addr, db = %db_path.display(), "启动 kejian-server");
             serve(state, addr).await?;
         }
         Commands::McpStdio { db, org, user } => {
-            let backend = open_backend(&db).await?;
+            let db_path = db.unwrap_or_else(kejian_core::config::default_database_path);
+            let backend = open_backend(&db_path).await?;
+            let (org_id, user_id) = resolve_stdio_context(&backend, org, user).await?;
             let registry = kejian_ai::ToolRegistry::with_default_tools()
                 .with_device_id(backend.device_id());
-            let mcp = kejian_ai::McpServer::new(registry);
+            let mut mcp = kejian_ai::McpServer::new(registry);
+            if let Ok(Some(row)) = kejian_core::entities::settings::Entity::find()
+                .filter(kejian_core::entities::settings::Column::Key.eq("ai.auto_allow_tools"))
+                .filter(kejian_core::entities::settings::Column::Scope.eq("synced"))
+                .filter(kejian_core::entities::settings::Column::OrganizationId.eq(org_id))
+                .filter(kejian_core::entities::settings::Column::DeletedAt.is_null())
+                .one(backend.db())
+                .await
+                && let Ok(allowed) = serde_json::from_value::<Vec<String>>(row.value_json)
+            {
+                mcp = mcp.with_auto_allow(allowed);
+            }
             let ctx = kejian_core::contracts::ToolContext {
-                organization_id: org,
-                user_id: user,
+                organization_id: org_id,
+                user_id,
                 db: backend.db().clone(),
             };
             mcp.run_stdio(ctx).await?;

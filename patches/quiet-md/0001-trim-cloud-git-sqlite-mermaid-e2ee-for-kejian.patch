@@ -6,10 +6,10 @@ index 09d811ac..7b607426 100644
  # The document engine: model, DocxXML, the editing core, the library on
  # disk, import and export. No GPUI, so it builds and tests on its own.
 +#
-+# sjgl trim (see patches/quiet-md/): cloud sync (remote), Git export/push and
++# kejian trim (see patches/quiet-md/): cloud sync (remote), Git export/push and
 +# the mirror (gix), the 数据表 sqlite file (rusqlite), Mermaid (pele-rs) and
 +# e2ee are cut, so nothing here links a second SQLite or pulls a keychain,
-+# an HTTP client or a websocket into the sjgl workspace.
++# an HTTP client or a websocket into the kejian workspace.
  [package]
  name = "fdl_core"
  version = "0.2.16"
@@ -26,7 +26,7 @@ index 09d811ac..7b607426 100644
 -web-sqlite = ["dep:rusqlite", "dep:sqlite-wasm-rs"]
 -# What the tests make end-to-end encrypted libraries with, as 0.2.8–0.2.13 did (the keys set up, a
 -# folder encrypted): for the web client's tests of making them plaintext. Goes with the migration.
-+# sjgl trim: `mermaid` stays as a name the cfg'd code knows, with nothing
++# kejian trim: `mermaid` stays as a name the cfg'd code knows, with nothing
 +# behind it (pele-rs is cut); `web-sqlite` likewise.
 +default = []
 +mermaid = []
@@ -37,7 +37,7 @@ index 09d811ac..7b607426 100644
 -[[test]]
 -name = "cloud_decrypt_staging"
 -required-features = ["e2ee-fixtures"]
-+# 数据表 `.sqlite` files, by rusqlite (bundled). OFF for sjgl: a second
++# 数据表 `.sqlite` files, by rusqlite (bundled). OFF for kejian: a second
 +# libsqlite3-sys collides with sea-orm's sqlx-sqlite in one binary. The
 +# module answers `available() == false` without it.
 +table-file = ["dep:rusqlite"]
@@ -103,7 +103,7 @@ index 09d811ac..7b607426 100644
 -rusqlite = { version = "0.43", features = ["bundled"] }
 -tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 -sha2 = "0.10.9"
-+# Only behind `table-file`, which sjgl never turns on (single-SQLite rule).
++# Only behind `table-file`, which kejian never turns on (single-SQLite rule).
 +rusqlite = { version = "0.43", features = ["bundled"], optional = true }
  
  # file_ids: a file's NTFS index (GetFileInformationByHandle), what an inode is elsewhere.
@@ -940,7 +940,7 @@ index 5dc7008a..967289e1 100644
  
  use crate::file_diff::{FileDiff, file_diff};
 -use crate::git_export::{Commit, Source};
-+// The history types `git_export` owned upstream (trimmed in the sjgl patch):
++// The history types `git_export` owned upstream (trimmed in the kejian patch):
 +// the engine is source-agnostic, so they live here with it now.
 +use crate::history_types::{Commit, Source};
  use crate::object_model::FileVersion;
@@ -962,7 +962,7 @@ index 00000000..77078af1
 +++ b/crates/core/src/history_types.rs
 @@ -0,0 +1,31 @@
 +//! The history source types, upstream `git_export`'s (docs/design/history-and-sync.md
-+//! §6.1): one point of a history, and where a history comes from. The sjgl trim
++//! §6.1): one point of a history, and where a history comes from. The kejian trim
 +//! removed the Git-export half (it pulled `gix`); the engine (`history_ops`)
 +//! and the store's tests keep these, source-agnostic as they are.
 +
@@ -35769,8 +35769,8 @@ index add2ac3c..a1bd5b67 100644
 -    }
 -}
 +//! 数据表 files (`.sqlite`): behind the `table-file` feature, backed by `rusqlite`
-+//! (bundled SQLite — which collides with the sjgl workspace's single-SQLite rule,
-+//! so sjgl never turns it on); without it, the same names answer "not available",
++//! (bundled SQLite — which collides with the kejian workspace's single-SQLite rule,
++//! so kejian never turns it on); without it, the same names answer "not available",
 +//! the way the web build's `sqlite_remote.rs` always did.
 +
 +#[cfg(feature = "table-file")]
@@ -35788,7 +35788,7 @@ index add2ac3c..a1bd5b67 100644
 +    use anyhow::{Result, bail};
 +    use std::path::Path;
 +
-+    const OFF: &str = "数据表 files need fdl_core's `table-file` feature (rusqlite: a second SQLite, off in sjgl)";
++    const OFF: &str = "数据表 files need fdl_core's `table-file` feature (rusqlite: a second SQLite, off in kejian)";
 +
 +    pub const fn available() -> bool { false }
 +

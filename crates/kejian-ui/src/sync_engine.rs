@@ -15,14 +15,16 @@ use sea_orm::{
     TransactionTrait,
 };
 use kejian_core::entities::{
-    ai_providers, members, note_entity_refs, notes, organizations, projects, settings,
-    sync_state, task_dependencies, tasks, time_entries, users,
+    ai_providers, gamification_profiles, habit_logs, habits, members, note_entity_refs, notes,
+    organizations, projects, rewards, settings, sync_state, task_dependencies, tasks, time_entries,
+    users,
 };
 use kejian_core::{
     ChangeRecord, Id, PushRequest, PushResult, Resolution, KejianError, KejianResult, SyncOp,
 };
 use kejian_sync::applier::{
-    ai_provider_payload, note_entity_ref_payload, note_payload, project_payload, setting_payload,
+    ai_provider_payload, gamification_profile_payload, habit_log_payload, habit_payload,
+    note_entity_ref_payload, note_payload, project_payload, reward_payload, setting_payload,
     task_dependency_payload, task_payload, time_entry_payload, CoreEntityApplier,
 };
 use kejian_sync::change_log::{insert_change_row, upsert_sync_state_full, NewChange};
@@ -243,10 +245,10 @@ pub async fn pair_with_remote(
 ) -> KejianResult<PairResult> {
     let remote_url = remote_url.trim().trim_end_matches('/');
     if remote_url.is_empty() {
-        return Err(KejianError::BadRequest("请先填写远端 Server URL".into()));
+        return Err(KejianError::BadRequest("请先填写远端同步服务地址".into()));
     }
     if token.trim().is_empty() {
-        return Err(KejianError::BadRequest("请先填写 Bearer Token".into()));
+        return Err(KejianError::BadRequest("请先填写访问令牌".into()));
     }
 
     let transport = build_http_transport()?;
@@ -484,7 +486,7 @@ async fn sync_once_inner(
     storage: &kejian_core::storage::Storage,
 ) -> KejianResult<SyncOutcomeSummary> {
     if remote_url.is_empty() {
-        return Err(KejianError::BadRequest("请先填写远端 Server URL".into()));
+        return Err(KejianError::BadRequest("请先填写远端同步服务地址".into()));
     }
     let raw_http = build_raw_http_client()?;
     let transport = build_http_transport()?;
@@ -1099,6 +1101,162 @@ pub(crate) async fn collect_dirty_changes(
         });
     }
 
+    // 9. habits (per-user private)
+    let dirty_habits = habits::Entity::find()
+        .filter(habits::Column::OrganizationId.eq(org_id))
+        .filter(habits::Column::UserId.eq(actor_user_id))
+        .filter(habits::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for h in dirty_habits {
+        let base_ver = load_snapshot(db, org_id, h.id)
+            .await?
+            .map(|snap| snap.sync_version)
+            .unwrap_or(0);
+        if h.deleted_at.is_some() && base_ver == 0 {
+            continue;
+        }
+        let (op, payload) = if let Some(del) = h.deleted_at {
+            (
+                SyncOp::Delete,
+                serde_json::json!({ "deleted": true, "deleted_at": del.and_utc().to_rfc3339(), "user_id": h.user_id }),
+            )
+        } else {
+            let v = habit_payload(&h);
+            stage_local_edit(db, org_id, "habit", h.id, &v).await?;
+            (SyncOp::Upsert, v)
+        };
+        changes.push(ChangeRecord {
+            seq: 0,
+            organization_id: org_id,
+            entity_type: "habit".into(),
+            entity_id: h.id,
+            op,
+            version: base_ver,
+            changed_at: now,
+            device_id: device_id.into(),
+            actor_user_id: Some(actor_user_id),
+            payload_json: payload,
+        });
+    }
+
+    // 10. habit_logs (per-user private)
+    let dirty_logs = habit_logs::Entity::find()
+        .filter(habit_logs::Column::OrganizationId.eq(org_id))
+        .filter(habit_logs::Column::UserId.eq(actor_user_id))
+        .filter(habit_logs::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for l in dirty_logs {
+        let base_ver = load_snapshot(db, org_id, l.id)
+            .await?
+            .map(|snap| snap.sync_version)
+            .unwrap_or(0);
+        if l.deleted_at.is_some() && base_ver == 0 {
+            continue;
+        }
+        let (op, payload) = if let Some(del) = l.deleted_at {
+            (
+                SyncOp::Delete,
+                serde_json::json!({ "deleted": true, "deleted_at": del.and_utc().to_rfc3339(), "user_id": l.user_id }),
+            )
+        } else {
+            let v = habit_log_payload(&l);
+            stage_local_edit(db, org_id, "habit_log", l.id, &v).await?;
+            (SyncOp::Upsert, v)
+        };
+        changes.push(ChangeRecord {
+            seq: 0,
+            organization_id: org_id,
+            entity_type: "habit_log".into(),
+            entity_id: l.id,
+            op,
+            version: base_ver,
+            changed_at: now,
+            device_id: device_id.into(),
+            actor_user_id: Some(actor_user_id),
+            payload_json: payload,
+        });
+    }
+
+    // 11. rewards (per-user private)
+    let dirty_rewards = rewards::Entity::find()
+        .filter(rewards::Column::OrganizationId.eq(org_id))
+        .filter(rewards::Column::UserId.eq(actor_user_id))
+        .filter(rewards::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for r in dirty_rewards {
+        let base_ver = load_snapshot(db, org_id, r.id)
+            .await?
+            .map(|snap| snap.sync_version)
+            .unwrap_or(0);
+        if r.deleted_at.is_some() && base_ver == 0 {
+            continue;
+        }
+        let (op, payload) = if let Some(del) = r.deleted_at {
+            (
+                SyncOp::Delete,
+                serde_json::json!({ "deleted": true, "deleted_at": del.and_utc().to_rfc3339(), "user_id": r.user_id }),
+            )
+        } else {
+            let v = reward_payload(&r);
+            stage_local_edit(db, org_id, "reward", r.id, &v).await?;
+            (SyncOp::Upsert, v)
+        };
+        changes.push(ChangeRecord {
+            seq: 0,
+            organization_id: org_id,
+            entity_type: "reward".into(),
+            entity_id: r.id,
+            op,
+            version: base_ver,
+            changed_at: now,
+            device_id: device_id.into(),
+            actor_user_id: Some(actor_user_id),
+            payload_json: payload,
+        });
+    }
+
+    // 12. gamification_profiles (per-user private)
+    let dirty_profiles = gamification_profiles::Entity::find()
+        .filter(gamification_profiles::Column::OrganizationId.eq(org_id))
+        .filter(gamification_profiles::Column::UserId.eq(actor_user_id))
+        .filter(gamification_profiles::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for gp in dirty_profiles {
+        let base_ver = load_snapshot(db, org_id, gp.id)
+            .await?
+            .map(|snap| snap.sync_version)
+            .unwrap_or(0);
+        if gp.deleted_at.is_some() && base_ver == 0 {
+            continue;
+        }
+        let (op, payload) = if let Some(del) = gp.deleted_at {
+            (
+                SyncOp::Delete,
+                serde_json::json!({ "deleted": true, "deleted_at": del.and_utc().to_rfc3339(), "user_id": gp.user_id }),
+            )
+        } else {
+            let v = gamification_profile_payload(&gp);
+            stage_local_edit(db, org_id, "gamification_profile", gp.id, &v).await?;
+            (SyncOp::Upsert, v)
+        };
+        changes.push(ChangeRecord {
+            seq: 0,
+            organization_id: org_id,
+            entity_type: "gamification_profile".into(),
+            entity_id: gp.id,
+            op,
+            version: base_ver,
+            changed_at: now,
+            device_id: device_id.into(),
+            actor_user_id: Some(actor_user_id),
+            payload_json: payload,
+        });
+    }
+
     Ok(changes)
 }
 
@@ -1175,6 +1333,42 @@ async fn mark_entity_synced(
         "ai_provider" => {
             if let Some(m) = ai_providers::Entity::find_by_id(entity_id).one(db).await? {
                 let mut am: ai_providers::ActiveModel = m.into();
+                am = am.reset_all();
+                am.sync_seq = Set(new_seq);
+                am.sync_version = Set(new_version);
+                am.update(db).await?;
+            }
+        }
+        "habit" => {
+            if let Some(m) = habits::Entity::find_by_id(entity_id).one(db).await? {
+                let mut am: habits::ActiveModel = m.into();
+                am = am.reset_all();
+                am.sync_seq = Set(new_seq);
+                am.sync_version = Set(new_version);
+                am.update(db).await?;
+            }
+        }
+        "habit_log" => {
+            if let Some(m) = habit_logs::Entity::find_by_id(entity_id).one(db).await? {
+                let mut am: habit_logs::ActiveModel = m.into();
+                am = am.reset_all();
+                am.sync_seq = Set(new_seq);
+                am.sync_version = Set(new_version);
+                am.update(db).await?;
+            }
+        }
+        "reward" => {
+            if let Some(m) = rewards::Entity::find_by_id(entity_id).one(db).await? {
+                let mut am: rewards::ActiveModel = m.into();
+                am = am.reset_all();
+                am.sync_seq = Set(new_seq);
+                am.sync_version = Set(new_version);
+                am.update(db).await?;
+            }
+        }
+        "gamification_profile" => {
+            if let Some(m) = gamification_profiles::Entity::find_by_id(entity_id).one(db).await? {
+                let mut am: gamification_profiles::ActiveModel = m.into();
                 am = am.reset_all();
                 am.sync_seq = Set(new_seq);
                 am.sync_version = Set(new_version);

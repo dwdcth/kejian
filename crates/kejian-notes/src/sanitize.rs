@@ -10,21 +10,33 @@
 //! 携带任何 `on*` 事件属性（渲染器根本不生成属性，除白名单 src/href/alt/
 //! start/colspan/rowspan）。
 
+use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
 use fdl_core::model::{Block, BlockKind, Marks, RichText, Table};
 use kejian_core::error::KejianResult;
 
 /// Markdown 渲染为安全 HTML 片段（无 `<html>`/`<body>` 包装）。
 /// `title` 仅作 `parse_file` 的文件名（不渲染为标题行）。
 pub fn markdown_to_safe_html(md: &str, title: &str) -> String {
+    render_markdown_safe_themed(md, title, false)
+}
+
+/// 按明/暗主题将 Markdown 渲染为安全 HTML 片段。
+pub fn render_markdown_safe_themed(md: &str, title: &str, dark: bool) -> String {
     let doc = fdl_core::markdown::parse_file(md, title, None);
-    let mut w = HtmlWriter::default();
-    w.blocks(&doc.blocks);
-    w.out
+    document_to_safe_html_themed(&doc, dark)
 }
 
 /// 带 `parse` 结果的变体（service 层复用同一文档模型时避免二次解析）。
 pub fn document_to_safe_html(doc: &fdl_core::model::Document) -> String {
-    let mut w = HtmlWriter::default();
+    document_to_safe_html_themed(doc, false)
+}
+
+/// 按明/暗主题将文档模型渲染为安全 HTML 片段（使图表按主题配色输出）。
+pub fn document_to_safe_html_themed(doc: &fdl_core::model::Document, dark: bool) -> String {
+    let mut w = HtmlWriter {
+        dark,
+        ..Default::default()
+    };
     w.blocks(&doc.blocks);
     w.out
 }
@@ -45,13 +57,15 @@ pub fn note_to_safe_html(
 /// 不含 `<`）中的任意字样不受影响，不做脆弱的子串黑名单。
 pub fn assert_no_active_payload(html: &str) -> KejianResult<()> {
     use kejian_core::error::KejianError;
-    const ALLOWED_TAGS: [&str; 24] = [
+    const ALLOWED_TAGS: [&str; 28] = [
         "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "pre", "code", "blockquote",
-        "hr", "img", "a", "strong", "em", "del", "u", "table", "thead", "tbody", "tr",
+        "hr", "img", "a", "strong", "em", "del", "u", "table", "thead", "tbody", "tr", "span",
+        "div", "figure", "figcaption",
     ];
     const ALLOWED_TAGS2: [&str; 3] = ["th", "td", "caption"];
-    const ALLOWED_ATTRS: [&str; 8] = [
-        "class", "rel", "href", "src", "alt", "width", "colspan", "rowspan",
+    const ALLOWED_ATTRS: [&str; 10] = [
+        "class", "rel", "href", "src", "alt", "width", "colspan", "rowspan", "data-lang",
+        "data-diagram",
     ];
 
     let bad = |msg: String| -> KejianResult<()> {
@@ -97,14 +111,14 @@ pub fn assert_no_active_payload(html: &str) -> KejianResult<()> {
             };
             let value = &after[..endq];
             if attr == "href" || attr == "src" {
-                // 反转义实体后按 safe_url 复验（esc 只转 & < > " '）。
-                let decoded = value
-                    .replace("&amp;", "&")
-                    .replace("&lt;", "<")
-                    .replace("&gt;", ">")
-                    .replace("&quot;", "\"")
-                    .replace("&#39;", "'");
-                if safe_url(&decoded).is_none() {
+                // 单遍反转义 XML/HTML 实体后复验（防 `&amp;` 先替换引起双重解码）
+                let decoded = decode_xml_entities(value);
+                let allowed = if attr == "src" && name == "img" {
+                    safe_url(&decoded).is_some() || is_safe_svg_data_uri(&decoded)
+                } else {
+                    safe_url(&decoded).is_some()
+                };
+                if !allowed {
                     return bad(format!("危险 URL 属性 {attr}=\"{value}\""));
                 }
             }
@@ -129,8 +143,66 @@ fn is_safe_img_width(raw: &str) -> bool {
     s.parse::<u32>().is_ok_and(|v| (1..=4096).contains(&v))
 }
 
+/// 单遍解码常见 XML/HTML 字符实体（含十进制 `&#NN;` 与十六进制 `&#xHH;`），避免双重解码。
+fn decode_xml_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';')
+            && semi <= 12
+        {
+            let ent = &after[..semi];
+            let decoded = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 剥除 XML 注释 `<!-- ... -->` 防止注释拆分标签绕过。
+fn strip_xml_comments(s: &str) -> String {
+    if !s.contains("<!--") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// URL 白名单校验：http/https 显式 scheme，或无 scheme 的相对地址。
-/// 拒绝：空、超长（>2048）、含控制字符、`//` 开头（protocol-relative）、
+/// 拒绝：空、超长（>2048）、含控制字符、`//` / `/\` / `\/` / `\` 开头、
 /// 其它一切 scheme（javascript:/data:/vbscript:/file: …）。
 fn safe_url(raw: &str) -> Option<String> {
     let u = raw.trim();
@@ -147,10 +219,175 @@ fn safe_url(raw: &str) -> Option<String> {
                 .then(|| u.to_string());
         }
     }
-    if u.starts_with("//") {
+    if u.starts_with("//") || u.starts_with("/\\") || u.starts_with("\\/") || u.starts_with('\\') {
         return None;
     }
     Some(u.to_string())
+}
+
+fn check_svg_text_safe(svg: &str) -> bool {
+    let lower = svg.to_ascii_lowercase();
+    if !lower.contains("<svg") {
+        return false;
+    }
+    for bad in [
+        "<script",
+        ":script",
+        "<foreignobject",
+        ":foreignobject",
+        "<iframe",
+        ":iframe",
+        "<object",
+        ":object",
+        "<embed",
+        ":embed",
+        "<animate",
+        ":animate",
+        "<handler",
+        ":handler",
+        "javascript:",
+        "vbscript:",
+    ] {
+        if lower.contains(bad) {
+            return false;
+        }
+    }
+    // 禁止 `<set ...>`（需后接空白、`/` 或 `>` 避免误杀含 set 字样的文本）
+    let b = lower.as_bytes();
+    for i in 0..b.len() {
+        if b[i] == b'<' {
+            let tail = &lower[i + 1..];
+            let local = if let Some(col) = tail.find(':')
+                && col <= 16
+                && tail[..col].chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                &tail[col + 1..]
+            } else {
+                tail
+            };
+            if let Some(after_set) = local.strip_prefix("set")
+                && after_set
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|c| c.is_ascii_whitespace() || *c == b'/' || *c == b'>')
+            {
+                return false;
+            }
+        }
+    }
+    // 禁止 `<style>` 中外链/动态表达式
+    let mut style_rest = lower.as_str();
+    while let Some(st) = style_rest.find("<style") {
+        let after = &style_rest[st..];
+        let end = after.find("</style>").unwrap_or(after.len());
+        let body = &after[..end];
+        if body.contains("url(")
+            || body.contains("@import")
+            || body.contains("expression(")
+            || body.contains("behavior:")
+            || body.contains("javascript:")
+        {
+            return false;
+        }
+        style_rest = if end < after.len() {
+            &after[end + 8..]
+        } else {
+            ""
+        };
+    }
+    // 禁止任何 `on* =` 事件属性（兼容空白/换行与 `/` 分隔，无尾部漏检）
+    for i in 0..b.len() {
+        if (b[i].is_ascii_whitespace() || b[i] == b'/')
+            && i + 3 < b.len()
+            && b[i + 1] == b'o'
+            && b[i + 2] == b'n'
+        {
+            let mut j = i + 3;
+            while j < b.len() && b[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j > i + 3 {
+                let mut k = j;
+                while k < b.len() && b[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < b.len() && b[k] == b'=' {
+                    return false;
+                }
+            }
+        }
+    }
+    // 校验所有 `href=` / `xlink:href=`：仅放行页内锚点 `#...`，禁止外链与嵌套 `data:`/`javascript:`
+    let mut attr_rest = lower.as_str();
+    while let Some(hpos) = attr_rest.find("href") {
+        let prev_ok = hpos == 0
+            || attr_rest.as_bytes()[hpos - 1].is_ascii_whitespace()
+            || attr_rest.as_bytes()[hpos - 1] == b':';
+        let after_h = &attr_rest[hpos + 4..];
+        if prev_ok {
+            let trimmed_eq = after_h.trim_start();
+            if let Some(after_eq) = trimmed_eq.strip_prefix('=') {
+                let after_ws = after_eq.trim_start();
+                let val_opt = if let Some(q) = after_ws.strip_prefix('"') {
+                    q.find('"').map(|e| &q[..e])
+                } else if let Some(q) = after_ws.strip_prefix('\'') {
+                    q.find('\'').map(|e| &q[..e])
+                } else {
+                    None
+                };
+                if let Some(val) = val_opt {
+                    let vt = val.trim();
+                    if !vt.is_empty() && !vt.starts_with('#') {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+        attr_rest = after_h;
+    }
+    true
+}
+
+/// 校验受信任的 SVG Data URI（供纯 Rust 渲染的公式/图表/五线谱嵌入 `<img>`）。
+///
+/// 双视图检测（原始文本 + 去注释与实体解码文本），严禁脚本、事件处理器、
+/// `<foreignObject>`、`animate`/`set`/`iframe`、`<style>` 外链或非锚点 `href`。
+pub fn is_safe_svg_data_uri(raw: &str) -> bool {
+    const PREFIX: &str = "data:image/svg+xml;base64,";
+    let Some(b64) = raw.strip_prefix(PREFIX) else {
+        return false;
+    };
+    if b64.is_empty() || b64.len() > 2 * 1024 * 1024 {
+        return false;
+    }
+    if !b64
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+    {
+        return false;
+    }
+    let Ok(bytes) = B64_STD.decode(b64) else {
+        return false;
+    };
+    let Ok(svg) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    if !check_svg_text_safe(svg) {
+        return false;
+    }
+    let unescaped = decode_xml_entities(&strip_xml_comments(svg));
+    if unescaped != svg && !check_svg_text_safe(&unescaped) {
+        return false;
+    }
+    true
+}
+
+/// 将受信任的 SVG 编码为 `data:image/svg+xml;base64,...`（内部经 [`is_safe_svg_data_uri`] 校验）。
+pub fn svg_to_safe_data_uri(svg: &str) -> Option<String> {
+    let uri = format!("data:image/svg+xml;base64,{}", B64_STD.encode(svg.as_bytes()));
+    is_safe_svg_data_uri(&uri).then_some(uri)
 }
 
 /// HTML 文本节点转义（含属性值安全：`"` 与 `'` 一并转义）。
@@ -169,6 +406,7 @@ fn esc(s: &str) -> String {
 #[derive(Default)]
 struct HtmlWriter {
     out: String,
+    dark: bool,
 }
 
 impl HtmlWriter {
@@ -255,6 +493,30 @@ impl HtmlWriter {
                 if b.text.is_empty() && b.children.is_empty() {
                     return; // 空段落
                 }
+                if b.align == fdl_core::model::Align::Center
+                    && b.text.text == "\u{fffc}"
+                    && b.text.runs.len() == 1
+                    && let Some(src) = b.text.runs[0]
+                        .marks
+                        .inline
+                        .as_ref()
+                        .and_then(|i| i.equation())
+                {
+                    if let Ok(math) = crate::math_render::render_latex_svg(src, true, 16.0, [24, 24, 27])
+                        && let Some(uri) = svg_to_safe_data_uri(&math.svg)
+                    {
+                        self.push(&format!(
+                            "<div class=\"kejian-math-display\"><img class=\"kejian-math-img\" src=\"{uri}\" alt=\"{}\"></div>",
+                            esc(src)
+                        ));
+                    } else {
+                        self.push("<div class=\"kejian-math-display\"><code class=\"kejian-math\">");
+                        self.text(src);
+                        self.push("</code></div>");
+                    }
+                    self.children(b);
+                    return;
+                }
                 self.push("<p>");
                 self.inline(&b.text);
                 self.children(b);
@@ -274,12 +536,51 @@ impl HtmlWriter {
                 self.children(b);
                 self.push("</li></ul>");
             }
-            BlockKind::Code { raw, .. } => {
+            BlockKind::Code { raw, lang, .. } => {
                 if *raw {
                     return; // raw HTML 块（<div>/<script> 源码）：整体剥除
                 }
-                self.push("<pre><code>");
-                self.text(&b.text.text);
+                if let Some(kind) = crate::diagram_render::detect_diagram_kind(lang) {
+                    match crate::diagram_render::render_diagram_svg(kind, &b.text.text, self.dark, 780.0) {
+                        Ok(diag) => {
+                            if let Some(uri) = svg_to_safe_data_uri(&diag.svg) {
+                                let slug = crate::diagram_render::diagram_kind_slug(kind);
+                                let lbl = crate::diagram_render::diagram_kind_label(kind);
+                                self.push(&format!(
+                                    "<figure class=\"kejian-diagram\" data-diagram=\"{slug}\"><img class=\"kejian-diagram-img\" src=\"{uri}\" alt=\"{}\"></figure>",
+                                    esc(lbl)
+                                ));
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            self.push(&format!(
+                                "<pre class=\"kejian-code\" data-lang=\"{}\"><code class=\"hl-code\">",
+                                esc(lang)
+                            ));
+                            self.push(&crate::code_highlight::highlight_code_to_safe_html(&b.text.text, lang));
+                            self.push("</code></pre>");
+                            self.push("<p class=\"kejian-diagram-err\">");
+                            self.text(&err);
+                            self.push("</p>");
+                            return;
+                        }
+                    }
+                }
+                let resolved =
+                    crate::code_highlight::resolve_effective_code_lang(lang, &b.text.text);
+                self.push(&format!(
+                    "<pre class=\"kejian-code\" data-lang=\"{}\"><code class=\"hl-code\">",
+                    esc(if resolved.lang.is_empty() {
+                        lang.as_str()
+                    } else {
+                        resolved.lang.as_str()
+                    })
+                ));
+                self.push(&crate::code_highlight::highlight_code_to_safe_html(
+                    &b.text.text,
+                    &resolved.lang,
+                ));
                 self.push("</code></pre>");
             }
             BlockKind::Quote => {
@@ -439,9 +740,18 @@ impl HtmlWriter {
             let text = &t.text[range];
             if marks.inline.is_some() && text.chars().all(|c| c == '\u{fffc}') {
                 if let Some(src) = marks.inline.as_ref().and_then(|i| i.equation()) {
-                    self.push("<code class=\"kejian-math\">");
-                    self.text(src);
-                    self.push("</code>");
+                    if let Ok(math) = crate::math_render::render_latex_svg(src, false, 14.0, [24, 24, 27])
+                        && let Some(uri) = svg_to_safe_data_uri(&math.svg)
+                    {
+                        self.push(&format!(
+                            "<span class=\"kejian-math-inline\"><img class=\"kejian-math-img\" src=\"{uri}\" alt=\"{}\"></span>",
+                            esc(src)
+                        ));
+                    } else {
+                        self.push("<code class=\"kejian-math\">");
+                        self.text(src);
+                        self.push("</code>");
+                    }
                 }
                 continue;
             }
@@ -568,7 +878,73 @@ mod tests {
         assert!(safe_url("vbscript:x").is_none());
         assert!(safe_url("file:///etc/passwd").is_none());
         assert!(safe_url("//evil.com").is_none());
+        assert!(safe_url("/\\evil.com").is_none());
+        assert!(safe_url("\\/evil.com").is_none());
+        assert!(safe_url("\\\\evil.com").is_none());
+        assert!(safe_url("HTTPS://example.com").is_some());
+        assert!(safe_url("a+b.c-d:x").is_none());
         assert!(safe_url("java\nscript:x").is_none());
         assert!(safe_url("a/b:c").is_some()); // 无合法 scheme 形态：按相对处理
+    }
+
+    #[test]
+    fn img_width_and_svg_data_uri_defense_in_depth() {
+        assert!(!is_safe_img_width("0"));
+        assert!(is_safe_img_width("50%"));
+        assert!(!is_safe_img_width("99999"));
+        assert!(!is_safe_img_width("12px"));
+
+        assert!(svg_to_safe_data_uri(r#"<svg><a xlink:href="&#106;avascript:alert(1)"/></svg>"#).is_none());
+        assert!(svg_to_safe_data_uri(r#"<svg><set attributeName="href" to="&#106;avascript:x"/></svg>"#).is_none());
+        assert!(svg_to_safe_data_uri(r#"<svg:svg><svg:script>alert(1)</svg:script></svg:svg>"#).is_none());
+        assert!(svg_to_safe_data_uri("<svg onload\n=\"alert(1)\"></svg>").is_none());
+        assert!(svg_to_safe_data_uri("<svg><style>text{background:url(https://evil.x)}</style></svg>").is_none());
+        assert!(svg_to_safe_data_uri("<svg><image href=\"data:image/svg+xml;base64,PHN2Zz4=\"/></svg>").is_none());
+        assert!(svg_to_safe_data_uri("<svg><a xlink:href=\"#ok\">ok</a></svg>").is_some());
+        assert!(!is_safe_svg_data_uri(&format!(
+            "data:image/svg+xml;base64,{}",
+            "A".repeat(2 * 1024 * 1024 + 4)
+        )));
+        assert!(!is_safe_svg_data_uri("data:image/svg+xml,%3Csvg%3E%3C/svg%3E"));
+        assert!(assert_no_active_payload("<a href=\"/\\evil.com\">x</a>").is_err());
+        assert!(assert_no_active_payload("<img src=\"x\" alt=\"a&amp;lt;b\">").is_ok());
+    }
+
+    #[test]
+    fn highlighted_code_math_mermaid_and_abc_pass_sanitizer() {
+        let md = "```rust\npub enum AiError { Missing }\n```\n\n\
+                  行内公式 $E = mc^2$ 测试\n\n\
+                  $$\n\\frac{a+b}{2}\n$$\n\n\
+                  ```mermaid\nflowchart LR\n  A[开始] --> B[结束]\n```\n\n\
+                  ```abc\nX:1\nM:4/4\nL:1/4\nK:C\nC D E F |\n```\n";
+        let html = markdown_to_safe_html(md, "rich");
+        assert_no_active_payload(&html).expect("safe rich html");
+        assert!(html.contains("hl-kw"), "code highlight missing");
+        assert!(html.contains("data-diagram=\"mermaid\""), "mermaid figure missing");
+        assert!(html.contains("data-diagram=\"abc\""), "abc staff figure missing");
+        assert!(html.contains("data:image/svg+xml;base64,"), "svg data uri missing");
+
+        // 独立单行 `$...$`（左对齐）必须输出行内公式；`$$...$$`（居中）必须输出块级公式
+        let inline_only = markdown_to_safe_html(r"$\sum_{i=1}^n x_i^2$", "inline");
+        assert!(
+            inline_only.contains("kejian-math-inline"),
+            "lone single-dollar equation must render inline, got: {inline_only}"
+        );
+        assert!(
+            !inline_only.contains("kejian-math-display"),
+            "lone single-dollar equation must not render as display block: {inline_only}"
+        );
+        let display_only = markdown_to_safe_html("$$\n\\sum_{i=1}^n x_i^2\n$$", "display");
+        assert!(
+            display_only.contains("kejian-math-display"),
+            "$$ display equation must render as display block, got: {display_only}"
+        );
+
+        // 严格拒绝非 SVG 或含脚本的 data URI
+        assert!(!is_safe_svg_data_uri("data:text/html;base64,PHNjcmlwdD48L3NjcmlwdD4="));
+        assert!(svg_to_safe_data_uri("<svg><script>alert(1)</script></svg>").is_none());
+        assert!(svg_to_safe_data_uri("<svg onload=\"x\"></svg>").is_none());
+        assert!(svg_to_safe_data_uri("<svg><foreignObject/></svg>").is_none());
+        assert!(assert_no_active_payload("<a href=\"data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=\">x</a>").is_err());
     }
 }

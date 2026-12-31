@@ -15,8 +15,9 @@ use sea_orm::{
 };
 use serde_json::Value;
 use kejian_core::entities::{
-    ai_pending_actions, ai_providers, clients, fixed_events, member_leaves, note_entity_refs,
-    notes, projects, resource_calendars, settings, tags, task_dependencies, tasks, time_entries,
+    ai_pending_actions, ai_providers, clients, fixed_events, gamification_profiles, habit_logs,
+    habits, member_leaves, note_entity_refs, notes, projects, resource_calendars, rewards,
+    settings, tags, task_dependencies, tasks, time_entries,
 };
 use kejian_core::{EntityType, Id, KejianError, KejianResult, SyncEvent, SyncOp};
 
@@ -34,6 +35,7 @@ pub fn sync_write_permission(entity_type: &str) -> &'static str {
         "client" => "clients:update",
         "tag" => "tags:update",
         "note" | "note_revision" | "note_link" | "note_entity_ref" => "tasks:view",
+        "habit" | "habit_log" | "reward" | "gamification_profile" => "tasks:view",
         "task_dependency" => "tasks:update",
         "resource_calendar" | "member_leave" | "fixed_event" => "organizations:update",
         "ai_provider" | "ai_pending_action" => "organizations:update",
@@ -78,6 +80,71 @@ pub fn task_payload(t: &tasks::Model) -> Value {
         "assignee_id": t.assignee_id,
         "parent_id": t.parent_id,
         "order_key": t.order_key,
+        "recurrence_rule": t.recurrence_rule,
+        "difficulty": t.difficulty,
+    })
+}
+
+/// 功课/习惯标准同步载荷。
+pub fn habit_payload(h: &habits::Model) -> Value {
+    serde_json::json!({
+        "user_id": h.user_id,
+        "project_id": h.project_id,
+        "title": h.title,
+        "kind": h.kind,
+        "cadence_rule": h.cadence_rule,
+        "difficulty": h.difficulty,
+        "target_time": h.target_time,
+        "color": h.color,
+        "streak": h.streak,
+        "best_streak": h.best_streak,
+        "positive_count": h.positive_count,
+        "negative_count": h.negative_count,
+        "archived": h.archived,
+    })
+}
+
+/// 功课打卡流水标准同步载荷。
+pub fn habit_log_payload(l: &habit_logs::Model) -> Value {
+    serde_json::json!({
+        "habit_id": l.habit_id,
+        "user_id": l.user_id,
+        "log_date": l.log_date,
+        "direction": l.direction,
+        "delta_xp": l.delta_xp,
+        "delta_hp": l.delta_hp,
+        "delta_coins": l.delta_coins,
+        "note": l.note,
+    })
+}
+
+/// 雅赏阁奖励标准同步载荷。
+pub fn reward_payload(r: &rewards::Model) -> Value {
+    serde_json::json!({
+        "user_id": r.user_id,
+        "title": r.title,
+        "description": r.description,
+        "cost_coins": r.cost_coins,
+        "redeemed_count": r.redeemed_count,
+        "color": r.color,
+        "archived": r.archived,
+    })
+}
+
+/// 用户级国风修为档案标准同步载荷。
+pub fn gamification_profile_payload(p: &gamification_profiles::Model) -> Value {
+    serde_json::json!({
+        "user_id": p.user_id,
+        "enabled": p.enabled,
+        "forgiving_mode": p.forgiving_mode,
+        "level": p.level,
+        "xp": p.xp,
+        "hp": p.hp,
+        "max_hp": p.max_hp,
+        "coins": p.coins,
+        "total_focus_xp_minutes": p.total_focus_xp_minutes,
+        "streak_freeze_count": p.streak_freeze_count,
+        "last_settled_date": p.last_settled_date,
     })
 }
 
@@ -279,6 +346,18 @@ async fn apply_entity(
             apply_ai_pending_action(txn, &ctx, now, deleted_at).await
         }
         Some(EntityType::Setting) => apply_setting(txn, &ctx, now, deleted_at).await,
+        Some(EntityType::Habit) => {
+            apply_habit(txn, &ctx, now, deleted_at, enforce_time_entry_rbac).await
+        }
+        Some(EntityType::HabitLog) => {
+            apply_habit_log(txn, &ctx, now, deleted_at, enforce_time_entry_rbac).await
+        }
+        Some(EntityType::Reward) => {
+            apply_reward(txn, &ctx, now, deleted_at, enforce_time_entry_rbac).await
+        }
+        Some(EntityType::GamificationProfile) => {
+            apply_gamification_profile(txn, &ctx, now, deleted_at, enforce_time_entry_rbac).await
+        }
         Some(
             EntityType::Organization
             | EntityType::Member
@@ -492,6 +571,14 @@ async fn apply_task(
             if p.get("order_key").is_some() {
                 am.order_key = Set(opt_str(p, "order_key"));
             }
+            if p.get("recurrence_rule").is_some() {
+                let raw = opt_str(p, "recurrence_rule");
+                let norm = kejian_core::recurrence::normalize_recurrence_rule(raw.as_deref())?;
+                am.recurrence_rule = Set(norm);
+            }
+            if let Some(d) = opt_str(p, "difficulty") {
+                am.difficulty = Set(kejian_core::gamification::TaskDifficulty::normalize(Some(&d))?);
+            }
             am.updated_at = Set(Some(now));
             am.deleted_at = Set(None);
             am.sync_seq = Set(ctx.new_seq);
@@ -519,6 +606,12 @@ async fn apply_task(
                 assignee_id: Set(opt_uuid(p, "assignee_id")),
                 parent_id: Set(opt_uuid(p, "parent_id")),
                 order_key: Set(opt_str(p, "order_key")),
+                recurrence_rule: Set(kejian_core::recurrence::normalize_recurrence_rule(
+                    opt_str(p, "recurrence_rule").as_deref(),
+                )?),
+                difficulty: Set(kejian_core::gamification::TaskDifficulty::normalize(
+                    opt_str(p, "difficulty").as_deref(),
+                )?),
                 created_at: Set(Some(now)),
                 updated_at: Set(Some(now)),
                 sync_seq: Set(ctx.new_seq),
@@ -1745,6 +1838,243 @@ pub async fn publish_dirty_server_entities(
         published += 1;
     }
 
+    // 9. habits
+    let dirty_habits = habits::Entity::find()
+        .filter(habits::Column::OrganizationId.eq(org_id))
+        .filter(habits::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for h in dirty_habits {
+        let txn = db.begin().await?;
+        let prev = load_server_state(&txn, org_id, "habit", h.id).await?;
+        if h.deleted_at.is_some() && prev.is_none() {
+            let mut am: habits::ActiveModel = h.into();
+            am = am.reset_all();
+            am.sync_seq = Set(-1);
+            am.update(&txn).await?;
+            txn.commit().await?;
+            continue;
+        }
+        let raw_payload = habit_payload(&h);
+        let (op, payload) = if h.deleted_at.is_some() {
+            (SyncOp::Delete, make_tombstone(Some(&raw_payload), Utc::now()))
+        } else {
+            (SyncOp::Upsert, raw_payload)
+        };
+        let new_ver = prev.map(|st| st.version + 1).unwrap_or(1).max(h.sync_version);
+        let actor = h.last_modified_by.or(Some(h.user_id));
+        let rec = insert_change_row(
+            &txn,
+            NewChange {
+                organization_id: org_id,
+                entity_type: "habit",
+                entity_id: h.id,
+                op,
+                version: new_ver,
+                device_id,
+                actor_user_id: actor,
+                payload: &payload,
+            },
+        )
+        .await?;
+        entities::upsert_snapshot(&txn, org_id, "habit", h.id, &payload, new_ver).await?;
+        let id = h.id;
+        let mut am: habits::ActiveModel = h.into();
+        am = am.reset_all();
+        am.sync_seq = Set(rec.seq);
+        am.sync_version = Set(new_ver);
+        am.update(&txn).await?;
+        txn.commit().await?;
+        if let Some(b) = bus {
+            b.publish(SyncEvent {
+                organization_id: org_id,
+                seq: rec.seq,
+                entity_type: "habit".into(),
+                entity_id: id,
+                op,
+            });
+        }
+        published += 1;
+    }
+
+    // 10. habit_logs
+    let dirty_logs = habit_logs::Entity::find()
+        .filter(habit_logs::Column::OrganizationId.eq(org_id))
+        .filter(habit_logs::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for l in dirty_logs {
+        let txn = db.begin().await?;
+        let prev = load_server_state(&txn, org_id, "habit_log", l.id).await?;
+        if l.deleted_at.is_some() && prev.is_none() {
+            let mut am: habit_logs::ActiveModel = l.into();
+            am = am.reset_all();
+            am.sync_seq = Set(-1);
+            am.update(&txn).await?;
+            txn.commit().await?;
+            continue;
+        }
+        let raw_payload = habit_log_payload(&l);
+        let (op, payload) = if l.deleted_at.is_some() {
+            (SyncOp::Delete, make_tombstone(Some(&raw_payload), Utc::now()))
+        } else {
+            (SyncOp::Upsert, raw_payload)
+        };
+        let new_ver = prev.map(|st| st.version + 1).unwrap_or(1).max(l.sync_version);
+        let actor = l.last_modified_by.or(Some(l.user_id));
+        let rec = insert_change_row(
+            &txn,
+            NewChange {
+                organization_id: org_id,
+                entity_type: "habit_log",
+                entity_id: l.id,
+                op,
+                version: new_ver,
+                device_id,
+                actor_user_id: actor,
+                payload: &payload,
+            },
+        )
+        .await?;
+        entities::upsert_snapshot(&txn, org_id, "habit_log", l.id, &payload, new_ver).await?;
+        let id = l.id;
+        let mut am: habit_logs::ActiveModel = l.into();
+        am = am.reset_all();
+        am.sync_seq = Set(rec.seq);
+        am.sync_version = Set(new_ver);
+        am.update(&txn).await?;
+        txn.commit().await?;
+        if let Some(b) = bus {
+            b.publish(SyncEvent {
+                organization_id: org_id,
+                seq: rec.seq,
+                entity_type: "habit_log".into(),
+                entity_id: id,
+                op,
+            });
+        }
+        published += 1;
+    }
+
+    // 11. rewards
+    let dirty_rewards = rewards::Entity::find()
+        .filter(rewards::Column::OrganizationId.eq(org_id))
+        .filter(rewards::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for r in dirty_rewards {
+        let txn = db.begin().await?;
+        let prev = load_server_state(&txn, org_id, "reward", r.id).await?;
+        if r.deleted_at.is_some() && prev.is_none() {
+            let mut am: rewards::ActiveModel = r.into();
+            am = am.reset_all();
+            am.sync_seq = Set(-1);
+            am.update(&txn).await?;
+            txn.commit().await?;
+            continue;
+        }
+        let raw_payload = reward_payload(&r);
+        let (op, payload) = if r.deleted_at.is_some() {
+            (SyncOp::Delete, make_tombstone(Some(&raw_payload), Utc::now()))
+        } else {
+            (SyncOp::Upsert, raw_payload)
+        };
+        let new_ver = prev.map(|st| st.version + 1).unwrap_or(1).max(r.sync_version);
+        let actor = r.last_modified_by.or(Some(r.user_id));
+        let rec = insert_change_row(
+            &txn,
+            NewChange {
+                organization_id: org_id,
+                entity_type: "reward",
+                entity_id: r.id,
+                op,
+                version: new_ver,
+                device_id,
+                actor_user_id: actor,
+                payload: &payload,
+            },
+        )
+        .await?;
+        entities::upsert_snapshot(&txn, org_id, "reward", r.id, &payload, new_ver).await?;
+        let id = r.id;
+        let mut am: rewards::ActiveModel = r.into();
+        am = am.reset_all();
+        am.sync_seq = Set(rec.seq);
+        am.sync_version = Set(new_ver);
+        am.update(&txn).await?;
+        txn.commit().await?;
+        if let Some(b) = bus {
+            b.publish(SyncEvent {
+                organization_id: org_id,
+                seq: rec.seq,
+                entity_type: "reward".into(),
+                entity_id: id,
+                op,
+            });
+        }
+        published += 1;
+    }
+
+    // 12. gamification_profiles
+    let dirty_profiles = gamification_profiles::Entity::find()
+        .filter(gamification_profiles::Column::OrganizationId.eq(org_id))
+        .filter(gamification_profiles::Column::SyncSeq.eq(0))
+        .all(db)
+        .await?;
+    for gp in dirty_profiles {
+        let txn = db.begin().await?;
+        let prev = load_server_state(&txn, org_id, "gamification_profile", gp.id).await?;
+        if gp.deleted_at.is_some() && prev.is_none() {
+            let mut am: gamification_profiles::ActiveModel = gp.into();
+            am = am.reset_all();
+            am.sync_seq = Set(-1);
+            am.update(&txn).await?;
+            txn.commit().await?;
+            continue;
+        }
+        let raw_payload = gamification_profile_payload(&gp);
+        let (op, payload) = if gp.deleted_at.is_some() {
+            (SyncOp::Delete, make_tombstone(Some(&raw_payload), Utc::now()))
+        } else {
+            (SyncOp::Upsert, raw_payload)
+        };
+        let new_ver = prev.map(|st| st.version + 1).unwrap_or(1).max(gp.sync_version);
+        let actor = gp.last_modified_by.or(Some(gp.user_id));
+        let rec = insert_change_row(
+            &txn,
+            NewChange {
+                organization_id: org_id,
+                entity_type: "gamification_profile",
+                entity_id: gp.id,
+                op,
+                version: new_ver,
+                device_id,
+                actor_user_id: actor,
+                payload: &payload,
+            },
+        )
+        .await?;
+        entities::upsert_snapshot(&txn, org_id, "gamification_profile", gp.id, &payload, new_ver)
+            .await?;
+        let id = gp.id;
+        let mut am: gamification_profiles::ActiveModel = gp.into();
+        am = am.reset_all();
+        am.sync_seq = Set(rec.seq);
+        am.sync_version = Set(new_ver);
+        am.update(&txn).await?;
+        txn.commit().await?;
+        if let Some(b) = bus {
+            b.publish(SyncEvent {
+                organization_id: org_id,
+                seq: rec.seq,
+                entity_type: "gamification_profile".into(),
+                entity_id: id,
+                op,
+            });
+        }
+        published += 1;
+    }
+
     Ok(published)
 }
 
@@ -1961,6 +2291,538 @@ async fn apply_ai_provider(
     Ok(())
 }
 
+fn check_owner_rbac(
+    enforce_rbac: bool,
+    actor_user_id: Option<Id>,
+    owner_user_id: Id,
+) -> KejianResult<()> {
+    if enforce_rbac && actor_user_id != Some(owner_user_id) {
+        return Err(KejianError::Forbidden(
+            "cannot modify another user's habit/reward/profile".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn apply_habit(
+    txn: &DatabaseTransaction,
+    ctx: &ApplyContext<'_>,
+    now: NaiveDateTime,
+    deleted_at: Option<NaiveDateTime>,
+    enforce_rbac: bool,
+) -> KejianResult<()> {
+    let existing = habits::Entity::find_by_id(ctx.entity_id)
+        .filter(habits::Column::OrganizationId.eq(ctx.organization_id))
+        .one(txn)
+        .await?;
+    let p = ctx.payload;
+    if ctx.op == SyncOp::Delete {
+        if let Some(m) = existing {
+            check_owner_rbac(enforce_rbac, ctx.actor_user_id, m.user_id)?;
+            let mut am: habits::ActiveModel = m.into();
+            am = am.reset_all();
+            am.deleted_at = Set(deleted_at);
+            am.updated_at = Set(Some(now));
+            am.sync_seq = Set(ctx.new_seq);
+            am.sync_version = Set(ctx.new_version);
+            am.last_modified_by = Set(ctx.actor_user_id);
+            am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+            am.update(txn).await?;
+        }
+        return Ok(());
+    }
+    let owner = opt_uuid(p, "user_id")
+        .or(ctx.actor_user_id)
+        .ok_or_else(|| KejianError::BadRequest("habit missing user_id".into()))?;
+    check_owner_rbac(enforce_rbac, ctx.actor_user_id, owner)?;
+    let color = match opt_str(p, "color") {
+        Some(c) if !c.trim().is_empty() => Some(
+            kejian_core::timeline_colors::normalize_hex_color(&c)
+                .ok_or_else(|| KejianError::BadRequest("invalid habit color".into()))?,
+        ),
+        _ => None,
+    };
+    match existing {
+        Some(m) => {
+            check_owner_rbac(enforce_rbac, ctx.actor_user_id, m.user_id)?;
+            let mut am: habits::ActiveModel = m.into();
+            am = am.reset_all();
+            if p.get("project_id").is_some() {
+                am.project_id = Set(opt_uuid(p, "project_id"));
+            }
+            if let Some(t) = opt_str(p, "title") {
+                am.title = Set(t);
+            }
+            if let Some(k) = opt_str(p, "kind") {
+                am.kind = Set(kejian_core::gamification::HabitKind::normalize(Some(&k))?);
+            }
+            if let Some(c) = opt_str(p, "cadence_rule") {
+                let norm = if c.eq_ignore_ascii_case("free") {
+                    "free".into()
+                } else {
+                    kejian_core::recurrence::normalize_recurrence_rule(Some(&c))?
+                        .unwrap_or_else(|| "daily".into())
+                };
+                am.cadence_rule = Set(norm);
+            }
+            if let Some(d) = opt_str(p, "difficulty") {
+                am.difficulty = Set(kejian_core::gamification::TaskDifficulty::normalize(Some(&d))?);
+            }
+            if p.get("target_time").is_some() {
+                am.target_time = Set(opt_str(p, "target_time"));
+            }
+            if p.get("color").is_some() {
+                am.color = Set(color);
+            }
+            if let Some(v) = opt_i32(p, "streak") {
+                am.streak = Set(v.max(0));
+            }
+            if let Some(v) = opt_i32(p, "best_streak") {
+                am.best_streak = Set(v.max(0));
+            }
+            if let Some(v) = opt_i32(p, "positive_count") {
+                am.positive_count = Set(v.max(0));
+            }
+            if let Some(v) = opt_i32(p, "negative_count") {
+                am.negative_count = Set(v.max(0));
+            }
+            if let Some(v) = opt_bool(p, "archived") {
+                am.archived = Set(v);
+            }
+            am.updated_at = Set(Some(now));
+            am.deleted_at = Set(None);
+            am.sync_seq = Set(ctx.new_seq);
+            am.sync_version = Set(ctx.new_version);
+            am.last_modified_by = Set(ctx.actor_user_id);
+            am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+            am.update(txn).await?;
+        }
+        None => {
+            let cadence = match opt_str(p, "cadence_rule") {
+                Some(c) if c.eq_ignore_ascii_case("free") => "free".into(),
+                Some(c) => kejian_core::recurrence::normalize_recurrence_rule(Some(&c))?
+                    .unwrap_or_else(|| "daily".into()),
+                None => "daily".into(),
+            };
+            habits::ActiveModel {
+                id: Set(ctx.entity_id),
+                organization_id: Set(ctx.organization_id),
+                user_id: Set(owner),
+                project_id: Set(opt_uuid(p, "project_id")),
+                title: Set(opt_str(p, "title").unwrap_or_else(|| "Habit".into())),
+                kind: Set(kejian_core::gamification::HabitKind::normalize(
+                    opt_str(p, "kind").as_deref(),
+                )?),
+                cadence_rule: Set(cadence),
+                difficulty: Set(kejian_core::gamification::TaskDifficulty::normalize(
+                    opt_str(p, "difficulty").as_deref(),
+                )?),
+                target_time: Set(opt_str(p, "target_time")),
+                color: Set(color),
+                streak: Set(opt_i32(p, "streak").unwrap_or(0).max(0)),
+                best_streak: Set(opt_i32(p, "best_streak").unwrap_or(0).max(0)),
+                positive_count: Set(opt_i32(p, "positive_count").unwrap_or(0).max(0)),
+                negative_count: Set(opt_i32(p, "negative_count").unwrap_or(0).max(0)),
+                archived: Set(opt_bool(p, "archived").unwrap_or(false)),
+                created_at: Set(Some(now)),
+                updated_at: Set(Some(now)),
+                sync_seq: Set(ctx.new_seq),
+                sync_version: Set(ctx.new_version),
+                deleted_at: Set(None),
+                last_modified_by: Set(ctx.actor_user_id),
+                last_device_id: Set(Some(ctx.device_id.to_owned())),
+            }
+            .insert(txn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn apply_habit_log(
+    txn: &DatabaseTransaction,
+    ctx: &ApplyContext<'_>,
+    now: NaiveDateTime,
+    deleted_at: Option<NaiveDateTime>,
+    enforce_rbac: bool,
+) -> KejianResult<()> {
+    let existing = habit_logs::Entity::find_by_id(ctx.entity_id)
+        .filter(habit_logs::Column::OrganizationId.eq(ctx.organization_id))
+        .one(txn)
+        .await?;
+    let p = ctx.payload;
+    if ctx.op == SyncOp::Delete {
+        if let Some(m) = existing {
+            check_owner_rbac(enforce_rbac, ctx.actor_user_id, m.user_id)?;
+            let mut am: habit_logs::ActiveModel = m.into();
+            am = am.reset_all();
+            am.deleted_at = Set(deleted_at);
+            am.updated_at = Set(Some(now));
+            am.sync_seq = Set(ctx.new_seq);
+            am.sync_version = Set(ctx.new_version);
+            am.last_modified_by = Set(ctx.actor_user_id);
+            am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+            am.update(txn).await?;
+        }
+        return Ok(());
+    }
+    let owner = opt_uuid(p, "user_id")
+        .or(ctx.actor_user_id)
+        .ok_or_else(|| KejianError::BadRequest("habit_log missing user_id".into()))?;
+    check_owner_rbac(enforce_rbac, ctx.actor_user_id, owner)?;
+    let direction = opt_str(p, "direction").unwrap_or_else(|| "pos".into());
+    if !matches!(direction.as_str(), "pos" | "neg" | "skip") {
+        return Err(KejianError::BadRequest(format!(
+            "habit_log invalid direction: {direction}"
+        )));
+    }
+    match existing {
+        Some(m) => {
+            check_owner_rbac(enforce_rbac, ctx.actor_user_id, m.user_id)?;
+            let mut am: habit_logs::ActiveModel = m.into();
+            am = am.reset_all();
+            if let Some(d) = opt_str(p, "log_date") {
+                am.log_date = Set(d);
+            }
+            am.direction = Set(direction);
+            if let Some(v) = opt_i32(p, "delta_xp") {
+                am.delta_xp = Set(v);
+            }
+            if let Some(v) = opt_i32(p, "delta_hp") {
+                am.delta_hp = Set(v);
+            }
+            if let Some(v) = opt_i32(p, "delta_coins") {
+                am.delta_coins = Set(v);
+            }
+            if p.get("note").is_some() {
+                am.note = Set(opt_str(p, "note"));
+            }
+            am.updated_at = Set(Some(now));
+            am.deleted_at = Set(None);
+            am.sync_seq = Set(ctx.new_seq);
+            am.sync_version = Set(ctx.new_version);
+            am.last_modified_by = Set(ctx.actor_user_id);
+            am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+            am.update(txn).await?;
+        }
+        None => {
+            let habit_id = opt_uuid(p, "habit_id")
+                .ok_or_else(|| KejianError::BadRequest("habit_log missing habit_id".into()))?;
+            let log_date = opt_str(p, "log_date")
+                .ok_or_else(|| KejianError::BadRequest("habit_log missing log_date".into()))?;
+            habit_logs::ActiveModel {
+                id: Set(ctx.entity_id),
+                organization_id: Set(ctx.organization_id),
+                habit_id: Set(habit_id),
+                user_id: Set(owner),
+                log_date: Set(log_date),
+                direction: Set(direction),
+                delta_xp: Set(opt_i32(p, "delta_xp").unwrap_or(0)),
+                delta_hp: Set(opt_i32(p, "delta_hp").unwrap_or(0)),
+                delta_coins: Set(opt_i32(p, "delta_coins").unwrap_or(0)),
+                note: Set(opt_str(p, "note")),
+                created_at: Set(Some(now)),
+                updated_at: Set(Some(now)),
+                sync_seq: Set(ctx.new_seq),
+                sync_version: Set(ctx.new_version),
+                deleted_at: Set(None),
+                last_modified_by: Set(ctx.actor_user_id),
+                last_device_id: Set(Some(ctx.device_id.to_owned())),
+            }
+            .insert(txn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn apply_reward(
+    txn: &DatabaseTransaction,
+    ctx: &ApplyContext<'_>,
+    now: NaiveDateTime,
+    deleted_at: Option<NaiveDateTime>,
+    enforce_rbac: bool,
+) -> KejianResult<()> {
+    let existing = rewards::Entity::find_by_id(ctx.entity_id)
+        .filter(rewards::Column::OrganizationId.eq(ctx.organization_id))
+        .one(txn)
+        .await?;
+    let p = ctx.payload;
+    if ctx.op == SyncOp::Delete {
+        if let Some(m) = existing {
+            check_owner_rbac(enforce_rbac, ctx.actor_user_id, m.user_id)?;
+            let mut am: rewards::ActiveModel = m.into();
+            am = am.reset_all();
+            am.deleted_at = Set(deleted_at);
+            am.updated_at = Set(Some(now));
+            am.sync_seq = Set(ctx.new_seq);
+            am.sync_version = Set(ctx.new_version);
+            am.last_modified_by = Set(ctx.actor_user_id);
+            am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+            am.update(txn).await?;
+        }
+        return Ok(());
+    }
+    let owner = opt_uuid(p, "user_id")
+        .or(ctx.actor_user_id)
+        .ok_or_else(|| KejianError::BadRequest("reward missing user_id".into()))?;
+    check_owner_rbac(enforce_rbac, ctx.actor_user_id, owner)?;
+    let color = match opt_str(p, "color") {
+        Some(c) if !c.trim().is_empty() => Some(
+            kejian_core::timeline_colors::normalize_hex_color(&c)
+                .ok_or_else(|| KejianError::BadRequest("invalid reward color".into()))?,
+        ),
+        _ => None,
+    };
+    match existing {
+        Some(m) => {
+            check_owner_rbac(enforce_rbac, ctx.actor_user_id, m.user_id)?;
+            let mut am: rewards::ActiveModel = m.into();
+            am = am.reset_all();
+            if let Some(t) = opt_str(p, "title") {
+                am.title = Set(t);
+            }
+            if p.get("description").is_some() {
+                am.description = Set(opt_str(p, "description"));
+            }
+            if let Some(c) = opt_i32(p, "cost_coins") {
+                am.cost_coins = Set(c.clamp(1, 100_000));
+            }
+            if let Some(rc) = opt_i32(p, "redeemed_count") {
+                am.redeemed_count = Set(rc.max(0));
+            }
+            if p.get("color").is_some() {
+                am.color = Set(color);
+            }
+            if let Some(a) = opt_bool(p, "archived") {
+                am.archived = Set(a);
+            }
+            am.updated_at = Set(Some(now));
+            am.deleted_at = Set(None);
+            am.sync_seq = Set(ctx.new_seq);
+            am.sync_version = Set(ctx.new_version);
+            am.last_modified_by = Set(ctx.actor_user_id);
+            am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+            am.update(txn).await?;
+        }
+        None => {
+            rewards::ActiveModel {
+                id: Set(ctx.entity_id),
+                organization_id: Set(ctx.organization_id),
+                user_id: Set(owner),
+                title: Set(opt_str(p, "title").unwrap_or_else(|| "雅赏".into())),
+                description: Set(opt_str(p, "description")),
+                cost_coins: Set(opt_i32(p, "cost_coins").unwrap_or(20).clamp(1, 100_000)),
+                redeemed_count: Set(opt_i32(p, "redeemed_count").unwrap_or(0).max(0)),
+                color: Set(color),
+                archived: Set(opt_bool(p, "archived").unwrap_or(false)),
+                created_at: Set(Some(now)),
+                updated_at: Set(Some(now)),
+                sync_seq: Set(ctx.new_seq),
+                sync_version: Set(ctx.new_version),
+                deleted_at: Set(None),
+                last_modified_by: Set(ctx.actor_user_id),
+                last_device_id: Set(Some(ctx.device_id.to_owned())),
+            }
+            .insert(txn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn apply_gamification_profile(
+    txn: &DatabaseTransaction,
+    ctx: &ApplyContext<'_>,
+    now: NaiveDateTime,
+    deleted_at: Option<NaiveDateTime>,
+    enforce_rbac: bool,
+) -> KejianResult<()> {
+    let p = ctx.payload;
+    let by_id = gamification_profiles::Entity::find_by_id(ctx.entity_id)
+        .filter(gamification_profiles::Column::OrganizationId.eq(ctx.organization_id))
+        .one(txn)
+        .await?;
+    if ctx.op == SyncOp::Delete {
+        let existing = match by_id {
+            Some(m) => Some(m),
+            None => match opt_uuid(p, "user_id") {
+                Some(u) => {
+                    gamification_profiles::Entity::find()
+                        .filter(gamification_profiles::Column::OrganizationId.eq(ctx.organization_id))
+                        .filter(gamification_profiles::Column::UserId.eq(u))
+                        .one(txn)
+                        .await?
+                }
+                None => None,
+            },
+        };
+        if let Some(m) = existing {
+            check_owner_rbac(enforce_rbac, ctx.actor_user_id, m.user_id)?;
+            let mut am: gamification_profiles::ActiveModel = m.into();
+            am = am.reset_all();
+            am.deleted_at = Set(deleted_at);
+            am.updated_at = Set(Some(now));
+            am.sync_seq = Set(ctx.new_seq);
+            am.sync_version = Set(ctx.new_version);
+            am.last_modified_by = Set(ctx.actor_user_id);
+            am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+            am.update(txn).await?;
+        }
+        return Ok(());
+    }
+    let owner = opt_uuid(p, "user_id")
+        .or_else(|| by_id.as_ref().map(|m| m.user_id))
+        .or(ctx.actor_user_id)
+        .ok_or_else(|| KejianError::BadRequest("gamification_profile missing user_id".into()))?;
+    let existing = match by_id {
+        Some(m) => Some(m),
+        None => {
+            gamification_profiles::Entity::find()
+                .filter(gamification_profiles::Column::OrganizationId.eq(ctx.organization_id))
+                .filter(gamification_profiles::Column::UserId.eq(owner))
+                .one(txn)
+                .await?
+        }
+    };
+    check_owner_rbac(enforce_rbac, ctx.actor_user_id, owner)?;
+    match existing {
+        Some(m) if m.id != ctx.entity_id => {
+            check_owner_rbac(enforce_rbac, ctx.actor_user_id, m.user_id)?;
+            let preserved_created_at = m.created_at;
+            let enabled = opt_bool(p, "enabled").unwrap_or(m.enabled);
+            let forgiving = opt_bool(p, "forgiving_mode").unwrap_or(m.forgiving_mode);
+            let in_level = opt_i32(p, "level").unwrap_or(m.level).max(1);
+            let in_xp = opt_i32(p, "xp").unwrap_or(m.xp).max(0);
+            // 双端各自首建不同 UUID 档案合并时保留较高品阶/修为与累计专注，避免收益被整行覆盖
+            let (level, xp) = if (in_level, in_xp) >= (m.level, m.xp) {
+                (in_level, in_xp)
+            } else {
+                (m.level, m.xp)
+            };
+            let max_hp = opt_i32(p, "max_hp").unwrap_or(m.max_hp).max(m.max_hp).max(10);
+            let hp = opt_i32(p, "hp").unwrap_or(m.hp).clamp(1, max_hp);
+            let coins = opt_i32(p, "coins").unwrap_or(m.coins).max(m.coins).max(0);
+            let focus_m = opt_i32(p, "total_focus_xp_minutes")
+                .unwrap_or(m.total_focus_xp_minutes)
+                .max(m.total_focus_xp_minutes)
+                .max(0);
+            let freeze = opt_i32(p, "streak_freeze_count")
+                .unwrap_or(m.streak_freeze_count)
+                .max(m.streak_freeze_count)
+                .max(0);
+            let last_settled = match (opt_str(p, "last_settled_date"), m.last_settled_date) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, b) => b,
+            };
+            gamification_profiles::Entity::delete_by_id(m.id)
+                .exec(txn)
+                .await?;
+            kejian_core::entities::sync_base_snapshots::Entity::delete_by_id((
+                ctx.organization_id,
+                m.id,
+            ))
+            .exec(txn)
+            .await?;
+            gamification_profiles::ActiveModel {
+                id: Set(ctx.entity_id),
+                organization_id: Set(ctx.organization_id),
+                user_id: Set(owner),
+                enabled: Set(enabled),
+                forgiving_mode: Set(forgiving),
+                level: Set(level),
+                xp: Set(xp),
+                hp: Set(hp),
+                max_hp: Set(max_hp),
+                coins: Set(coins),
+                total_focus_xp_minutes: Set(focus_m),
+                streak_freeze_count: Set(freeze),
+                last_settled_date: Set(last_settled),
+                created_at: Set(preserved_created_at),
+                updated_at: Set(Some(now)),
+                sync_seq: Set(ctx.new_seq),
+                sync_version: Set(ctx.new_version),
+                deleted_at: Set(None),
+                last_modified_by: Set(ctx.actor_user_id),
+                last_device_id: Set(Some(ctx.device_id.to_owned())),
+            }
+            .insert(txn)
+            .await?;
+        }
+        Some(m) => {
+            check_owner_rbac(enforce_rbac, ctx.actor_user_id, m.user_id)?;
+            let prev_focus_m = m.total_focus_xp_minutes;
+            let max_hp = opt_i32(p, "max_hp").unwrap_or(m.max_hp).max(10);
+            let mut am: gamification_profiles::ActiveModel = m.into();
+            am = am.reset_all();
+            if let Some(v) = opt_bool(p, "enabled") {
+                am.enabled = Set(v);
+            }
+            if let Some(v) = opt_bool(p, "forgiving_mode") {
+                am.forgiving_mode = Set(v);
+            }
+            if let Some(v) = opt_i32(p, "level") {
+                am.level = Set(v.max(1));
+            }
+            if let Some(v) = opt_i32(p, "xp") {
+                am.xp = Set(v.max(0));
+            }
+            am.max_hp = Set(max_hp);
+            if let Some(v) = opt_i32(p, "hp") {
+                am.hp = Set(v.clamp(1, max_hp));
+            }
+            if let Some(v) = opt_i32(p, "coins") {
+                am.coins = Set(v.max(0));
+            }
+            if let Some(v) = opt_i32(p, "total_focus_xp_minutes") {
+                am.total_focus_xp_minutes = Set(v.max(prev_focus_m).max(0));
+            }
+            if let Some(v) = opt_i32(p, "streak_freeze_count") {
+                am.streak_freeze_count = Set(v.max(0));
+            }
+            if p.get("last_settled_date").is_some() {
+                am.last_settled_date = Set(opt_str(p, "last_settled_date"));
+            }
+            am.updated_at = Set(Some(now));
+            am.deleted_at = Set(None);
+            am.sync_seq = Set(ctx.new_seq);
+            am.sync_version = Set(ctx.new_version);
+            am.last_modified_by = Set(ctx.actor_user_id);
+            am.last_device_id = Set(Some(ctx.device_id.to_owned()));
+            am.update(txn).await?;
+        }
+        None => {
+            let max_hp = opt_i32(p, "max_hp").unwrap_or(50).max(10);
+            gamification_profiles::ActiveModel {
+                id: Set(ctx.entity_id),
+                organization_id: Set(ctx.organization_id),
+                user_id: Set(owner),
+                enabled: Set(opt_bool(p, "enabled").unwrap_or(true)),
+                forgiving_mode: Set(opt_bool(p, "forgiving_mode").unwrap_or(false)),
+                level: Set(opt_i32(p, "level").unwrap_or(1).max(1)),
+                xp: Set(opt_i32(p, "xp").unwrap_or(0).max(0)),
+                hp: Set(opt_i32(p, "hp").unwrap_or(max_hp).clamp(1, max_hp)),
+                max_hp: Set(max_hp),
+                coins: Set(opt_i32(p, "coins").unwrap_or(0).max(0)),
+                total_focus_xp_minutes: Set(opt_i32(p, "total_focus_xp_minutes").unwrap_or(0).max(0)),
+                streak_freeze_count: Set(opt_i32(p, "streak_freeze_count").unwrap_or(1).max(0)),
+                last_settled_date: Set(opt_str(p, "last_settled_date")),
+                created_at: Set(Some(now)),
+                updated_at: Set(Some(now)),
+                sync_seq: Set(ctx.new_seq),
+                sync_version: Set(ctx.new_version),
+                deleted_at: Set(None),
+                last_modified_by: Set(ctx.actor_user_id),
+                last_device_id: Set(Some(ctx.device_id.to_owned())),
+            }
+            .insert(txn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn apply_ai_pending_action(
     txn: &DatabaseTransaction,
     ctx: &ApplyContext<'_>,
@@ -2063,7 +2925,7 @@ mod tests {
 
     #[tokio::test]
     async fn entity_type_registry_has_zero_drift() {
-        assert_eq!(EntityType::ALL.len(), 21);
+        assert_eq!(EntityType::ALL.len(), 25);
         let backend = KejianBackend::connect_memory().await.unwrap();
         let (_, org) = backend
             .bootstrap_local_user("Owner", "reg-drift@example.com", "pw123456")
@@ -2282,5 +3144,77 @@ mod tests {
             .await;
         let _ = txn.rollback().await;
         assert!(matches!(bad_res, Err(KejianError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn gamification_entities_sync_and_rbac_enforced() {
+        let backend = KejianBackend::connect_memory().await.unwrap();
+        let (alice, org) = backend
+            .bootstrap_local_user("Alice", "alice-gam@example.com", "pw123456")
+            .await
+            .unwrap();
+        let (bob, _) = backend
+            .bootstrap_local_user("Bob", "bob-gam@example.com", "pw123456")
+            .await
+            .unwrap();
+        let srv = CoreEntityApplier::server();
+        let hid = uuid::Uuid::new_v4();
+        let payload = serde_json::json!({
+            "user_id": alice.id,
+            "title": "晨读",
+            "kind": "positive",
+            "cadence_rule": "daily",
+            "difficulty": "normal",
+            "streak": 3,
+        });
+
+        // Bob 越权写入 Alice 功课 -> Forbidden
+        let txn = backend.db().begin().await.unwrap();
+        let denied = srv
+            .apply(
+                &txn,
+                ApplyContext {
+                    organization_id: org.id,
+                    entity_type: "habit",
+                    entity_id: hid,
+                    op: SyncOp::Upsert,
+                    payload: &payload,
+                    new_version: 1,
+                    new_seq: 1,
+                    device_id: "dev-b",
+                    actor_user_id: Some(bob.id),
+                },
+            )
+            .await;
+        let _ = txn.rollback().await;
+        assert!(matches!(denied, Err(KejianError::Forbidden(_))));
+
+        // Alice 自己写入成功
+        let txn = backend.db().begin().await.unwrap();
+        srv.apply(
+            &txn,
+            ApplyContext {
+                organization_id: org.id,
+                entity_type: "habit",
+                entity_id: hid,
+                op: SyncOp::Upsert,
+                payload: &payload,
+                new_version: 1,
+                new_seq: 2,
+                device_id: "dev-a",
+                actor_user_id: Some(alice.id),
+            },
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+
+        let saved = habits::Entity::find_by_id(hid)
+            .one(backend.db())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.title, "晨读");
+        assert_eq!(saved.streak, 3);
     }
 }

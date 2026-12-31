@@ -33,7 +33,7 @@ pub struct SolveOutcome {
     pub slack_minutes: HashMap<Id, i64>,
 }
 
-/// utf8proj 严重级别 → sjgl 诊断级别。
+/// utf8proj 严重级别 → kejian 诊断级别。
 fn map_severity(s: &UpSeverity) -> DiagnosticSeverity {
     match s {
         UpSeverity::Error => DiagnosticSeverity::Error,

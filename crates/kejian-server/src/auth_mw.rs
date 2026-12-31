@@ -60,7 +60,13 @@ fn required_scope_for_request(method: &axum::http::Method, path: &str) -> &'stat
             }
         }
         axum::http::Method::PUT | axum::http::Method::PATCH => "update",
-        axum::http::Method::DELETE => "delete",
+        axum::http::Method::DELETE => {
+            if path == "/mcp" {
+                "read"
+            } else {
+                "delete"
+            }
+        }
         _ => "read",
     }
 }

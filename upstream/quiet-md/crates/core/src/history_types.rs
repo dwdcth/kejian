@@ -1,5 +1,5 @@
 //! The history source types, upstream `git_export`'s (docs/design/history-and-sync.md
-//! §6.1): one point of a history, and where a history comes from. The sjgl trim
+//! §6.1): one point of a history, and where a history comes from. The kejian trim
 //! removed the Git-export half (it pulled `gix`); the engine (`history_ops`)
 //! and the store's tests keep these, source-agnostic as they are.
 
