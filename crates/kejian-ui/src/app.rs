@@ -231,6 +231,7 @@ pub struct KejianApp {
     pub provider_url_draft: String,
     pub provider_model_draft: String,
     pub provider_key_draft: String,
+    pub new_org_name_draft: String,
     pub api_token_name_draft: String,
     pub api_token_scope_write: bool,
     pub last_issued_api_token: Option<(String, String, String)>,
@@ -471,6 +472,7 @@ impl KejianApp {
             provider_url_draft: String::new(),
             provider_model_draft: String::new(),
             provider_key_draft: String::new(),
+            new_org_name_draft: String::new(),
             api_token_name_draft: String::new(),
             api_token_scope_write: true,
             last_issued_api_token: None,
@@ -3911,6 +3913,50 @@ impl KejianApp {
         });
     }
 
+    pub fn create_organization(&mut self) {
+        if self.db_connect_error.is_some() {
+            self.push_toast(
+                ToastTone::Danger,
+                "本地数据库未连接，无法新建工作空间，请先处理上方错误提示",
+            );
+            return;
+        }
+        let name = self.new_org_name_draft.trim().to_string();
+        if name.is_empty() {
+            self.push_toast(ToastTone::Warning, "请输入工作空间名称");
+            return;
+        }
+        if name.chars().count() > 80 {
+            self.push_toast(ToastTone::Warning, "工作空间名称不能超过 80 个字符");
+            return;
+        }
+        self.new_org_name_draft.clear();
+        self.flush_dirty_note_if_needed();
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::CreateOrganization { name });
+        } else {
+            let sys_cur = crate::platform::default_currency_for_system().to_string();
+            let id = uuid::Uuid::new_v4();
+            self.snap.orgs.push(crate::state::OrgVm {
+                id,
+                name: name.clone(),
+                currency: sys_cur,
+                currency_customized: false,
+                allow_multiple_running_timers: true,
+                allow_overlapping_entries: true,
+                default_daily_capacity_minutes: 480,
+                workday_start: "09:00".into(),
+                workday_end: "18:00".into(),
+            });
+            self.snap.active_org_id = id;
+            self.loaded_org_id = Some(id);
+            self.push_toast(
+                ToastTone::Success,
+                format!("演示模式已新建并切换至工作空间：{name}"),
+            );
+        }
+    }
+
     pub fn update_org_currency(&mut self, currency: Option<String>) {
         let resolved = currency
             .as_deref()
@@ -6868,6 +6914,83 @@ mod tests {
             .flatten()
             .any(|e| e.file_name().to_string_lossy().starts_with("kejian.sqlite.bak."));
         assert!(has_bak, "BackupAndResetDb must preserve old db as .bak.<ts>");
+
+        let _ = worker_tx.send(crate::bus::WorkerCmd::Shutdown);
+        handle.join().expect("join worker");
+    }
+
+    #[test]
+    fn worker_create_organization_persists_switches_and_validates() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("kejian.sqlite");
+        let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+        let (tx_msg, rx_msg) = std::sync::mpsc::channel();
+        let bus = crate::bus::UiBus::new(tx_msg, cpui::Waker::new(|| {}));
+        let (worker_tx, handle) = crate::worker::spawn_worker(bus);
+        worker_tx
+            .send(crate::bus::WorkerCmd::ConnectAndLoad {
+                database_url: db_url,
+                active_org_id: None,
+            })
+            .expect("send connect");
+
+        let recv_snap = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if let Ok(msg) = rx_msg.recv_timeout(std::time::Duration::from_millis(200))
+                    && let crate::bus::AppMsg::SnapshotLoaded(s) = msg
+                {
+                    return s;
+                }
+            }
+            panic!("timed out waiting for SnapshotLoaded");
+        };
+
+        let mut app = KejianApp::new(UiSettings::default(), None);
+        app.headless_demo = true;
+
+        let initial = recv_snap();
+        assert_eq!(initial.orgs.len(), 1);
+        let default_org_id = initial.orgs[0].id;
+        app.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(initial));
+
+        worker_tx
+            .send(crate::bus::WorkerCmd::CreateOrganization {
+                name: "产品研发空间".into(),
+            })
+            .expect("send create_org");
+        let after = recv_snap();
+        assert_eq!(after.orgs.len(), 2);
+        assert_eq!(after.orgs[0].id, default_org_id, "personal org should stay first");
+        assert_eq!(after.orgs[1].name, "产品研发空间");
+        let new_org_id = after.orgs[1].id;
+        assert_eq!(after.active_org_id, new_org_id);
+        assert!(!after.orgs[1].currency_customized);
+        assert_eq!(after.members.len(), 1);
+        assert_eq!(after.members[0].role, "owner");
+
+        app.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(after));
+        assert_eq!(app.loaded_org_id, Some(new_org_id));
+        assert_eq!(app.settings.active_org_id, Some(new_org_id));
+
+        // 空白名称必须被后台拒绝且返回 Error
+        worker_tx
+            .send(crate::bus::WorkerCmd::CreateOrganization {
+                name: "   ".into(),
+            })
+            .expect("send blank create_org");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got_err = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(msg) = rx_msg.recv_timeout(std::time::Duration::from_millis(200))
+                && matches!(msg, crate::bus::AppMsg::Error(_))
+            {
+                got_err = true;
+                break;
+            }
+        }
+        assert!(got_err, "blank org name must emit AppMsg::Error");
 
         let _ = worker_tx.send(crate::bus::WorkerCmd::Shutdown);
         handle.join().expect("join worker");

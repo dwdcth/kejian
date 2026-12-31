@@ -1799,6 +1799,9 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
             bus.toast(ToastTone::Success, "组织计时策略已保存");
             reload_and_send(st, bus).await?;
         }
+        WorkerCmd::CreateOrganization { name } => {
+            Box::pin(handle_create_org_cmd(st, name, bus)).await?;
+        }
         WorkerCmd::UpdateOrgCurrency { currency } => {
             Box::pin(handle_org_currency_cmd(st, currency, bus)).await?;
         }
@@ -2609,6 +2612,56 @@ async fn handle_create_task_quick_cmd(
     reload_and_send(st, bus).await
 }
 
+async fn handle_create_org_cmd(
+    st: &mut WorkerState,
+    name: String,
+    bus: &UiBus,
+) -> KejianResult<()> {
+    let (backend, _, user_id, _) = require_ctx(st)?;
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(KejianError::BadRequest("工作空间名称不能为空".into()));
+    }
+    if trimmed.chars().count() > 80 {
+        return Err(KejianError::BadRequest("工作空间名称不能超过 80 个字符".into()));
+    }
+    let user = users::Entity::find_by_id(user_id)
+        .one(backend.db())
+        .await?
+        .ok_or_else(|| KejianError::NotFound("当前用户不存在".into()))?;
+    let sys_cur = crate::platform::default_currency_for_system();
+    let org = backend
+        .repos()
+        .create_organization(
+            trimmed,
+            &user,
+            false,
+            Some(sys_cur),
+            &kejian_core::repository::LocalizationDefaults::default(),
+        )
+        .await?;
+    backend
+        .repos()
+        .switch_current_organization(&user, org.id)
+        .await?;
+    let member = members::Entity::find()
+        .filter(members::Column::OrganizationId.eq(org.id))
+        .filter(members::Column::UserId.eq(user.id))
+        .filter(members::Column::DeletedAt.is_null())
+        .one(backend.db())
+        .await?
+        .ok_or_else(|| KejianError::Internal("创建工作空间后未找到所有者成员记录".into()))?;
+    st.org_id = Some(org.id);
+    st.user_id = Some(user.id);
+    st.member_id = Some(member.id);
+    st.last_preview = None;
+    bus.toast(
+        ToastTone::Success,
+        format!("已新建并切换至工作空间：{}", org.name),
+    );
+    reload_and_send(st, bus).await
+}
+
 async fn handle_org_currency_cmd(
     st: &mut WorkerState,
     currency: Option<String>,
@@ -2711,7 +2764,7 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
         .all(db)
         .await?;
     let mut seen_org_ids = std::collections::HashSet::new();
-    let mut orgs: Vec<OrgVm> = Vec::new();
+    let mut org_entries: Vec<((bool, Option<NaiveDateTime>, String, Id), OrgVm)> = Vec::new();
     for u in &all_users {
         for (_, o) in backend.repos().memberships_of_user(u.id).await? {
             if seen_org_ids.insert(o.id) {
@@ -2727,20 +2780,26 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
                     .await?
                     .and_then(|s| s.value_json.as_bool())
                     .unwrap_or(false);
-                orgs.push(OrgVm {
-                    id: o.id,
-                    name: o.name,
-                    currency: o.currency,
-                    currency_customized,
-                    allow_multiple_running_timers: o.allow_multiple_running_timers,
-                    allow_overlapping_entries: o.allow_overlapping_entries,
-                    default_daily_capacity_minutes: o.default_daily_capacity_minutes,
-                    workday_start: o.workday_start,
-                    workday_end: o.workday_end,
-                });
+                let sort_key = (!o.personal_team, o.created_at, o.name.clone(), o.id);
+                org_entries.push((
+                    sort_key,
+                    OrgVm {
+                        id: o.id,
+                        name: o.name,
+                        currency: o.currency,
+                        currency_customized,
+                        allow_multiple_running_timers: o.allow_multiple_running_timers,
+                        allow_overlapping_entries: o.allow_overlapping_entries,
+                        default_daily_capacity_minutes: o.default_daily_capacity_minutes,
+                        workday_start: o.workday_start,
+                        workday_end: o.workday_end,
+                    },
+                ));
             }
         }
     }
+    org_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let orgs: Vec<OrgVm> = org_entries.into_iter().map(|(_, vm)| vm).collect();
     let active_org = orgs.iter().find(|o| o.id == org_id);
     let daily_cap = active_org
         .map(|o| o.default_daily_capacity_minutes)

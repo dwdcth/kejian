@@ -52,6 +52,9 @@ pub enum WorkerCmd {
     BackupAndResetDb {
         database_url: String,
     },
+    CreateOrganization {
+        name: String,
+    },
     SwitchOrg(Id),
     QuickCapture(String),
     CreateTaskQuick(QuickTaskInput),

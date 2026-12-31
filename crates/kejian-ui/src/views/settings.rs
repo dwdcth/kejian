@@ -41,6 +41,8 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
 fn render_team(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let border = t.border;
+    let mut create_org = false;
+    let mut switch_org_to: Option<kejian_core::Id> = None;
     let mut copy_secret: Option<String> = None;
     let mut copy_mcp_stdio: Option<String> = None;
     let mut copy_mcp_http: Option<String> = None;
@@ -49,6 +51,8 @@ fn render_team(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let mut dismiss_issued = false;
     let mut change_currency: Option<Option<String>> = None;
 
+    let active_org_id = app.snap.active_org_id;
+    let org_count = app.snap.orgs.len();
     let (active_org_name, active_currency, active_currency_customized) = app
         .active_org()
         .map(|o| (o.name.clone(), o.currency.clone(), o.currency_customized))
@@ -78,16 +82,81 @@ fn render_team(app: &mut KejianApp, ui: &mut Ui<'_>) {
     };
 
     ui.column().w_fill().gap(12).children(|ui| {
-        // 工作空间与默认币种
+        // 工作空间管理（新建 / 切换 / 币种）
         ui.container(card_style(&t)).children(|ui| {
             ui.row().w_fill().items_center().justify_between().children(|ui| {
-                ui.text("工作空间与币种").text_size(15).font_semibold();
-                ui.badge(&active_org_name).primary();
+                ui.text("工作空间管理").text_size(15).font_semibold();
+                ui.badge(format!("{org_count} 个工作空间")).primary();
             });
+            ui.text("支持创建多个独立工作空间（任务、时间轴、笔记、排班与报表彼此隔离），可随时切换。")
+                .text_sm()
+                .muted();
+            divider_h(ui, border);
+
+            // 新建工作空间输入条
+            let can_create_org = !app.new_org_name_draft.trim().is_empty();
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                let inp = ui
+                    .text_input(&mut app.new_org_name_draft)
+                    .placeholder("新工作空间名称，如：研发团队 / 个人副业")
+                    .small()
+                    .w_fill();
+                if inp.submitted() && can_create_org {
+                    create_org = true;
+                }
+                let btn = ui
+                    .button("新建工作空间")
+                    .primary()
+                    .small()
+                    .icon(IconName::Plus)
+                    .disabled(!can_create_org);
+                let btn = if can_create_org {
+                    btn
+                } else {
+                    btn.tooltip("请先输入工作空间名称")
+                };
+                if btn.clicked() && can_create_org {
+                    create_org = true;
+                }
+            });
+
+            // 工作空间列表
+            for org in &app.snap.orgs {
+                let is_active = org.id == active_org_id;
+                let cur_label = kejian_core::permissions::currency_label_zh(&org.currency);
+                let org_id = org.id;
+                ui.key(org_id, |ui| {
+                    ui.row()
+                        .w_fill()
+                        .px(10)
+                        .py(8)
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .bg(t.muted)
+                        .rounded(t.radius_sm)
+                        .children(|ui| {
+                            ui.column().gap(2).children(|ui| {
+                                ui.text(&org.name).text_sm().font_semibold();
+                                ui.text(format!("{cur_label} ({})", org.currency))
+                                    .text_sm()
+                                    .muted();
+                            });
+                            if is_active {
+                                ui.badge("当前工作空间").primary();
+                            } else if ui.button("切换").outline().small().clicked() {
+                                switch_org_to = Some(org_id);
+                            }
+                        });
+                });
+            }
+
             divider_h(ui, border);
             ui.row().w_fill().items_center().justify_between().gap(10).children(|ui| {
                 ui.column().gap(2).children(|ui| {
-                    ui.text("金额币种").text_sm().font_semibold();
+                    ui.text(format!("当前工作空间币种（{active_org_name}）"))
+                        .text_sm()
+                        .font_semibold();
                     ui.text("默认随系统语言自动匹配（如简体中文为人民币），也可手动指定。")
                         .text_sm()
                         .muted();
@@ -363,6 +432,12 @@ fn render_team(app: &mut KejianApp, ui: &mut Ui<'_>) {
         });
     });
 
+    if create_org {
+        app.create_organization();
+    }
+    if let Some(oid) = switch_org_to {
+        app.switch_org(oid);
+    }
     if let Some(cur) = change_currency {
         app.update_org_currency(cur);
     }
