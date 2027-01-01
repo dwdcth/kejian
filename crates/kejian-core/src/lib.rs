@@ -54,8 +54,8 @@ pub mod twofactor;
 pub use contracts::{
     note_entity_ref_id, AnchorId, ChangeRecord, ConflictPayload, ConflictRecord, DirectiveKind,
     EntityLineChange, EntityLineUpdate, Id, Ms, NoteDirective, NoteDirectiveText, PendingAction,
-    PullResponse, PushOutcome, PushRequest, PushResult, Resolution, RiskLevel, SyncEvent, SyncOp,
-    TimeRange, Tool, ToolContext, Ts,
+    PullResponse, PushOutcome, PushRequest, PushResult, RemoteSyncStatus, Resolution, RiskLevel,
+    SyncEvent, SyncInventory, SyncOp, TimeRange, Tool, ToolContext, Ts,
 };
 pub use enums::{ConflictStatus, DepType, EntityType, NoteFormat, NoteVisibility, TaskStatus};
 pub use error::{KejianError, KejianResult};

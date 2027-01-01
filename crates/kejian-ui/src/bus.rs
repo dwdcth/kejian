@@ -63,6 +63,7 @@ pub enum WorkerCmd {
         project_id: Option<Id>,
         task_id: Option<Id>,
         project_name_hint: Option<String>,
+        create_linked_task: bool,
     },
     StartDirectiveTimer {
         note_id: Id,
@@ -80,15 +81,30 @@ pub enum WorkerCmd {
         end: Option<chrono::DateTime<chrono::Utc>>,
         color_override: Option<u32>,
         project_name_hint: Option<String>,
+        create_linked_task: bool,
     },
     UpdateTimeEntry {
         entry_id: Id,
         title: Option<String>,
         project_id: Option<Option<Id>>,
+        task_id: Option<Option<Id>>,
         start: Option<chrono::DateTime<chrono::Utc>>,
         end: Option<Option<chrono::DateTime<chrono::Utc>>>,
         color_override: Option<Option<u32>>,
         project_name_hint: Option<String>,
+        create_linked_task: bool,
+    },
+    ScheduleTask {
+        task_id: Id,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        pin: bool,
+    },
+    UnscheduleTask {
+        task_id: Id,
+    },
+    PromoteTimeEntryToTask {
+        entry_id: Id,
     },
     CreateProject {
         name: String,
@@ -193,6 +209,13 @@ pub enum WorkerCmd {
         tags: Vec<String>,
     },
     SetReportGroupBy(String),
+    LoadNoteDetail {
+        note_id: Id,
+    },
+    SearchNoteBodies {
+        query: String,
+        seq: u64,
+    },
     RenameNote {
         note_id: Id,
         title: String,
@@ -234,9 +257,26 @@ pub enum WorkerCmd {
         remote_url: String,
         token: String,
     },
+    PublishLocalOrgAndBind {
+        remote_url: String,
+        token: String,
+        org_id: Id,
+        sync_after: bool,
+    },
+    BindExistingRemoteOrg {
+        remote_url: String,
+        token: String,
+        target_org_id: Id,
+        sync_after: bool,
+    },
     SyncNow {
         remote_url: String,
         token: String,
+    },
+    ProbeSyncStatus {
+        remote_url: String,
+        token: String,
+        manual: bool,
     },
     RefreshSnapshot,
     ConfigureAutoSync {
@@ -301,9 +341,30 @@ pub enum WorkerCmd {
         dpr: f32,
     },
     DecodeNoteImage {
+        note_id: Option<Id>,
         url: String,
+        remote_mode: crate::config::RemoteImageMode,
     },
+    RewriteNoteImageUrl {
+        note_id: Id,
+        from_url: String,
+        to_url: String,
+    },
+    ClearRemoteImageCache,
     Shutdown,
+}
+
+/// 单篇笔记元数据增量补丁（用于改名/置顶/移动/标签/自动提取开关，避免全量重载万篇笔记）。
+pub struct NoteHeaderPatch {
+    pub id: Id,
+    pub title: String,
+    pub parent_note_id: Option<Id>,
+    pub pinned: bool,
+    pub archived: bool,
+    pub visibility: String,
+    pub tags: Vec<String>,
+    pub auto_extract_tasks: bool,
+    pub updated_label: String,
 }
 
 /// 后台 Tokio worker 线程 → UI 线程的回传事件。
@@ -314,6 +375,8 @@ pub enum AppMsg {
     ImportFinished(ImportSummary),
     ExportFinished { path: String, summary: String },
     SyncFinished { message: String, ok: bool },
+    SyncProgress(Box<crate::state::SyncProgressVm>),
+    SyncBindChoiceRequired(Box<crate::state::SyncBindChoiceVm>),
     RemoteBound { org_id: Id },
     ConflictResolved(Id),
     NoteSaved {
@@ -329,13 +392,35 @@ pub enum AppMsg {
         error: String,
     },
     NoteCreated { note_id: Id, is_folder: bool },
+    NoteHeaderPatched(Box<NoteHeaderPatch>),
+    NoteDetailLoaded {
+        note_id: Id,
+        title: String,
+        body: String,
+        format: kejian_core::NoteFormat,
+        revisions: Vec<crate::state::NoteRevisionVm>,
+        backlinks: Vec<(Id, String, String)>,
+        mentions: Vec<(Id, String, String)>,
+    },
+    NoteBacklinksLoaded {
+        note_id: Id,
+        backlinks: Vec<(Id, String, String)>,
+        mentions: Vec<(Id, String, String)>,
+    },
+    NoteSearchHits {
+        seq: u64,
+        query: String,
+        ids: Vec<Id>,
+    },
     NoteImageSaved { url: String, caption: Option<String> },
     DiagramRendered {
         key: u64,
         result: Result<(kejian_notes::RasterizedBitmap, bool), String>,
     },
     NoteImageDecoded {
+        note_id: Option<Id>,
         url: String,
+        persisted_local_url: Option<String>,
         decoded: Option<(u32, u32, Vec<u8>)>,
     },
     AiReply { text: String },

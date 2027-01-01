@@ -11,6 +11,7 @@ pub mod hotkey;
 pub mod icon;
 pub mod notify;
 pub mod platform;
+pub mod remote_image;
 pub mod rich_canvas;
 pub mod state;
 pub mod sync_engine;

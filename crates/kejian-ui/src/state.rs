@@ -195,7 +195,96 @@ pub struct AdaptiveLayout {
     pub main_padding: f32,
 }
 
+/// 已打开笔记页签的总上限（超出后自动淘汰最久未用）。
+pub const MAX_OPEN_NOTE_TABS: usize = 16;
+
+/// 计算单行 Chrome 风格笔记页签栏的 `(最大可见页签数, 单个页签固定宽度)`。
+pub fn compute_note_tab_layout(avail_w: f32, total_tabs: usize) -> (usize, f32) {
+    const STRIP_PAD_X: f32 = 8.0;
+    const TAB_GAP: f32 = 4.0;
+    const TAB_MIN_W: f32 = 132.0;
+    const TAB_MAX_W: f32 = 168.0;
+    const OVERFLOW_RESERVE: f32 = 64.0;
+    const MAX_VISIBLE_TABS: usize = 8;
+
+    let inner_w = (avail_w - STRIP_PAD_X).max(TAB_MIN_W);
+    let fit_all = (((inner_w + TAB_GAP) / (TAB_MIN_W + TAB_GAP))
+        .floor()
+        .max(1.0) as usize)
+        .min(MAX_VISIBLE_TABS);
+
+    if total_tabs <= fit_all {
+        let n = total_tabs.max(1);
+        let tab_w = ((inner_w - TAB_GAP * n.saturating_sub(1) as f32) / n as f32)
+            .clamp(TAB_MIN_W, TAB_MAX_W);
+        (fit_all, tab_w)
+    } else {
+        let tabs_w = (inner_w - OVERFLOW_RESERVE).max(TAB_MIN_W);
+        let max_vis = (((tabs_w + TAB_GAP) / (TAB_MIN_W + TAB_GAP))
+            .floor()
+            .max(1.0) as usize)
+            .min(MAX_VISIBLE_TABS);
+        let tab_w = ((tabs_w - TAB_GAP * max_vis.saturating_sub(1) as f32) / max_vis as f32)
+            .clamp(TAB_MIN_W, TAB_MAX_W);
+        (max_vis, tab_w)
+    }
+}
+
+/// 切分单行可见页签索引与隐藏溢出页签索引（默认取末尾最近打开项，并保证当前激活页签可见；隐藏列表按最近倒序）。
+pub fn slice_visible_note_tabs(
+    total: usize,
+    selected_idx: Option<usize>,
+    max_visible: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let cap = max_visible.max(1);
+    if total <= cap {
+        return ((0..total).collect(), Vec::new());
+    }
+    let mut start = total - cap;
+    let mut end = total;
+    if let Some(sel) = selected_idx
+        && sel < total
+        && sel < start
+    {
+        start = sel;
+        end = (sel + cap).min(total);
+    }
+    let visible: Vec<usize> = (start..end).collect();
+    let hidden: Vec<usize> = (0..total)
+        .filter(|i| *i < start || *i >= end)
+        .rev()
+        .collect();
+    (visible, hidden)
+}
+
+/// 按 Unicode 字符数安全截断并追加省略号（严禁按字节切片）。
+pub fn truncate_chars_ellipsis(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let keep: String = prefix.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{keep}…")
+    } else {
+        prefix
+    }
+}
+
 impl AdaptiveLayout {
+    /// 中栏主内容可用宽度（扣除已内联的左右栏、分隔条、内边距与滚动条余量）。
+    pub fn center_content_width(&self) -> f32 {
+        let mut w = self.win_w;
+        if self.show_left_inline {
+            w -= self.left_w + 6.0;
+        }
+        if self.show_right_inline {
+            w -= self.right_w + 6.0;
+        }
+        (w - self.main_padding * 2.0 - 16.0).max(260.0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn compute(
         win_w: f32,
@@ -314,7 +403,184 @@ pub fn matches_workbench_scope(tk: &TaskVm, scope: WorkbenchScope) -> bool {
     }
 }
 
-/// 纯函数：按状态筛选与关键词匹配任务（匹配标题、项目名或标签）。
+pub(crate) fn is_pinyin_token(q_lower: &str) -> bool {
+    q_lower.bytes().any(|b| b.is_ascii_lowercase())
+        && q_lower
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// 懒加载并按 `notes_rev` 缓存的单篇笔记搜索元数据（预计算小写标题/标签与拼音序列）。
+pub struct NoteSearchMeta {
+    pub title_lower: String,
+    pub title_spelling: Option<kejian_notes::fdl_core::spell::Spelling>,
+    pub tags_lower: Vec<String>,
+}
+
+impl NoteSearchMeta {
+    pub fn from_note(n: &NoteVm) -> Self {
+        Self {
+            title_lower: n.title.to_lowercase(),
+            title_spelling: kejian_notes::fdl_core::spell::spelling(&n.title),
+            tags_lower: n.tags.iter().map(|t| t.to_lowercase()).collect(),
+        }
+    }
+}
+
+/// 解析后的多词搜索查询：按 Unicode 空白（含全角空格）拆词并去重，支持 AND 与拼音候选判定。
+#[derive(Debug, Clone, Default)]
+pub struct ParsedQuery {
+    pub terms: Vec<String>,
+    pub term_can_pinyin: Vec<bool>,
+}
+
+impl ParsedQuery {
+    pub fn parse(raw: &str) -> Self {
+        let mut terms: Vec<String> = Vec::new();
+        let mut term_can_pinyin: Vec<bool> = Vec::new();
+        for tok in raw.split_whitespace() {
+            let low = tok.to_lowercase();
+            if !terms.contains(&low) {
+                let can_py = is_pinyin_token(&low);
+                terms.push(low);
+                term_can_pinyin.push(can_py);
+            }
+        }
+        Self {
+            terms,
+            term_can_pinyin,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    pub fn matches_text(
+        &self,
+        text_lower: &str,
+        spelling: Option<&kejian_notes::fdl_core::spell::Spelling>,
+    ) -> bool {
+        self.terms
+            .iter()
+            .zip(self.term_can_pinyin.iter())
+            .all(|(t, &can_py)| {
+                text_lower.contains(t.as_str())
+                    || (can_py && spelling.is_some_and(|s| s.finds(t)))
+            })
+    }
+
+    pub fn matches_text_uncached(&self, text: &str) -> bool {
+        if self.terms.is_empty() {
+            return true;
+        }
+        let lower = text.to_lowercase();
+        self.terms
+            .iter()
+            .zip(self.term_can_pinyin.iter())
+            .all(|(t, &can_py)| {
+                lower.contains(t.as_str())
+                    || (can_py && kejian_notes::fdl_core::spell::matches(text, t))
+            })
+    }
+
+    pub fn matches_pair_uncached(&self, label: &str, hint: &str) -> bool {
+        if self.terms.is_empty() {
+            return true;
+        }
+        let l_low = label.to_lowercase();
+        let h_low = hint.to_lowercase();
+        self.terms
+            .iter()
+            .zip(self.term_can_pinyin.iter())
+            .all(|(t, &can_py)| {
+                l_low.contains(t.as_str())
+                    || h_low.contains(t.as_str())
+                    || (can_py
+                        && (kejian_notes::fdl_core::spell::matches(label, t)
+                            || kejian_notes::fdl_core::spell::matches(hint, t)))
+            })
+    }
+
+    fn matches_note_inner(&self, n: &NoteVm, meta: Option<&NoteSearchMeta>, include_body: bool) -> bool {
+        if self.terms.is_empty() {
+            return true;
+        }
+        let title_lower_owned;
+        let title_lower = match meta {
+            Some(m) => m.title_lower.as_str(),
+            None => {
+                title_lower_owned = n.title.to_lowercase();
+                title_lower_owned.as_str()
+            }
+        };
+        let mut body_lower_opt: Option<String> = None;
+        self.terms
+            .iter()
+            .zip(self.term_can_pinyin.iter())
+            .all(|(t, &can_py)| {
+                if let Some(tag_q) = kejian_notes::fdl_core::search::tag_term(t) {
+                    let tag_py = is_pinyin_token(tag_q);
+                    return match meta {
+                        Some(m) => m.tags_lower.iter().zip(n.tags.iter()).any(|(tl, orig)| {
+                            tl.contains(tag_q)
+                                || (tag_py
+                                    && kejian_notes::fdl_core::spell::matches(orig, tag_q))
+                        }),
+                        None => n.tags.iter().any(|orig| {
+                            orig.to_lowercase().contains(tag_q)
+                                || (tag_py
+                                    && kejian_notes::fdl_core::spell::matches(orig, tag_q))
+                        }),
+                    };
+                }
+                if title_lower.contains(t.as_str()) {
+                    return true;
+                }
+                if can_py {
+                    let py_hit = match meta {
+                        Some(m) => m.title_spelling.as_ref().is_some_and(|s| s.finds(t)),
+                        None => kejian_notes::fdl_core::spell::matches(&n.title, t),
+                    };
+                    if py_hit {
+                        return true;
+                    }
+                }
+                let tag_hit = match meta {
+                    Some(m) => m.tags_lower.iter().zip(n.tags.iter()).any(|(tl, orig)| {
+                        tl.contains(t.as_str())
+                            || (can_py && kejian_notes::fdl_core::spell::matches(orig, t))
+                    }),
+                    None => n.tags.iter().any(|orig| {
+                        orig.to_lowercase().contains(t.as_str())
+                            || (can_py && kejian_notes::fdl_core::spell::matches(orig, t))
+                    }),
+                };
+                if tag_hit {
+                    return true;
+                }
+                if include_body && n.body_loaded {
+                    let bl = body_lower_opt.get_or_insert_with(|| n.body.to_lowercase());
+                    if bl.contains(t.as_str()) {
+                        return true;
+                    }
+                }
+                false
+            })
+    }
+
+    /// 匹配笔记（标题 + 拼音 + 标签 + 已加载正文）。
+    pub fn matches_note(&self, n: &NoteVm, meta: Option<&NoteSearchMeta>) -> bool {
+        self.matches_note_inner(n, meta, true)
+    }
+
+    /// 仅匹配笔记元数据（标题 + 拼音 + 标签），不受 `body_loaded` 影响（供 `⌘K` 等入口保持确定性）。
+    pub fn matches_note_meta_only(&self, n: &NoteVm, meta: Option<&NoteSearchMeta>) -> bool {
+        self.matches_note_inner(n, meta, false)
+    }
+}
+
+/// 纯函数：按状态筛选与关键词匹配任务（支持多词 AND 与拼音，匹配标题、项目名或标签）。
 pub fn matches_task_filter(tk: &TaskVm, filter: TaskFilter, query: &str) -> bool {
     let status_ok = match filter {
         TaskFilter::All => true,
@@ -328,13 +594,35 @@ pub fn matches_task_filter(tk: &TaskVm, filter: TaskFilter, query: &str) -> bool
     if !status_ok {
         return false;
     }
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+    let pq = ParsedQuery::parse(query);
+    if pq.is_empty() {
         return true;
     }
-    tk.title.to_lowercase().contains(&q)
-        || tk.project_name.to_lowercase().contains(&q)
-        || tk.tags.iter().any(|tg| tg.to_lowercase().contains(&q))
+    let title_low = tk.title.to_lowercase();
+    let proj_low = tk.project_name.to_lowercase();
+    let tags_low: Vec<String> = tk.tags.iter().map(|tg| tg.to_lowercase()).collect();
+    pq.terms
+        .iter()
+        .zip(pq.term_can_pinyin.iter())
+        .all(|(t, &can_py)| {
+            if let Some(tag_q) = kejian_notes::fdl_core::search::tag_term(t) {
+                let tag_py = is_pinyin_token(tag_q);
+                return tags_low.iter().zip(tk.tags.iter()).any(|(tl, orig)| {
+                    tl.contains(tag_q)
+                        || (tag_py && kejian_notes::fdl_core::spell::matches(orig, tag_q))
+                });
+            }
+            title_low.contains(t.as_str())
+                || proj_low.contains(t.as_str())
+                || tags_low.iter().any(|tl| tl.contains(t.as_str()))
+                || (can_py
+                    && (kejian_notes::fdl_core::spell::matches(&tk.title, t)
+                        || kejian_notes::fdl_core::spell::matches(&tk.project_name, t)
+                        || tk
+                            .tags
+                            .iter()
+                            .any(|orig| kejian_notes::fdl_core::spell::matches(orig, t))))
+        })
 }
 
 /// 快速添加任务栏弹出的内联选项面板类型（对齐 Super Productivity）。
@@ -545,14 +833,18 @@ impl Default for TimelineColorModalState {
     }
 }
 
+/// 时间记录弹窗「关联待办」选项哨兵：同步创建或匹配同名待办。
+pub const TASK_LINK_CREATE: &str = "__create__";
+
 /// 时间记录新建/编辑弹窗表单状态（TimeTagger 风格快速补录与微调）。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TimeRecordModalState {
     pub editing_id: Option<Id>,
     pub editing_was_completed: bool,
     pub mode: TimeRecordMode,
     pub description: String,
     pub project_id_str: String,
+    pub task_link_choice: String,
     pub date_str: String,
     pub end_date_str: String,
     pub start_hhmm: String,
@@ -562,6 +854,28 @@ pub struct TimeRecordModalState {
     pub focus_desc_req: bool,
     pub color_override: Option<u32>,
     pub color_hex_draft: String,
+}
+
+impl Default for TimeRecordModalState {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            editing_was_completed: false,
+            mode: TimeRecordMode::default(),
+            description: String::new(),
+            project_id_str: String::new(),
+            task_link_choice: TASK_LINK_CREATE.to_string(),
+            date_str: String::new(),
+            end_date_str: String::new(),
+            start_hhmm: String::new(),
+            end_hhmm: String::new(),
+            duration_str: String::new(),
+            helper_tab: None,
+            focus_desc_req: false,
+            color_override: None,
+            color_hex_draft: String::new(),
+        }
+    }
 }
 
 impl TimeRecordModalState {
@@ -579,6 +893,7 @@ pub struct RunningTimerVm {
     pub title: String,
     pub project: String,
     pub elapsed_secs: i64,
+    pub started_at: chrono::DateTime<chrono::Utc>,
     pub started_hhmm: String,
     pub color: u32,
 }
@@ -736,6 +1051,7 @@ pub struct NoteVm {
     pub title: String,
     pub visibility: String,
     pub body: String,
+    pub body_loaded: bool,
     pub project_id: Option<Id>,
     pub project_name: Option<String>,
     pub task_id: Option<Id>,
@@ -780,6 +1096,28 @@ pub fn build_note_tree_rows(
     expanded: &HashSet<Id>,
     search: &str,
 ) -> Vec<NoteTreeRow> {
+    build_note_tree_rows_with_hits(notes, expanded, search, None)
+}
+
+/// 同 [`build_note_tree_rows`]，但允许注入异步数据库全文搜索命中的笔记 ID 集合，
+/// 且对子孙笔记计数做 O(N) 记忆化，避免大库（15k+ 笔记）每帧重复遍历。
+pub fn build_note_tree_rows_with_hits(
+    notes: &[NoteVm],
+    expanded: &HashSet<Id>,
+    search: &str,
+    body_hits: Option<&HashSet<Id>>,
+) -> Vec<NoteTreeRow> {
+    build_note_tree_rows_with_meta(notes, expanded, search, body_hits, None)
+}
+
+/// 同 [`build_note_tree_rows_with_hits`]，支持传入懒加载缓存的 [`NoteSearchMeta`] 以启用零分配拼音+多词 AND 过滤。
+pub fn build_note_tree_rows_with_meta(
+    notes: &[NoteVm],
+    expanded: &HashSet<Id>,
+    search: &str,
+    body_hits: Option<&HashSet<Id>>,
+    search_meta: Option<&[NoteSearchMeta]>,
+) -> Vec<NoteTreeRow> {
     let by_id: HashMap<Id, &NoteVm> = notes.iter().map(|n| (n.id, n)).collect();
     let mut children_map: HashMap<Option<Id>, Vec<Id>> = HashMap::new();
     for n in notes {
@@ -800,17 +1138,14 @@ pub fn build_note_tree_rows(
         });
     }
 
-    let q = search.trim().to_ascii_lowercase();
-    let include_set: Option<HashSet<Id>> = if q.is_empty() {
+    let pq = ParsedQuery::parse(search);
+    let include_set: Option<HashSet<Id>> = if pq.is_empty() {
         None
     } else {
         let mut keep = HashSet::new();
-        for n in notes {
-            let matched = n.title.to_ascii_lowercase().contains(&q)
-                || n.body.to_ascii_lowercase().contains(&q)
-                || n.tags
-                    .iter()
-                    .any(|tg| tg.to_ascii_lowercase().contains(&q));
+        for (idx, n) in notes.iter().enumerate() {
+            let matched = body_hits.is_some_and(|h| h.contains(&n.id))
+                || pq.matches_note(n, search_meta.and_then(|m| m.get(idx)));
             if matched {
                 keep.insert(n.id);
                 let mut cur = n.parent_note_id;
@@ -831,9 +1166,13 @@ pub fn build_note_tree_rows(
         id: Id,
         by_id: &HashMap<Id, &NoteVm>,
         children_map: &HashMap<Option<Id>, Vec<Id>>,
-        visited: &mut HashSet<Id>,
+        memo: &mut HashMap<Id, usize>,
+        visiting: &mut HashSet<Id>,
     ) -> usize {
-        if !visited.insert(id) {
+        if let Some(&cached) = memo.get(&id) {
+            return cached;
+        }
+        if !visiting.insert(id) {
             return 0;
         }
         let mut total = 0;
@@ -843,13 +1182,16 @@ pub fn build_note_tree_rows(
                     if !m.is_folder {
                         total += 1;
                     }
-                    total += count_desc_notes(kid, by_id, children_map, visited);
+                    total += count_desc_notes(kid, by_id, children_map, memo, visiting);
                 }
             }
         }
+        visiting.remove(&id);
+        memo.insert(id, total);
         total
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         parent: Option<Id>,
         depth: usize,
@@ -857,6 +1199,8 @@ pub fn build_note_tree_rows(
         children_map: &HashMap<Option<Id>, Vec<Id>>,
         expanded: &HashSet<Id>,
         include_set: Option<&HashSet<Id>>,
+        count_memo: &mut HashMap<Id, usize>,
+        count_visiting: &mut HashSet<Id>,
         visited: &mut HashSet<Id>,
         out: &mut Vec<NoteTreeRow>,
     ) {
@@ -878,8 +1222,7 @@ pub fn build_note_tree_rows(
                 .is_some_and(|v| v.iter().any(|kid| include_set.is_none_or(|s| s.contains(kid))));
             let is_expanded = include_set.is_some() || expanded.contains(&id);
             let child_note_count = if n.is_folder || has_children {
-                let mut cv = HashSet::new();
-                count_desc_notes(id, by_id, children_map, &mut cv)
+                count_desc_notes(id, by_id, children_map, count_memo, count_visiting)
             } else {
                 0
             };
@@ -899,6 +1242,8 @@ pub fn build_note_tree_rows(
                     children_map,
                     expanded,
                     include_set,
+                    count_memo,
+                    count_visiting,
                     visited,
                     out,
                 );
@@ -906,8 +1251,10 @@ pub fn build_note_tree_rows(
         }
     }
 
+    let mut count_memo = HashMap::new();
+    let mut count_visiting = HashSet::new();
     let mut visited = HashSet::new();
-    let mut out = Vec::with_capacity(notes.len());
+    let mut out = Vec::new();
     walk(
         None,
         0,
@@ -915,6 +1262,8 @@ pub fn build_note_tree_rows(
         &children_map,
         expanded,
         include_set.as_ref(),
+        &mut count_memo,
+        &mut count_visiting,
         &mut visited,
         &mut out,
     );
@@ -945,6 +1294,64 @@ pub fn valid_move_targets(notes: &[NoteVm], moving_id: Id) -> Vec<(String, Strin
     let mut parent_paths: Vec<(String, String)> = notes
         .iter()
         .filter(|n| !forbidden.contains(&n.id))
+        .map(|item| {
+            let mut parts = vec![item.title.clone()];
+            let mut cur = item.parent_note_id;
+            let mut steps = 0usize;
+            while let Some(pid) = cur {
+                if steps > 64 {
+                    break;
+                }
+                let Some(anc) = by_id.get(&pid) else {
+                    break;
+                };
+                parts.push(anc.title.clone());
+                cur = anc.parent_note_id;
+                steps += 1;
+            }
+            parts.reverse();
+            let prefix = if item.is_folder { "📁 " } else { "📄 " };
+            (item.id.to_string(), format!("{prefix}{}", parts.join(" / ")))
+        })
+        .collect();
+    parent_paths.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    targets.extend(parent_paths);
+    targets
+}
+
+/// 生成桌面端「移至」下拉列表候选目标：小库与 [`valid_move_targets`] 一致；
+/// 大库（非文件夹笔记 > 200）仅列根目录、全部合法文件夹与当前父节点，避免下拉框渲染万级选项卡顿。
+pub fn valid_move_targets_for_ui(
+    notes: &[NoteVm],
+    moving_id: Id,
+    current_parent: Option<Id>,
+) -> Vec<(String, String)> {
+    let non_folder_count = notes.iter().filter(|n| !n.is_folder).count();
+    if non_folder_count <= 200 {
+        return valid_move_targets(notes, moving_id);
+    }
+    let by_id: HashMap<Id, &NoteVm> = notes.iter().map(|n| (n.id, n)).collect();
+    let mut children_map: HashMap<Option<Id>, Vec<Id>> = HashMap::new();
+    for n in notes {
+        let key = n.parent_note_id.filter(|pid| by_id.contains_key(pid));
+        children_map.entry(key).or_default().push(n.id);
+    }
+
+    let mut forbidden = HashSet::new();
+    let mut stack = vec![moving_id];
+    while let Some(cur) = stack.pop() {
+        if !forbidden.insert(cur) {
+            continue;
+        }
+        if let Some(kids) = children_map.get(&Some(cur)) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+
+    let mut targets = vec![(String::new(), "根目录".to_string())];
+    let mut parent_paths: Vec<(String, String)> = notes
+        .iter()
+        .filter(|n| !forbidden.contains(&n.id) && (n.is_folder || Some(n.id) == current_parent))
         .map(|item| {
             let mut parts = vec![item.title.clone()];
             let mut cur = item.parent_note_id;
@@ -1379,6 +1786,216 @@ pub struct SyncStatusVm {
     pub last_pulled_seq: i64,
     pub last_pushed_seq: i64,
     pub last_error: Option<String>,
+    pub local_total: u64,
+    pub local_synced: u64,
+    pub local_pending: u64,
+    pub local_notes: u64,
+    pub local_tasks: u64,
+    pub local_projects: u64,
+    pub local_time_entries: u64,
+    pub local_other: u64,
+}
+
+/// 远端账号下可选的同步空间条目。
+#[derive(Debug, Clone)]
+pub struct RemoteOrgChoiceVm {
+    pub id: Id,
+    pub name: String,
+    pub role: String,
+}
+
+/// 当前本地空间未出现在远端账号组织列表中时，弹出的显式绑定/发布选择状态。
+#[derive(Debug, Clone)]
+pub struct SyncBindChoiceVm {
+    pub remote_url: String,
+    pub token: String,
+    pub remote_user_name: String,
+    pub local_org_id: Id,
+    pub local_org_name: String,
+    pub local_item_count: u64,
+    pub remote_orgs: Vec<RemoteOrgChoiceVm>,
+    pub sync_after_bind: bool,
+}
+
+/// 实时同步阶段枚举（驱动进度条徽章与阶段说明）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncPhase {
+    #[default]
+    Idle,
+    Checking,
+    UploadingMedia,
+    Pushing,
+    Pulling,
+    DownloadingMedia,
+    Done,
+    Failed,
+}
+
+impl SyncPhase {
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::Idle => "就绪",
+            Self::Checking => "统计比对中",
+            Self::UploadingMedia => "上传图片附件",
+            Self::Pushing => "推送本地变更",
+            Self::Pulling => "拉取远端变更",
+            Self::DownloadingMedia => "下载图片附件",
+            Self::Done => "同步完成",
+            Self::Failed => "同步失败",
+        }
+    }
+}
+
+/// 同步进度与双端数量统计视图模型。
+#[derive(Debug, Clone, Default)]
+pub struct SyncProgressVm {
+    pub active: bool,
+    pub phase: SyncPhase,
+    pub phase_detail: String,
+    pub local_total: u64,
+    pub local_synced: u64,
+    pub local_pending: u64,
+    pub local_notes: u64,
+    pub local_tasks: u64,
+    pub local_projects: u64,
+    pub local_time_entries: u64,
+    pub local_other: u64,
+    pub remote_total: Option<u64>,
+    pub remote_latest_seq: Option<i64>,
+    pub remote_pending: Option<u64>,
+    pub remote_notes: Option<u64>,
+    pub remote_tasks: Option<u64>,
+    pub remote_projects: Option<u64>,
+    pub remote_time_entries: Option<u64>,
+    pub remote_other: Option<u64>,
+    pub done_items: u64,
+    pub total_items: u64,
+    pub pushed_done: u64,
+    pub pushed_total: u64,
+    pub pulled_done: u64,
+    pub pulled_total: u64,
+    pub media_up_done: u64,
+    pub media_up_total: u64,
+    pub media_down_done: u64,
+    pub media_down_total: u64,
+    pub bytes_transferred: u64,
+    pub elapsed_secs: f64,
+    pub items_per_sec: f64,
+    pub bytes_per_sec: f64,
+    pub eta_secs: Option<f64>,
+}
+
+impl SyncProgressVm {
+    /// 用本地数据库快照汇总刷新本地计数（保留已探测到的远端计数与本轮传输记录）。
+    pub fn sync_from_status(&mut self, st: &SyncStatusVm) {
+        self.local_total = st.local_total;
+        self.local_synced = st.local_synced;
+        self.local_pending = st.local_pending;
+        self.local_notes = st.local_notes;
+        self.local_tasks = st.local_tasks;
+        self.local_projects = st.local_projects;
+        self.local_time_entries = st.local_time_entries;
+        self.local_other = st.local_other;
+    }
+
+    /// 同步比例（`0.0..=1.0`）：进行中按本轮完成项计算，空闲时按已对齐项计算。
+    pub fn progress_ratio(&self, connected: bool) -> f64 {
+        if self.active {
+            if self.total_items > 0 {
+                (self.done_items as f64 / self.total_items as f64).clamp(0.0, 0.999)
+            } else {
+                0.0
+            }
+        } else if self.phase == SyncPhase::Done
+            && self.local_pending == 0
+            && self.remote_pending.unwrap_or(0) == 0
+        {
+            1.0
+        } else if connected {
+            let pending = self.local_pending.saturating_add(self.remote_pending.unwrap_or(0));
+            let denom = self
+                .local_synced
+                .saturating_add(pending)
+                .max(self.remote_total.unwrap_or(0));
+            if denom == 0 {
+                1.0
+            } else {
+                (self.local_synced as f64 / denom as f64).clamp(0.0, 1.0)
+            }
+        } else if self.local_total == 0 {
+            0.0
+        } else {
+            (self.local_synced as f64 / self.local_total as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn format_bytes(bytes: u64) -> String {
+        const KB: f64 = 1024.0;
+        const MB: f64 = 1024.0 * 1024.0;
+        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+        let b = bytes as f64;
+        if b >= GB {
+            format!("{:.2} GB", b / GB)
+        } else if b >= MB {
+            format!("{:.2} MB", b / MB)
+        } else if b >= KB {
+            format!("{:.1} KB", b / KB)
+        } else {
+            format!("{bytes} B")
+        }
+    }
+
+    pub fn format_duration(secs: f64) -> String {
+        if !secs.is_finite() || secs < 0.0 {
+            return "--".into();
+        }
+        if secs < 1.0 {
+            return "<1秒".into();
+        }
+        let s = secs.round() as u64;
+        if s < 60 {
+            format!("{s}秒")
+        } else if s < 3600 {
+            format!("{}分{:02}秒", s / 60, s % 60)
+        } else {
+            format!("{}小时{:02}分", s / 3600, (s % 3600) / 60)
+        }
+    }
+
+    pub fn format_speed(&self) -> String {
+        if !self.active && self.items_per_sec <= 0.0 && self.bytes_per_sec <= 0.0 {
+            return "--".into();
+        }
+        let item_str = if self.items_per_sec >= 0.05 {
+            format!("{:.1} 条/秒", self.items_per_sec)
+        } else {
+            "0.0 条/秒".into()
+        };
+        if self.bytes_per_sec >= 1024.0 {
+            format!("{item_str} · {}/s", Self::format_bytes(self.bytes_per_sec as u64))
+        } else {
+            item_str
+        }
+    }
+
+    pub fn format_eta(&self) -> String {
+        if self.active {
+            self.eta_secs
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(Self::format_duration)
+                .unwrap_or_else(|| "计算中…".into())
+        } else {
+            "--".into()
+        }
+    }
+
+    pub fn format_elapsed(&self) -> String {
+        if self.elapsed_secs > 0.0 {
+            Self::format_duration(self.elapsed_secs)
+        } else {
+            "--".into()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1432,6 +2049,8 @@ pub struct WorkspaceSnapshot {
     pub running_timers: Vec<RunningTimerVm>,
     pub tasks: Vec<TaskVm>,
     pub notes: Vec<NoteVm>,
+    /// 非笔记域增量刷新标记：为 `true` 时保留界面已有 `snap.notes` 与 `notes_rev`，避免万篇笔记重载风暴。
+    pub notes_unchanged: bool,
     pub schedule: ScheduleVm,
     pub report_rows: Vec<ReportRowVm>,
     pub report_group_by: String,
@@ -1466,6 +2085,7 @@ impl WorkspaceSnapshot {
             running_timers: Vec::new(),
             tasks: Vec::new(),
             notes: Vec::new(),
+            notes_unchanged: false,
             schedule: ScheduleVm {
                 horizon_days: 14,
                 bars: Vec::new(),
@@ -1489,6 +2109,14 @@ impl WorkspaceSnapshot {
                 last_pulled_seq: 0,
                 last_pushed_seq: 0,
                 last_error: None,
+                local_total: 0,
+                local_synced: 0,
+                local_pending: 0,
+                local_notes: 0,
+                local_tasks: 0,
+                local_projects: 0,
+                local_time_entries: 0,
+                local_other: 0,
             },
             members: Vec::new(),
             api_tokens: Vec::new(),
@@ -1783,12 +2411,14 @@ impl WorkspaceSnapshot {
                 .map(|b| b.color)
                 .unwrap_or(fallback)
         };
+        let now_utc_demo = chrono::Utc::now();
         let demo_running = vec![
             RunningTimerVm {
                 id: Uuid::from_u128(0x6004),
                 title: "联调 CPUI 0.4.3 离屏截图".into(),
                 project: "刻简工作台".into(),
                 elapsed_secs: 6012,
+                started_at: now_utc_demo - chrono::Duration::seconds(6012),
                 started_hhmm: "13:30".into(),
                 color: timer_color(Uuid::from_u128(0x6004), 0x3B63D6),
             },
@@ -1797,6 +2427,7 @@ impl WorkspaceSnapshot {
                 title: "撰写锚点设计笔记".into(),
                 project: "知识库与文档".into(),
                 elapsed_secs: 4215,
+                started_at: now_utc_demo - chrono::Duration::seconds(4215),
                 started_hhmm: "14:00".into(),
                 color: timer_color(Uuid::from_u128(0x6005), 0x7C3AED),
             },
@@ -1967,6 +2598,7 @@ impl WorkspaceSnapshot {
                     title: "产品与发布".into(),
                     visibility: "org".into(),
                     body: String::new(),
+                    body_loaded: true,
                     project_id: Some(p_core),
                     project_name: Some("刻简工作台".into()),
                     task_id: None,
@@ -1987,6 +2619,7 @@ impl WorkspaceSnapshot {
                     title: "架构设计".into(),
                     visibility: "org".into(),
                     body: String::new(),
+                    body_loaded: true,
                     project_id: Some(p_sync),
                     project_name: Some("双向同步引擎 v1".into()),
                     task_id: None,
@@ -2007,6 +2640,7 @@ impl WorkspaceSnapshot {
                     title: "工程手册".into(),
                     visibility: "private".into(),
                     body: String::new(),
+                    body_loaded: true,
                     project_id: Some(p_docs),
                     project_name: Some("知识库与文档".into()),
                     task_id: None,
@@ -2027,6 +2661,7 @@ impl WorkspaceSnapshot {
                     title: "M6 发布与验收清单".into(),
                     visibility: "org".into(),
                     body: kejian_notes::engine::markdown_to_docxml("# M6 发布与验收清单\n\n支持 **加粗**、*斜体*、`行内代码` 与 [[双链示例]]，保存时自动同步 D13 任务与工时。\n\n- [x] 验证 ldd 零 webkit / gtk / soup 依赖 +kejian 15m ^t_4e5f6a7b\n- [ ] 导出 8 视图明暗 16 张离屏 PNG +kejian 30m ^t_9a1b2c3d\n- @time 09:00-10:30 联调编辑器渲染 ^e_1122aabb\n\n> 预览与所见即所得模式均隐藏行尾短锚点，代码块内的示例行不参与提取。\n\n| 验收项 | 状态 |\n| --- | --- |\n| CPUI 离屏截图 | 已就绪 |\n| 离线图片粘贴 | 联调中 |\n\n```rust\n// 代码块示例：- [ ] 不会被 D13 提取\nfn ready() -> bool { true }\n```", "M6 发布与验收清单"),
+                    body_loaded: true,
                     project_id: Some(p_core),
                     project_name: Some("刻简工作台".into()),
                     task_id: Some(t3),
@@ -2060,6 +2695,7 @@ impl WorkspaceSnapshot {
                     title: "同步协议 3-way 合并记录".into(),
                     visibility: "org".into(),
                     body: kejian_notes::engine::markdown_to_docxml("# 同步冲突裁决规范\n\n- 不同字段各自修改 → 自动合并（`Merged`）\n- 同一字段双边修改 → 持久化 `sync_conflicts` 等待人工裁决\n- 私密笔记（`private`）仅作者本人可拉取与裁决\n\n相关：[[M6 发布与验收清单]]", "同步协议 3-way 合并记录"),
+                    body_loaded: true,
                     project_id: Some(p_sync),
                     project_name: Some("双向同步引擎 v1".into()),
                     task_id: Some(t5),
@@ -2080,6 +2716,7 @@ impl WorkspaceSnapshot {
                     title: "知识库补丁维护指南".into(),
                     visibility: "private".into(),
                     body: kejian_notes::engine::markdown_to_docxml("# 上游快照与零冲突红线\n\n严禁在同一二进制内同时链接冲突的数据库库文件。\n所有补丁统一保留在补丁目录中。", "知识库补丁维护指南"),
+                    body_loaded: true,
                     project_id: Some(p_docs),
                     project_name: Some("知识库与文档".into()),
                     task_id: None,
@@ -2394,6 +3031,14 @@ impl WorkspaceSnapshot {
                 last_pulled_seq: 1284,
                 last_pushed_seq: 1281,
                 last_error: None,
+                local_total: 12,
+                local_synced: 10,
+                local_pending: 2,
+                local_notes: 4,
+                local_tasks: 5,
+                local_projects: 2,
+                local_time_entries: 1,
+                local_other: 0,
             },
             members: vec![
                 MemberVm {
@@ -2441,6 +3086,7 @@ impl WorkspaceSnapshot {
             today_estimate_mins: 540,      // 超出 480m 容量 -> 触发超载告警！
             daily_capacity_mins: 480,
             note_ref_counts,
+            notes_unchanged: false,
             gamification: {
                 let lv = 4;
                 let rank = kejian_core::gamification::rank_for_level(lv);
@@ -2692,6 +3338,94 @@ mod tests {
     }
 
     #[test]
+    fn large_note_tree_15k_notes_and_ui_move_targets_stay_fast() {
+        let mut notes = Vec::with_capacity(15_010);
+        let root_a = Uuid::from_u128(0x9001);
+        let root_b = Uuid::from_u128(0x9002);
+        let sub_a = Uuid::from_u128(0x9003);
+        for (id, title, parent) in [
+            (root_a, "格物", None),
+            (root_b, "致知", None),
+            (sub_a, "工程", Some(root_a)),
+        ] {
+            notes.push(NoteVm {
+                id,
+                title: title.into(),
+                visibility: "private".into(),
+                body: String::new(),
+                body_loaded: true,
+                project_id: None,
+                project_name: None,
+                task_id: None,
+                parent_note_id: parent,
+                format: NoteFormat::Folder,
+                is_folder: true,
+                pinned: false,
+                archived: false,
+                auto_extract_tasks: false,
+                tags: vec![],
+                updated_label: String::new(),
+                outline: vec![],
+                backlinks: vec![],
+                revisions: std::sync::Arc::new(vec![]),
+            });
+        }
+        let mut last_id = Uuid::nil();
+        for i in 0..15_000usize {
+            let id = Uuid::from_u128(0x10_0000 + i as u128);
+            last_id = id;
+            let parent = if i % 10 == 0 {
+                Some(root_b)
+            } else {
+                Some(sub_a)
+            };
+            notes.push(NoteVm {
+                id,
+                title: format!("笔记 {i}"),
+                visibility: "private".into(),
+                body: String::new(),
+                body_loaded: false,
+                project_id: None,
+                project_name: None,
+                task_id: None,
+                parent_note_id: parent,
+                format: NoteFormat::Docxml,
+                is_folder: false,
+                pinned: false,
+                archived: false,
+                auto_extract_tasks: false,
+                tags: vec![],
+                updated_label: String::new(),
+                outline: vec![],
+                backlinks: vec![],
+                revisions: std::sync::Arc::new(vec![]),
+            });
+        }
+
+        let t0 = std::time::Instant::now();
+        let collapsed = build_note_tree_rows_with_hits(&notes, &HashSet::new(), "", None);
+        assert_eq!(collapsed.len(), 2);
+        assert_eq!(collapsed[0].child_note_count, 13_500);
+        assert_eq!(collapsed[1].child_note_count, 1_500);
+
+        let mut exp = HashSet::new();
+        exp.insert(root_a);
+        exp.insert(sub_a);
+        let expanded = build_note_tree_rows_with_hits(&notes, &exp, "", None);
+        assert_eq!(expanded.len(), 13_503);
+
+        let mut hits = HashSet::new();
+        hits.insert(last_id);
+        let searched = build_note_tree_rows_with_hits(&notes, &HashSet::new(), "hit-from-db", Some(&hits));
+        assert_eq!(searched.len(), 3); // root_a -> sub_a -> last_id
+
+        let move_opts = valid_move_targets_for_ui(&notes, last_id, Some(sub_a));
+        assert_eq!(move_opts.len(), 4); // 根目录 + 3 个文件夹
+        let elapsed = t0.elapsed();
+        assert!(elapsed.as_millis() < 1000, "15k tree ops too slow: {elapsed:?}");
+    }
+
+    #[test]
     fn task_filter_calendar_labels_and_report_markdown_work() {
         let snap = WorkspaceSnapshot::demo();
         let open_n = snap
@@ -2831,5 +3565,153 @@ mod tests {
         blocked.deps = vec!["前置任务".into()];
         assert_eq!(classify_task_msw(&blocked), MswBucket::Later);
         assert_eq!(classify_task_kanban(&blocked), KanbanBucket::Waiting);
+    }
+
+    #[test]
+    fn note_tab_layout_and_visible_slice_keep_single_row_and_active_visible() {
+        // 单页签不超过 Chrome 固定上限 168px
+        let (vis1, w1) = compute_note_tab_layout(1000.0, 1);
+        assert!(vis1 >= 1 && vis1 <= 8);
+        assert!((w1 - 168.0).abs() < 0.01);
+
+        // 窄/中/宽屏多页签均严格保证页签总宽 + 溢出按钮 <= avail_w
+        for avail in [320.0, 480.0, 720.0, 960.0, 1400.0] {
+            let total = 16;
+            let (max_vis, tab_w) = compute_note_tab_layout(avail, total);
+            assert!((1..=8).contains(&max_vis));
+            assert!((132.0..=168.0).contains(&tab_w));
+            let used = 8.0 + max_vis as f32 * tab_w + max_vis.saturating_sub(1) as f32 * 4.0 + 64.0;
+            assert!(
+                used <= avail + 0.5,
+                "avail={avail} max_vis={max_vis} tab_w={tab_w} used={used}"
+            );
+        }
+
+        // 默认展示末尾最近项，隐藏项按最近倒序排列
+        let (vis, hid) = slice_visible_note_tabs(10, Some(9), 4);
+        assert_eq!(vis, vec![6, 7, 8, 9]);
+        assert_eq!(hid, vec![5, 4, 3, 2, 1, 0]);
+
+        // 激活项在左侧隐藏区时，窗口左移保证其可见，其余按倒序进隐藏菜单
+        let (vis_sel, hid_sel) = slice_visible_note_tabs(10, Some(2), 4);
+        assert_eq!(vis_sel, vec![2, 3, 4, 5]);
+        assert!(vis_sel.contains(&2));
+        assert_eq!(hid_sel, vec![9, 8, 7, 6, 1, 0]);
+
+        // 总数 <= 上限时无溢出
+        let (vis_all, hid_all) = slice_visible_note_tabs(3, Some(0), 5);
+        assert_eq!(vis_all, vec![0, 1, 2]);
+        assert!(hid_all.is_empty());
+
+        // CJK 多字节字符安全截断
+        assert_eq!(truncate_chars_ellipsis("短标题", 6), "短标题");
+        assert_eq!(truncate_chars_ellipsis("草履虫也能学会的Clash配置", 8), "草履虫也能学会…");
+        assert_eq!(truncate_chars_ellipsis("中文", 0), "");
+
+        let std_l = AdaptiveLayout::compute(
+            1280.0, 800.0, true, true, 240.0, 320.0, WorkbenchTimelineMode::Auto, true, true,
+        );
+        let cw = std_l.center_content_width();
+        assert!(cw >= 260.0 && cw < 1280.0);
+    }
+
+    #[test]
+    fn parsed_query_handles_multi_word_chinese_fullwidth_pinyin_and_tags() {
+        let mk_note = |id: u128, title: &str, tags: &[&str]| NoteVm {
+            id: uuid::Uuid::from_u128(id),
+            title: title.into(),
+            visibility: "org".into(),
+            body: String::new(),
+            body_loaded: false,
+            project_id: None,
+            project_name: None,
+            task_id: None,
+            parent_note_id: None,
+            format: kejian_core::NoteFormat::Markdown,
+            is_folder: false,
+            pinned: false,
+            archived: false,
+            auto_extract_tasks: false,
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            updated_label: String::new(),
+            outline: vec![],
+            backlinks: vec![],
+            revisions: std::sync::Arc::new(vec![]),
+        };
+        let n1 = mk_note(1, "高级系统架构设计师", &["架构", "考试"]);
+        let n2 = mk_note(2, "草履虫分流教程", &["网络"]);
+        let n3 = mk_note(3, "读书笔记", &["效率"]);
+        let notes = vec![n1, n2, n3];
+        let meta: Vec<NoteSearchMeta> = notes.iter().map(NoteSearchMeta::from_note).collect();
+
+        // 多词中文 + 全角空格
+        let r1 = build_note_tree_rows_with_meta(&notes, &HashSet::new(), "系统\u{3000}架构", None, Some(&meta));
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].id, uuid::Uuid::from_u128(1));
+
+        // 拼音简拼 + 中拼混搜
+        let r2 = build_note_tree_rows_with_meta(&notes, &HashSet::new(), "dsbj", None, Some(&meta));
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].id, uuid::Uuid::from_u128(3));
+
+        let r3 = build_note_tree_rows_with_meta(&notes, &HashSet::new(), "clc 分流", None, Some(&meta));
+        assert_eq!(r3.len(), 1);
+        assert_eq!(r3[0].id, uuid::Uuid::from_u128(2));
+
+        // #标签 + 关键词
+        let r4 = build_note_tree_rows_with_meta(&notes, &HashSet::new(), "#效率 dushu", None, Some(&meta));
+        assert_eq!(r4.len(), 1);
+        assert_eq!(r4[0].id, uuid::Uuid::from_u128(3));
+
+        // 任务多词 + 拼音匹配标题/项目名
+        let snap = WorkspaceSnapshot::demo();
+        let mut tk = snap.tasks[0].clone();
+        tk.title = "优化系统性能".into();
+        tk.project_name = "核心架构".into();
+        tk.tags = vec!["后端".into()];
+        assert!(matches_task_filter(&tk, TaskFilter::All, "系统 架构"));
+        assert!(matches_task_filter(&tk, TaskFilter::All, "hxjg xingneng"));
+        assert!(matches_task_filter(&tk, TaskFilter::All, "#hd 性能"));
+        assert!(!matches_task_filter(&tk, TaskFilter::All, "系统 前端"));
+    }
+
+    #[test]
+    fn sync_progress_formatting_and_ratio_work() {
+        let mut p = SyncProgressVm {
+            local_total: 100,
+            local_synced: 50,
+            local_pending: 50,
+            remote_total: Some(100),
+            remote_pending: Some(0),
+            ..Default::default()
+        };
+        assert!((p.progress_ratio(true) - 0.5).abs() < 1e-6);
+        assert_eq!(p.format_speed(), "--");
+        assert_eq!(p.format_eta(), "--");
+        assert_eq!(SyncProgressVm::format_bytes(512), "512 B");
+        assert_eq!(SyncProgressVm::format_bytes(2048), "2.0 KB");
+        assert_eq!(SyncProgressVm::format_bytes(3 * 1024 * 1024), "3.00 MB");
+        assert_eq!(SyncProgressVm::format_duration(0.4), "<1秒");
+        assert_eq!(SyncProgressVm::format_duration(45.0), "45秒");
+        assert_eq!(SyncProgressVm::format_duration(125.0), "2分05秒");
+        assert_eq!(SyncProgressVm::format_duration(3720.0), "1小时02分");
+
+        p.active = true;
+        p.done_items = 100;
+        p.total_items = 100;
+        assert!(p.progress_ratio(true) < 1.0); // 活跃态上限 0.999，直到 Done
+        p.items_per_sec = 25.4;
+        p.bytes_per_sec = 2.0 * 1024.0 * 1024.0;
+        p.eta_secs = Some(12.0);
+        assert_eq!(p.format_speed(), "25.4 条/秒 · 2.00 MB/s");
+        assert_eq!(p.format_eta(), "12秒");
+
+        p.active = false;
+        p.phase = SyncPhase::Done;
+        p.local_synced = 100;
+        p.local_pending = 0;
+        assert!((p.progress_ratio(true) - 1.0).abs() < 1e-6);
+        assert!((SyncProgressVm::default().progress_ratio(false) - 0.0).abs() < 1e-6);
+        assert!((SyncProgressVm::default().progress_ratio(true) - 1.0).abs() < 1e-6);
     }
 }

@@ -1,6 +1,6 @@
 # 刻简
 
-**刻简**（`kejian`）是一个使用 **Rust** 编写的原生全栈工作台（Edition 2024 · Rust `1.101.0` · 许可证：`AGPL-3.0-or-later`），围绕 **时间追踪** 为核心，融合 **自动项目排班**、**所见即所得笔记（DocxXML 无损存储）**、**离线优先双向增量同步**、**AI / MCP** 与 **两栏式跨平台界面**。
+**刻简**（`kejian`）是一个使用 **Rust** 编写的原生全栈工作台（Edition 2024 · Rust `1.101.0` · 许可证：`AGPL-3.0-or-later`），围绕 **时间追踪** 为核心，融合 **自动项目排班**、**所见即所得笔记（DocxXML 无损存储）**、**离线优先双向增量同步**、**AI / MCP** 与参考 [Lunatask](https://lunatask.app/) 的**自适应三栏工作台**。
 
 - 桌面端基于 **CPUI 0.4.3** 纯 CPU 原生渲染（零 WebKitGTK / GTK / soup 动态库依赖）
 - 服务端基于 **Axum 0.8 + SeaORM 1.1**（SQLite / PostgreSQL 可切换），内嵌零外部 CDN 的 **HTMX 离线 WebUI**
@@ -31,8 +31,8 @@
   - LaTeX 数学公式渲染、折叠列表、实时目录（`<kejian-toc/>`）、倒计时卡片、页面图标与渐变封面
 - **D13 笔记内任务/工时锚点联动**：保存时自动提取 `- [ ]` / `- [x]` 任务行与 `- @time` 工时行（支持关闭单篇开关或 `#nolink` 跳过），行尾短锚点 `^t_<8hex>` / `^e_<8hex>` 在预览区自动隐藏并渲染为 `▶` 开表 / `✓` 完成 / 工时胶囊
 
-### 4. 两栏式桌面端与离线 HTMX WebUI
-- **桌面端（`kejian-ui`）**：紧凑顶栏 + 100% 宽度「主工作区 + 可折叠右侧上下文面板」，原生标题栏 `decorations(true)`、托盘驻留（close-to-tray）、全局热键、单实例与桌面通知
+### 4. 自适应三栏工作台与离线 HTMX WebUI（参考 [Lunatask](https://lunatask.app/)）
+- **桌面端（`kejian-ui`）**：紧凑顶栏 + 自适应「左导航 / 主工作区 / 右侧时间轴或上下文面板」（含宽容看板与国风习惯修为体系），原生标题栏 `decorations(true)`、托盘驻留（close-to-tray）、全局热键、单实例与桌面通知
 - **高效交互**：`⌘/Ctrl+K` 全局命令与任务/笔记跳转面板、`⌘/Ctrl+L` 顶栏快速录入并带 **Short Syntax 实时解析预览条**、任务状态分段筛选与关键词搜索、项目分组行内快捷新建、全视图右键快捷菜单
 - **Server WebUI（`kejian-server`）**：零外部 CDN、零 Node/npm 构建，`htmx.min.js`/CSS/JS 全部 `include_str!` 静态打进二进制；`GET /` 按 `Accept` 头协商 HTML/JSON（附 `Vary: Accept`），通过 SSE `/events` 实时联动
 
@@ -49,7 +49,7 @@
 - AI 视图内置快捷提示词胶囊、回复一键复制或存为新笔记、待确认卡片全选/取消全选
 
 ### 7. 13 种数据导入与 4 种导出
-- **导入**（均支持 Dry-Run 预览与幂等去重）：保留 `solidtime` 全部 10 种导入器（Solidtime / Toggl / Clockify / Harvest / Generic），新增 **`pagico3` v3 SQLite**、**`quiet.md` 库** 与 **`SiYuan` 笔记本/ZIP** 导入器
+- **导入**（均支持 Dry-Run 预览与幂等去重）：默认支持 **思源笔记（`siyuan`）**（直接选择思源工作空间 / `data` 目录、`.sy.zip` 导出包或 `storage/av/*.json`，自动导入笔记本树、跨本双链、内联多维数据库 `<kejian-db>` 与 `assets/` 本地图片并跳过系统杂项目录），同时保留 `solidtime` 全部 10 种导入器（Solidtime / Toggl / Clockify / Harvest / Generic）及 `quiet.md` 库等导入器
 - **导出**：Solidtime 兼容 ZIP、工时明细 CSV、Markdown 目录与排班 `.proj`
 
 ---
@@ -80,12 +80,12 @@
 | D3 | `quiet-md` 集成 | `upstream/quiet-md` 固定提交 + `patches/` 最小裁剪（单 SQLite 符号红线，零 `rusqlite`） |
 | D4 | 笔记存储 | `notes` / `note_revisions` / `note_links` / `note_entity_refs` 统一入库并参与同步与无损 DocxXML 互转 |
 | D5 | 自动排班 | `utf8proj 0.9.1` + 子日 15min `SlotPacker`，默认保护锁定块，预览 diff 后应用 |
-| D6 | 两栏工作台 | 紧凑顶栏 + 100% 宽度「主工作区 + 可折叠右侧上下文面板」 |
+| D6 | 工作台布局 | 参考 [Lunatask](https://lunatask.app/) 的紧凑顶栏 + 自适应三栏布局（左导航 / 主工作区 / 右侧时间轴或上下文面板） |
 | D7 | HTMX WebUI | 零外部 CDN、零 Node/npm；`include_str!` 静态内嵌；`GET /` 支持 `Accept` 内容协商 |
 | D8 | AI & MCP | 统一 23 工具 `ToolRegistry` + RBAC 校验，读直通、写确认（支持 `WriteLow` 白名单） |
 | D9 | 计时策略 | 组织级开关：默认允许多并行计时器与交叉时间块（自动分 lane、双口径聚合），可切严格互斥 |
 | D10 | 桌面集成 | `cpui 0.4.3` + `cpui-desktop`（`APP_ID = "io.kejian.desktop"`、原生标题栏、托盘、热键、单实例、通知） |
-| D11 | 导入导出 | 10 种 `solidtime` 导入器 + `pagico3` v3 SQLite + `quiet.md` + `SiYuan`（共 13 种） |
+| D11 | 导入导出 | 默认思源笔记（含思源数据库 `av/*.json` 直接导入）+ `quiet.md` 库 + 10 种 `solidtime` 导入器等（共 13 种） |
 | D12 | 工程结构 | Cargo Workspace（Rust `edition = 2024`，toolchain `1.101.0`） |
 | D13 | 笔记内录入 | `notes.auto_extract_tasks` 自动提取任务/工时行并附 `^t_<8hex>` / `^e_<8hex>` 短锚点双向联动 |
 
@@ -157,9 +157,9 @@ unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- mcp-stdio --db ./kejian.sql
 unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- sync --db ./kejian.sqlite --org <ORG_UUID> \
   --remote http://127.0.0.1:8787 --token <TOKEN> pull --limit 200
 
-# 导入（支持 --dry-run 预览；共 13 种格式）
+# 导入（支持 --dry-run 预览；默认 siyuan，支持工作空间目录、.sy.zip 或 av/*.json）
 unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- import --db ./kejian.sqlite --org <ORG_UUID> \
-  --user <USER_UUID> --kind pagico3 --path ./pagico.db --dry-run
+  --user <USER_UUID> --kind siyuan --path ./siyuan-export.sy.zip --dry-run
 
 # 导出（solidtime-zip / csv / md-dir / proj）
 unset RUSTUP_TOOLCHAIN && cargo run -p kejian-cli -- export --db ./kejian.sqlite --org <ORG_UUID> \
@@ -208,7 +208,7 @@ bash scripts/package-macos-dmg.sh
 - [`solidtime`](https://github.com/solidtime-io/solidtime)（AGPL-3.0）— 多组织时间追踪业务模型
 - [`quiet-md`](https://github.com/s1dashu/quiet-md)（MIT）— `fdl_core` 文档引擎与 DocxXML 能力
 - [`utf8proj`](https://github.com/alanbld/utf8proj)（MIT OR Apache-2.0）— CPM 与资源平衡排班求解器
-- [`pagico3`](https://github.com/dwdcth/pagico3) — 两栏式工作台交互参考
+- [`Lunatask`](https://lunatask.app/) — 自适应三栏工作台、宽容看板与习惯追踪交互参考
 - [`htmx`](https://htmx.org/)（BSD-2-Clause）— 零构建离线内嵌 WebUI
 - `cpui` — 纯 CPU 原生跨平台桌面 UI 框架
 

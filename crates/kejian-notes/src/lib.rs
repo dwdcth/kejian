@@ -38,8 +38,8 @@ pub mod svg_raster;
 pub use code_highlight::{
     code_lang_display_label, detect_code_lang, highlight_code_spans, highlight_code_to_safe_html,
     is_auto_code_lang, is_explicit_plain_lang, resolve_code_lang_token,
-    resolve_effective_code_lang, CodeHighlightSpan, CodeLangOption, ResolvedCodeLang,
-    CODE_LANG_OPTIONS,
+    resolve_effective_code_lang, warm_up_syntax, CodeHighlightSpan, CodeLangOption,
+    ResolvedCodeLang, CODE_LANG_OPTIONS,
 };
 pub use database::{
     default_notion_db, is_inline_db_tag, is_inline_toc_tag, parse_inline_db, serialize_inline_db,
@@ -52,7 +52,8 @@ pub use diagram_render::{
 pub use math_render::{render_latex_svg, render_latex_unicode, RenderedMathSvg};
 #[cfg(feature = "raster")]
 pub use svg_raster::{
-    rasterize_math_to_rgba, rasterize_svg_to_rgba, RasterizedBitmap, RasterizedMathBitmap,
+    rasterize_math_to_rgba, rasterize_svg_bytes_to_png, rasterize_svg_to_png,
+    rasterize_svg_to_rgba, RasterizedBitmap, RasterizedMathBitmap,
 };
 
 pub use directives::{
@@ -71,11 +72,15 @@ pub use fs_sync::{
     export_note_md, export_notes_to_dir, import_notes_from_dir, slugify, ImportedNote,
     NoteFrontMatter,
 };
+pub use image_store::{
+    find_inline_markdown_images, parse_inline_markdown_image_at, rewrite_note_image_url,
+    InlineMarkdownImage,
+};
 pub use rich_editor::{GridContext, RichBlockKind, RichEditorSession, SlashCommand, SlashItem};
 pub use sanitize::{
     assert_no_active_payload, document_to_safe_html, markdown_to_safe_html, note_to_safe_html,
 };
-pub use service::{create_schema, NewNote, NotesService, SearchHit};
+pub use service::{create_schema, NewNote, NoteHeaderRow, NotesService, SearchHit};
 
 #[cfg(test)]
 mod tests {

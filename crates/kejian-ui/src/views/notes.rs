@@ -15,8 +15,9 @@ use kejian_notes::{database, RichBlockKind};
 use crate::app::KejianApp;
 use crate::rich_canvas::{CanvasAction, NOTE_CANVAS_TAG};
 use crate::state::{
-    build_note_tree_rows, collect_note_tags, find_backlinks_and_mentions, parse_note_preview_lines,
-    valid_move_targets, NoteEditorMode, NotePreviewLine, NoteTreeInlineOp, NotesSidebarMode,
+    build_note_tree_rows_with_meta, collect_note_tags, find_backlinks_and_mentions,
+    parse_note_preview_lines, valid_move_targets_for_ui, NoteEditorMode, NotePreviewLine,
+    NoteTreeInlineOp, NotesSidebarMode, ParsedQuery,
 };
 use crate::theme::{card_style, divider_h, empty_state, inner_card_style};
 
@@ -81,19 +82,136 @@ pub fn render_left_sidebar(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let selected_bg = t.accent.alpha(if app.settings.dark_mode { 0.22 } else { 0.11 });
     let folder_selected_bg = t.muted;
     let sidebar_mode = app.notes_sidebar_mode;
-    let all_tags = collect_note_tags(&app.snap.notes);
+    app.ensure_note_index();
 
-    let rows = build_note_tree_rows(&app.snap.notes, &app.expanded_note_folders, &app.note_search);
-    let total_notes = app.snap.notes.iter().filter(|n| !n.is_folder).count();
+    // 搜索防抖（180ms）后异步查库全文命中
+    if app.note_search != app.note_search_last_text {
+        app.note_search_last_text = app.note_search.clone();
+        let trimmed = app.note_search.trim();
+        if trimmed.is_empty() {
+            app.note_search_debounce_at = None;
+            if !app.note_search_hits.is_empty() || !app.note_search_hits_query.is_empty() {
+                app.note_search_hits.clear();
+                app.note_search_hits_query.clear();
+                app.note_search_hits_rev = app.note_search_hits_rev.wrapping_add(1);
+            }
+        } else if app.has_worker() {
+            app.note_search_debounce_at = Some(std::time::Instant::now());
+            ui.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+    } else if let Some(since) = app.note_search_debounce_at
+        && app.has_worker()
+    {
+        let elapsed = since.elapsed();
+        if elapsed >= std::time::Duration::from_millis(180) {
+            app.note_search_debounce_at = None;
+            app.note_search_seq = app.note_search_seq.wrapping_add(1);
+            let seq = app.note_search_seq;
+            let q = app.note_search.trim().to_string();
+            if !q.is_empty() {
+                app.send_cmd(crate::bus::WorkerCmd::SearchNoteBodies { query: q, seq });
+            }
+        } else {
+            ui.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+    }
+
+    let search_meta = if !app.note_search.trim().is_empty() {
+        Some(app.ensure_note_search_meta())
+    } else {
+        None
+    };
+
+    let search_hits_opt = if !app.note_search.trim().is_empty()
+        && app.note_search_hits_query == app.note_search.trim()
+        && !app.note_search_hits.is_empty()
+    {
+        Some(&app.note_search_hits)
+    } else {
+        None
+    };
+
+    let tree_key = (
+        app.notes_rev,
+        app.expanded_folders_rev,
+        app.note_search.clone(),
+        app.note_search_hits_rev,
+    );
+    if app.note_ui_cache.tree_key != tree_key {
+        app.note_ui_cache.tree_rows = std::sync::Arc::new(build_note_tree_rows_with_meta(
+            &app.snap.notes,
+            &app.expanded_note_folders,
+            &app.note_search,
+            search_hits_opt,
+            search_meta.as_deref().map(Vec::as_slice),
+        ));
+        app.note_ui_cache.tree_key = tree_key;
+    }
+    let rows = std::sync::Arc::clone(&app.note_ui_cache.tree_rows);
+
+    let (all_tags, tag_note_indices) = if sidebar_mode == NotesSidebarMode::Tags {
+        if app.note_ui_cache.tags_rev != app.notes_rev {
+            app.note_ui_cache.all_tags = std::sync::Arc::new(collect_note_tags(&app.snap.notes));
+            app.note_ui_cache.tags_rev = app.notes_rev;
+        }
+        let tn_key = (
+            app.notes_rev,
+            app.notes_tag_filter.clone(),
+            app.note_search.clone(),
+            app.note_search_hits_rev,
+        );
+        if app.note_ui_cache.tag_notes_key != tn_key {
+            let pq = ParsedQuery::parse(&app.note_search);
+            let mut idxs = Vec::new();
+            for (i, n) in app.snap.notes.iter().enumerate() {
+                if n.is_folder {
+                    continue;
+                }
+                if let Some(ref tf) = app.notes_tag_filter
+                    && !n.tags.iter().any(|t| t == tf)
+                {
+                    continue;
+                }
+                if !pq.is_empty() {
+                    let hit_db = search_hits_opt.is_some_and(|h| h.contains(&n.id));
+                    let hit_local =
+                        pq.matches_note(n, search_meta.as_deref().and_then(|m| m.get(i)));
+                    if !hit_db && !hit_local {
+                        continue;
+                    }
+                }
+                idxs.push(i);
+            }
+            app.note_ui_cache.tag_note_indices = std::sync::Arc::new(idxs);
+            app.note_ui_cache.tag_notes_key = tn_key;
+        }
+        (
+            std::sync::Arc::clone(&app.note_ui_cache.all_tags),
+            std::sync::Arc::clone(&app.note_ui_cache.tag_note_indices),
+        )
+    } else {
+        (
+            std::sync::Arc::new(Vec::new()),
+            std::sync::Arc::new(Vec::new()),
+        )
+    };
+
+    let total_notes = app.note_ui_cache.non_folder_count;
     let active_target_id = app
         .selected_folder_id
-        .filter(|fid| app.snap.notes.iter().any(|n| n.id == *fid && n.is_folder))
+        .filter(|fid| {
+            app.note_ui_cache
+                .note_by_id
+                .get(fid)
+                .and_then(|&idx| app.snap.notes.get(idx))
+                .is_some_and(|n| n.is_folder)
+        })
         .or(app.selected_note_id);
     let active_target_info = active_target_id.and_then(|id| {
-        app.snap
-            .notes
-            .iter()
-            .find(|n| n.id == id)
+        app.note_ui_cache
+            .note_by_id
+            .get(&id)
+            .and_then(|&idx| app.snap.notes.get(idx))
             .map(|n| (n.id, n.title.clone(), n.is_folder, n.parent_note_id))
     });
 
@@ -263,35 +381,45 @@ pub fn render_left_sidebar(app: &mut KejianApp, ui: &mut Ui<'_>) {
 
             divider_h(ui, border);
 
-            // 可滚动内容区：目录树 或 标签视图
-            ui.key(("note-sidebar-scroll", sidebar_mode as u8), |ui| {
-                ui.scroll().fill().children(|ui| match sidebar_mode {
+            // 可滚动内容区：虚拟化目录树 或 标签视图（禁止在 ui.list 外再包 ui.scroll）
+            ui.key(("note-sidebar-body", sidebar_mode as u8), |ui| match sidebar_mode {
                 NotesSidebarMode::Tree => {
-                    ui.column().w_fill().p(6).gap(2).children(|ui| {
-                        if rows.is_empty() {
-                            ui.container(Style::column().w_fill().p(12)).children(|ui| {
-                                ui.text("未找到匹配的笔记或文件夹").text_sm().muted();
-                            });
-                        } else {
-                            for row in &rows {
-                                let Some(item) = app.snap.notes.iter().find(|n| n.id == row.id)
-                                else {
-                                    continue;
-                                };
-                                let title = item.title.clone();
-                                let pinned = item.pinned;
-                                let is_note_active = !row.is_folder && app.selected_note_id == Some(row.id);
-                                let is_folder_selected =
-                                    row.is_folder && app.selected_folder_id == Some(row.id);
-                                let pad_l = 6.0 + row.depth as f32 * 14.0;
-                                let fg = if is_note_active { accent } else { muted_fg };
+                    if rows.is_empty() {
+                        ui.container(Style::column().w_fill().fill().p(12)).children(|ui| {
+                            ui.text("未找到匹配的笔记或文件夹").text_sm().muted();
+                        });
+                    } else {
+                        let notes_ref = &app.snap.notes;
+                        let note_by_id = &app.note_ui_cache.note_by_id;
+                        let sel_note = app.selected_note_id;
+                        let sel_folder = app.selected_folder_id;
+                        ui.container(Style::column().fill().px(6).py(4)).children(|ui| {
+                            ui.list(rows.len())
+                                .row_height(28)
+                                .fill()
+                                .scrollbar_gutter()
+                                .row_key(|idx| rows[idx].id)
+                                .show(|ui, idx| {
+                                    let row = &rows[idx];
+                                    let Some(item) = note_by_id
+                                        .get(&row.id)
+                                        .and_then(|&ni| notes_ref.get(ni))
+                                    else {
+                                        return;
+                                    };
+                                    let title = item.title.clone();
+                                    let pinned = item.pinned;
+                                    let is_note_active = !row.is_folder && sel_note == Some(row.id);
+                                    let is_folder_selected =
+                                        row.is_folder && sel_folder == Some(row.id);
+                                    let pad_l = 6.0 + row.depth as f32 * 14.0;
+                                    let fg = if is_note_active { accent } else { muted_fg };
 
-                                ui.key(row.id, |ui| {
                                     let mut row_style = Style::row()
                                         .w_fill()
+                                        .h(28)
                                         .pl(pad_l)
                                         .pr(6)
-                                        .py(5)
                                         .gap(4)
                                         .items_center()
                                         .rounded(radius_sm);
@@ -447,53 +575,62 @@ pub fn render_left_sidebar(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                         }
                                     });
                                 });
-                            }
-                        }
-                    });
+                        });
+                    }
                 }
                 NotesSidebarMode::Tags => {
-                    ui.column().w_fill().p(8).gap(8).children(|ui| {
+                    ui.column().fill().p(8).gap(8).children(|ui| {
                         if all_tags.is_empty() {
                             ui.text("暂无标签，可在右侧文档元信息中添加").text_sm().muted();
                         } else {
-                            ui.flow().w_fill().gap(4).children(|ui| {
-                                for (tg, cnt) in &all_tags {
-                                    let active = app.notes_tag_filter.as_deref() == Some(tg.as_str());
-                                    ui.key(format!("tg-{tg}"), |ui| {
-                                        let btn = ui.button(format!("#{tg} ({cnt})"));
-                                        let clicked = if active {
-                                            btn.primary().small().clicked()
-                                        } else {
-                                            btn.outline().small().clicked()
-                                        };
-                                        if clicked {
-                                            click_tag = Some(tg.clone());
-                                        }
-                                    });
+                            let tag_chip_slice = &all_tags[..all_tags.len().min(100)];
+                            let mut render_chips = |ui: &mut Ui<'_>| {
+                                ui.flow().w_fill().gap(4).children(|ui| {
+                                    for (tg, cnt) in tag_chip_slice {
+                                        let active =
+                                            app.notes_tag_filter.as_deref() == Some(tg.as_str());
+                                        ui.key(format!("tg-{tg}"), |ui| {
+                                            let btn = ui.button(format!("#{tg} ({cnt})"));
+                                            let clicked = if active {
+                                                btn.primary().small().clicked()
+                                            } else {
+                                                btn.outline().small().clicked()
+                                            };
+                                            if clicked {
+                                                click_tag = Some(tg.clone());
+                                            }
+                                        });
+                                    }
+                                });
+                                if all_tags.len() > 100 {
+                                    ui.text(format!(
+                                        "仅展示前 100 个常用标签（共 {} 个）",
+                                        all_tags.len()
+                                    ))
+                                    .text_size(11)
+                                    .muted();
                                 }
-                            });
+                            };
+                            if all_tags.len() > 12 {
+                                ui.scroll().w_fill().h(140).children(render_chips);
+                            } else {
+                                render_chips(ui);
+                            }
                             divider_h(ui, border);
-                            let q_lower = app.note_search.trim().to_ascii_lowercase();
-                            for n in &app.snap.notes {
-                                if n.is_folder {
-                                    continue;
-                                }
-                                if let Some(ref tf) = app.notes_tag_filter
-                                    && !n.tags.iter().any(|t| t == tf)
-                                {
-                                    continue;
-                                }
-                                if !q_lower.is_empty()
-                                    && !n.title.to_ascii_lowercase().contains(&q_lower)
-                                {
-                                    continue;
-                                }
-                                let is_sel = app.selected_note_id == Some(n.id);
-                                ui.key(format!("tn-{}", n.id), |ui| {
+                            let notes_ref = &app.snap.notes;
+                            let sel_note = app.selected_note_id;
+                            ui.list(tag_note_indices.len())
+                                .row_height(28)
+                                .fill()
+                                .scrollbar_gutter()
+                                .row_key(|i| notes_ref[tag_note_indices[i]].id)
+                                .show(|ui, i| {
+                                    let n = &notes_ref[tag_note_indices[i]];
+                                    let is_sel = sel_note == Some(n.id);
                                     let mut st = Style::row()
                                         .w_fill()
+                                        .h(28)
                                         .px(8)
-                                        .py(5)
                                         .gap(6)
                                         .items_center()
                                         .rounded(radius_sm);
@@ -510,17 +647,22 @@ pub fn render_left_sidebar(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                         select_note_id = Some(n.id);
                                     }
                                 });
-                            }
                         }
                     });
                 }
-            });
             });
 
             // 底部当前选中项管理栏（重命名 / 删除 / 移至）
             if let Some((tid, ttitle, is_folder, cur_parent)) = active_target_info {
                 divider_h(ui, border);
-                let move_opts = valid_move_targets(&app.snap.notes, tid);
+                let move_key = (app.notes_rev, Some(tid), cur_parent);
+                if app.note_ui_cache.move_targets_key != move_key {
+                    app.note_ui_cache.move_targets = std::sync::Arc::new(
+                        valid_move_targets_for_ui(&app.snap.notes, tid, cur_parent),
+                    );
+                    app.note_ui_cache.move_targets_key = move_key;
+                }
+                let move_opts = std::sync::Arc::clone(&app.note_ui_cache.move_targets);
                 let cur_parent_key = cur_parent.map(|id| id.to_string()).unwrap_or_default();
                 let mut chosen_parent_key = cur_parent_key.clone();
 
@@ -609,6 +751,7 @@ pub fn render_left_sidebar(app: &mut KejianApp, ui: &mut Ui<'_>) {
     }
     if let Some(nid) = select_note_id {
         app.select_note(nid);
+        ui.request_repaint();
     }
     if let Some(pid) = new_note_in {
         app.create_note_in_folder(Some(pid));
@@ -669,7 +812,11 @@ pub fn render_left_sidebar(app: &mut KejianApp, ui: &mut Ui<'_>) {
     }
 }
 
-pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
+pub fn render_main(
+    app: &mut KejianApp,
+    ui: &mut Ui<'_>,
+    layout: crate::state::AdaptiveLayout,
+) {
     let t = ui.theme();
     let dark = app.settings.dark_mode;
     let border = t.border;
@@ -700,7 +847,9 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let mut do_replace_all = false;
     let mut step_find: i32 = 0;
 
-    app.note_canvas.read_only = app.note_read_only;
+    let is_loading_active =
+        app.loading_note_id.is_some() && app.loading_note_id == app.selected_note_id;
+    app.note_canvas.read_only = app.note_read_only || is_loading_active;
     let mut select_tab_id: Option<kejian_core::Id> = None;
     let mut close_tab_id: Option<kejian_core::Id> = None;
     let mut close_other_tabs_id: Option<kejian_core::Id> = None;
@@ -726,38 +875,50 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let mut active_canvas_vp_h = 432.0f32;
     let mut active_vis_range = (0.0f32, 432.0f32);
 
-    // 仅在笔记集合指纹变化时同步双链补全候选列表
-    let wl_fp = crate::app::notes_fingerprint(&app.snap.notes);
-    if app.note_ui_cache.wl_fingerprint != wl_fp {
-        let wl_candidates: Vec<(kejian_core::Id, String)> = app
+    app.ensure_note_index();
+    // 仅在笔记集合修订号变化时构建共享双链候选 Arc（零拷贝传入 canvas，预计算小写标题）
+    if app.note_ui_cache.wl_rev != app.notes_rev {
+        let wl_candidates: Vec<(kejian_core::Id, String, String)> = app
             .snap
             .notes
             .iter()
             .filter(|n| !n.is_folder)
-            .map(|n| (n.id, n.title.clone()))
+            .map(|n| {
+                let lower = n.title.to_lowercase();
+                (n.id, n.title.clone(), lower)
+            })
             .collect();
-        app.note_canvas.set_wikilink_candidates(wl_candidates);
-        app.note_ui_cache.wl_fingerprint = wl_fp;
+        let shared = std::sync::Arc::new(wl_candidates);
+        app.note_ui_cache.wl_candidates = std::sync::Arc::clone(&shared);
+        app.note_canvas
+            .set_wikilink_candidates_shared(app.notes_rev, shared);
+        app.note_ui_cache.wl_rev = app.notes_rev;
     }
 
     // 保证尽可能选中一篇非文件夹笔记
-    if app
-        .selected_note_id
-        .is_none_or(|id| !app.snap.notes.iter().any(|n| n.id == id && !n.is_folder))
-        && let Some(first) = app.snap.notes.iter().find(|n| !n.is_folder)
-    {
+    let selected_valid = app.selected_note_id.is_some_and(|id| {
+        app.note_ui_cache
+            .note_by_id
+            .get(&id)
+            .and_then(|&idx| app.snap.notes.get(idx))
+            .is_some_and(|n| !n.is_folder)
+    });
+    if !selected_valid && let Some(first) = app.snap.notes.iter().find(|n| !n.is_folder) {
         app.select_note(first.id);
     }
 
-    let active_note = app
-        .selected_note_id
-        .and_then(|id| {
-            app.snap
-                .notes
-                .iter()
-                .find(|n| n.id == id && !n.is_folder)
-                .cloned()
-        });
+    let active_note = app.selected_note_id.and_then(|id| {
+        app.note_ui_cache
+            .note_by_id
+            .get(&id)
+            .and_then(|&idx| app.snap.notes.get(idx))
+            .filter(|n| !n.is_folder)
+            .map(|n| {
+                let mut cloned = n.clone();
+                cloned.body = String::new();
+                cloned
+            })
+    });
     let active_breadcrumb = active_note.as_ref().map(|n| {
         let mut parts = vec![n.title.clone()];
         let mut cur = n.parent_note_id;
@@ -766,7 +927,12 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
             if steps > 16 {
                 break;
             }
-            let Some(anc) = app.snap.notes.iter().find(|x| x.id == pid) else {
+            let Some(anc) = app
+                .note_ui_cache
+                .note_by_id
+                .get(&pid)
+                .and_then(|&idx| app.snap.notes.get(idx))
+            else {
                 break;
             };
             parts.push(anc.title.clone());
@@ -801,10 +967,11 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
         .open_note_tabs
         .iter()
         .filter_map(|id| {
-            app.snap
-                .notes
-                .iter()
-                .find(|n| n.id == *id && !n.is_folder)
+            app.note_ui_cache
+                .note_by_id
+                .get(id)
+                .and_then(|&idx| app.snap.notes.get(idx))
+                .filter(|n| !n.is_folder)
                 .map(|n| (n.id, n.title.clone(), n.pinned))
         })
         .collect();
@@ -817,23 +984,62 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
         };
 
     ui.column().w_fill().gap(8).children(|ui| {
-        // 已打开文档页签栏（思源多标签页体验：单击切换 · 双击内联改名 · 右键快捷菜单）
+        // 已打开文档页签栏（Chrome 风格单行固定宽：仅展示最近打开项，超出收入右侧 +N 下拉菜单）
         if !open_tabs.is_empty() {
-            ui.flow().w_fill().gap(4).items_center().children(|ui| {
-                for (tab_pos, (tid, ttitle, tpinned)) in open_tabs.iter().enumerate() {
-                    let is_act = app.selected_note_id == Some(*tid);
+            let (max_vis, tab_w) = crate::state::compute_note_tab_layout(
+                layout.center_content_width(),
+                open_tabs.len(),
+            );
+            app.note_tabs_visible_cap = max_vis;
+            let selected_pos = app
+                .selected_note_id
+                .and_then(|sid| open_tabs.iter().position(|(id, _, _)| *id == sid));
+            let (visible_indices, hidden_indices) =
+                crate::state::slice_visible_note_tabs(open_tabs.len(), selected_pos, max_vis);
+            let strip_bg = t.muted.alpha(if dark { 0.42 } else { 0.65 });
+            let active_border = accent.alpha(if dark { 0.65 } else { 0.5 });
+            let hover_tab_bg = t.surface.alpha(if dark { 0.45 } else { 0.72 });
+            let tab_fg_inactive = t.foreground.alpha(0.82);
+            let close_hover_bg = t.muted;
+
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .h(34)
+                    .px(4)
+                    .py(3)
+                    .gap(4)
+                    .items_center()
+                    .bg(strip_bg)
+                    .border(1, border)
+                    .rounded(t.radius)
+                    .overflow_hidden(),
+            )
+            .children(|ui| {
+                for (vis_i, &orig_pos) in visible_indices.iter().enumerate() {
+                    let (tid, ref ttitle, tpinned) = open_tabs[orig_pos];
+                    let is_act = app.selected_note_id == Some(tid);
+                    let prev_is_act = vis_i > 0
+                        && app.selected_note_id == Some(open_tabs[visible_indices[vis_i - 1]].0);
                     let dirty_dot = if is_act && canvas_dirty { " •" } else { "" };
                     let is_renaming_tab = !read_only
                         && app.renaming_note_inline
-                            == Some((*tid, crate::app::NoteRenameSource::Tab));
-                    let has_right_tabs = tab_pos + 1 < open_tabs.len();
+                            == Some((tid, crate::app::NoteRenameSource::Tab));
+                    let has_right_tabs = orig_pos + 1 < open_tabs.len();
+
                     ui.key(format!("tab-{tid}"), |ui| {
                         ui.row().gap(0).items_center().children(|ui| {
+                            if vis_i > 0 && !is_act && !prev_is_act {
+                                ui.container(
+                                    Style::row().w(1).h(14).bg(border).mr(2),
+                                )
+                                .children(|_| {});
+                            }
                             if is_renaming_tab {
                                 let inp_resp = ui
                                     .text_input(&mut app.renaming_note_draft)
                                     .small()
-                                    .w(148)
+                                    .w(tab_w)
                                     .response();
                                 if app.renaming_note_focus_req {
                                     ui.focus(&inp_resp);
@@ -842,67 +1048,124 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                 if ui.key_pressed(cpui::Key::Escape) {
                                     cancel_inline_rename = true;
                                 } else if inp_resp.submitted() || inp_resp.lost_focus() {
-                                    commit_inline_rename = Some(*tid);
+                                    commit_inline_rename = Some(tid);
                                 }
                             } else {
-                                let btn = ui
-                                    .button(format!("{ttitle}{dirty_dot}"))
-                                    .tooltip("单击切换 · 双击重命名 · 右键更多操作");
-                                let tab_resp = if is_act {
-                                    btn.primary().small().response()
+                                let label = format!(
+                                    "{}{}{}",
+                                    if tpinned { "📌 " } else { "" },
+                                    ttitle,
+                                    dirty_dot
+                                );
+                                let mut tab_style = Style::row()
+                                    .w(tab_w)
+                                    .h(28)
+                                    .pl(10)
+                                    .pr(5)
+                                    .gap(4)
+                                    .items_center()
+                                    .rounded(radius_sm)
+                                    .overflow_hidden();
+                                let mut close_clicked = false;
+                                let mut close_hovered = false;
+                                let tab_box = if is_act {
+                                    tab_style = tab_style
+                                        .bg(t.surface)
+                                        .border(1, active_border);
+                                    ui.container(tab_style)
                                 } else {
-                                    btn.outline().small().response()
+                                    ui.container(tab_style).hover(|s| s.bg(hover_tab_bg))
                                 };
-                                if !read_only && tab_resp.double_clicked() {
+                                let ((), tab_resp) = tab_box.children_with_response(|ui| {
+                                    let txt = ui.text(label).text_sm().w_fill().truncate();
+                                    if is_act {
+                                        txt.font_semibold().text_color(accent);
+                                    } else {
+                                        txt.text_color(tab_fg_inactive);
+                                    }
+                                    if open_tabs.len() > 1 {
+                                        let ((), close_resp) = ui
+                                            .container(
+                                                Style::row()
+                                                    .w(18)
+                                                    .h(18)
+                                                    .rounded(4)
+                                                    .center(),
+                                            )
+                                            .hover(|s| s.bg(close_hover_bg))
+                                            .children_with_response(|ui| {
+                                                ui.text("×").text_size(12).muted();
+                                            });
+                                        ui.tooltip(&close_resp, "关闭页签");
+                                        close_hovered = close_resp.hovered();
+                                        if close_resp.clicked() {
+                                            close_clicked = true;
+                                        }
+                                    }
+                                });
+                                if tab_resp.hovered() || close_hovered {
+                                    ui.set_cursor(cpui::CursorIcon::Pointer);
+                                }
+                                if !close_hovered {
+                                    ui.tooltip(
+                                        &tab_resp,
+                                        format!("{ttitle}\n单击切换 · 双击重命名 · 右键更多操作"),
+                                    );
+                                }
+                                if close_clicked {
+                                    close_tab_id = Some(tid);
+                                } else if !read_only && tab_resp.double_clicked() {
                                     start_inline_rename = Some((
-                                        *tid,
+                                        tid,
                                         crate::app::NoteRenameSource::Tab,
                                         ttitle.clone(),
                                     ));
                                 } else if tab_resp.clicked() {
-                                    select_tab_id = Some(*tid);
+                                    select_tab_id = Some(tid);
                                 }
                                 ui.context_menu(&tab_resp).children(|ui| {
                                     ctx_menu_active = true;
                                     if ui.menu_item("重命名").disabled(read_only).clicked() {
                                         start_inline_rename = Some((
-                                            *tid,
+                                            tid,
                                             crate::app::NoteRenameSource::Tab,
                                             ttitle.clone(),
                                         ));
                                     }
                                     if ui.menu_item("复制副本").disabled(read_only).clicked() {
-                                        tab_duplicate_id = Some(*tid);
+                                        tab_duplicate_id = Some(tid);
                                     }
+                                    let short_wl =
+                                        crate::state::truncate_chars_ellipsis(ttitle, 18);
                                     if ui
-                                        .menu_item(format!("复制双链 [[{ttitle}]]"))
+                                        .menu_item(format!("复制双链 [[{short_wl}]]"))
                                         .clicked()
                                     {
                                         tab_copy_wl = Some(ttitle.clone());
                                     }
                                     if ui
-                                        .menu_item(if *tpinned { "取消置顶" } else { "置顶" })
+                                        .menu_item(if tpinned { "取消置顶" } else { "置顶" })
                                         .clicked()
                                     {
-                                        tab_toggle_pin = Some((*tid, !*tpinned));
+                                        tab_toggle_pin = Some((tid, !tpinned));
                                     }
                                     if ui.menu_item("为此笔记开表").clicked() {
-                                        tab_timer_id = Some(*tid);
+                                        tab_timer_id = Some(tid);
                                     }
                                     ui.menu_separator();
                                     if open_tabs.len() > 1
                                         && ui.menu_item("关闭当前页签").clicked()
                                     {
-                                        close_tab_id = Some(*tid);
+                                        close_tab_id = Some(tid);
                                     }
                                     if open_tabs.len() > 1
                                         && ui.menu_item("关闭其他页签").clicked()
                                     {
-                                        close_other_tabs_id = Some(*tid);
+                                        close_other_tabs_id = Some(tid);
                                     }
                                     if has_right_tabs && ui.menu_item("关闭右侧页签").clicked()
                                     {
-                                        close_right_tabs_id = Some(*tid);
+                                        close_right_tabs_id = Some(tid);
                                     }
                                     ui.menu_separator();
                                     if ui
@@ -911,22 +1174,52 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                         .disabled(read_only)
                                         .clicked()
                                     {
-                                        tab_delete_id = Some(*tid);
+                                        tab_delete_id = Some(tid);
                                     }
                                 });
                             }
-                            if open_tabs.len() > 1
-                                && ui
-                                    .button("×")
-                                    .ghost()
-                                    .small()
-                                    .tooltip("关闭页签")
-                                    .clicked()
-                            {
-                                close_tab_id = Some(*tid);
-                            }
                         });
                     });
+                }
+
+                if !hidden_indices.is_empty() {
+                    ui.spacer();
+                    let more_resp = ui
+                        .button(format!("+{} ▾", hidden_indices.len()))
+                        .outline()
+                        .small()
+                        .tooltip(format!(
+                            "还有 {} 个较早打开的页签（共 {} 个）",
+                            hidden_indices.len(),
+                            open_tabs.len()
+                        ))
+                        .response();
+                    ui.dropdown_menu(&more_resp)
+                        .align(cpui::Align::End)
+                        .children(|ui| {
+                            ctx_menu_active = true;
+                            for &hidx in &hidden_indices {
+                                let (htid, ref htitle, hpinned) = open_tabs[hidx];
+                                ui.key(("more-tab", htid), |ui| {
+                                    let short =
+                                        crate::state::truncate_chars_ellipsis(htitle, 26);
+                                    let label = if hpinned {
+                                        format!("📌 {short}")
+                                    } else {
+                                        short
+                                    };
+                                    if ui.menu_item(label).clicked() {
+                                        select_tab_id = Some(htid);
+                                    }
+                                });
+                            }
+                            ui.menu_separator();
+                            if let Some(cur_id) = app.selected_note_id
+                                && ui.menu_item("仅保留当前页签").clicked()
+                            {
+                                close_other_tabs_id = Some(cur_id);
+                            }
+                        });
                 }
             });
         }
@@ -2240,6 +2533,9 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
             CanvasAction::OpenWikiLink { title } => {
                 app.open_or_create_wikilink(&title);
             }
+            CanvasAction::OpenLink { url } => {
+                app.open_note_link(&url);
+            }
             CanvasAction::OpenFindBar => {
                 app.note_find_open = true;
             }
@@ -2453,16 +2749,20 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
     }
     if go_back {
         app.nav_back();
+        ui.request_repaint();
     }
     if go_forward {
         app.nav_forward();
+        ui.request_repaint();
     }
     if toggle_focus {
         app.toggle_note_focus_mode();
     }
     if toggle_read_only {
         app.note_read_only = !app.note_read_only;
-        app.note_canvas.read_only = app.note_read_only;
+        let is_loading_active =
+        app.loading_note_id.is_some() && app.loading_note_id == app.selected_note_id;
+    app.note_canvas.read_only = app.note_read_only || is_loading_active;
         if app.note_read_only {
             app.note_replace_open = false;
             app.note_canvas.dismiss_popovers();
@@ -2491,9 +2791,11 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
     }
     if let Some(tid) = select_tab_id {
         app.select_note(tid);
+        ui.request_repaint();
     }
     if let Some(tid) = close_tab_id {
         app.close_note_tab(tid);
+        ui.request_repaint();
     }
 
     if let Some(next_mode) = switch_mode
@@ -2599,10 +2901,28 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let success = t.success;
     let danger = t.danger;
     let muted_fg = t.muted_foreground;
-    let Some(note) = app
-        .selected_note_id
-        .and_then(|id| app.snap.notes.iter().find(|n| n.id == id && !n.is_folder).cloned())
-    else {
+    app.ensure_note_index();
+    let Some(note) = app.selected_note_id.and_then(|id| {
+        app.note_ui_cache
+            .note_by_id
+            .get(&id)
+            .and_then(|&idx| app.snap.notes.get(idx))
+            .filter(|n| !n.is_folder)
+            .map(|n| {
+                (
+                    n.id,
+                    n.title.clone(),
+                    n.visibility.clone(),
+                    n.format,
+                    n.pinned,
+                    n.project_name.clone(),
+                    n.updated_label.clone(),
+                    n.tags.clone(),
+                    n.body.len(),
+                    std::sync::Arc::clone(&n.revisions),
+                )
+            })
+    }) else {
         empty_state(
             ui,
             IconName::FileText,
@@ -2611,33 +2931,76 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
         );
         return;
     };
+    let (
+        note_id,
+        note_title,
+        note_visibility,
+        note_format,
+        note_pinned,
+        note_project_name,
+        note_updated_label,
+        note_tags,
+        note_body_len,
+        note_revisions,
+    ) = note;
 
-    let out_key = (Some(note.id), app.note_canvas.session.revision());
+    let out_key = (Some(note_id), app.note_canvas.session.revision());
     if app.note_ui_cache.outline_key != out_key {
         app.note_ui_cache.outline = app.note_canvas.session.live_outline();
         app.note_ui_cache.outline_key = out_key;
     }
     let live_outline = app.note_ui_cache.outline.clone();
 
-    let wl_fp = crate::app::notes_fingerprint(&app.snap.notes);
-    let bl_key = (Some(note.id), wl_fp);
-    if app.note_ui_cache.backlinks_key != bl_key {
-        let (bl, mn) = find_backlinks_and_mentions(&app.snap.notes, &note);
-        app.note_ui_cache.backlinks = bl;
-        app.note_ui_cache.mentions = mn;
-        app.note_ui_cache.backlinks_key = bl_key;
+    if !app.has_worker() {
+        let bl_key = (Some(note_id), app.notes_rev);
+        if app.note_ui_cache.backlinks_key != bl_key
+            && let Some(&idx) = app.note_ui_cache.note_by_id.get(&note_id)
+            && let Some(active_ref) = app.snap.notes.get(idx)
+        {
+            let (bl, mn) = find_backlinks_and_mentions(&app.snap.notes, active_ref);
+            app.note_ui_cache.backlinks = bl;
+            app.note_ui_cache.mentions = mn;
+            app.note_ui_cache.backlinks_key = bl_key;
+        }
     }
     let backlinks = app.note_ui_cache.backlinks.clone();
     let mentions = app.note_ui_cache.mentions.clone();
 
-    let rd_key = (Some(note.id), note.body.len(), note.revisions.len());
+    const EAGER_DIFF_MAX_BYTES: usize = 128 * 1024;
+    let rd_key = (Some(note_id), note_body_len, note_revisions.len());
     if app.note_ui_cache.rev_diffs_key != rd_key {
         app.note_ui_cache.rev_diffs.clear();
-        for rev in note.revisions.iter() {
-            let diff = kejian_notes::engine::diff_note_bodies(&rev.body, &note.body, note.format);
-            app.note_ui_cache.rev_diffs.insert(rev.id, diff);
+        if let Some(&idx) = app.note_ui_cache.note_by_id.get(&note_id)
+            && let Some(active_ref) = app.snap.notes.get(idx)
+        {
+            for rev in note_revisions.iter() {
+                if rev.body == active_ref.body {
+                    app.note_ui_cache
+                        .rev_diffs
+                        .insert(rev.id, kejian_notes::DocDiff::default());
+                } else if rev.body.len().saturating_add(active_ref.body.len())
+                    <= EAGER_DIFF_MAX_BYTES
+                    || app.selected_revision_id == Some(rev.id)
+                {
+                    let diff = kejian_notes::engine::diff_note_bodies(
+                        &rev.body,
+                        &active_ref.body,
+                        note_format,
+                    );
+                    app.note_ui_cache.rev_diffs.insert(rev.id, diff);
+                }
+            }
         }
         app.note_ui_cache.rev_diffs_key = rd_key;
+    } else if let Some(sel_rev_id) = app.selected_revision_id
+        && !app.note_ui_cache.rev_diffs.contains_key(&sel_rev_id)
+        && let Some(rev) = note_revisions.iter().find(|r| r.id == sel_rev_id)
+        && let Some(&idx) = app.note_ui_cache.note_by_id.get(&note_id)
+        && let Some(active_ref) = app.snap.notes.get(idx)
+    {
+        let diff =
+            kejian_notes::engine::diff_note_bodies(&rev.body, &active_ref.body, note_format);
+        app.note_ui_cache.rev_diffs.insert(rev.id, diff);
     }
 
     let mut toggle_pin = false;
@@ -2657,7 +3020,7 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
                 ui.text("文档元信息").text_sm().font_semibold();
                 ui.row().gap(2).items_center().children(|ui| {
                     if ui
-                        .button(if note.pinned { "已置顶" } else { "置顶" })
+                        .button(if note_pinned { "已置顶" } else { "置顶" })
                         .ghost()
                         .small()
                         .clicked()
@@ -2665,7 +3028,7 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         toggle_pin = true;
                     }
                     if ui
-                        .button(if note.visibility == "org" {
+                        .button(if note_visibility == "org" {
                             "组织"
                         } else {
                             "私密"
@@ -2678,9 +3041,9 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
                     }
                 });
             });
-            ui.text(&note.title).text_sm().font_bold();
+            ui.text(&note_title).text_sm().font_bold();
             ui.row().gap(6).items_center().children(|ui| {
-                let is_docxml = note.format == kejian_core::NoteFormat::Docxml;
+                let is_docxml = note_format == kejian_core::NoteFormat::Docxml;
                 ui.badge(if is_docxml { "DocxXML" } else { "Markdown" }).tone(
                     if is_docxml {
                         Tone::Accent
@@ -2688,15 +3051,15 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         Tone::Neutral
                     },
                 );
-                if let Some(ref p) = note.project_name {
+                if let Some(ref p) = note_project_name {
                     ui.badge(format!("关联项目：{p}")).primary();
                 }
             });
-            ui.text(format!("最近更新：{}", note.updated_label))
+            ui.text(format!("最近更新：{note_updated_label}"))
                 .text_size(11)
                 .muted();
             ui.flow().w_fill().gap(4).children(|ui| {
-                for tg in &note.tags {
+                for tg in &note_tags {
                     ui.key(format!("rtg-{tg}"), |ui| {
                         if ui
                             .button(format!("#{tg} ×"))
@@ -2820,15 +3183,13 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
         ui.column().w_fill().gap(6).children(|ui| {
             ui.row().gap(6).items_center().children(|ui| {
                 ui.icon(IconName::History).size(14).text_color(muted_fg);
-                ui.text(format!("历史版本 ({})", note.revisions.len()))
+                ui.text(format!("历史版本 ({})", note_revisions.len()))
                     .text_sm()
                     .font_semibold();
             });
-            for rev in note.revisions.iter() {
+            for rev in note_revisions.iter() {
                 let expanded = app.selected_revision_id == Some(rev.id);
-                let Some(diff) = app.note_ui_cache.rev_diffs.get(&rev.id) else {
-                    continue;
-                };
+                let diff_opt = app.note_ui_cache.rev_diffs.get(&rev.id);
                 ui.key(rev.id, |ui| {
                     ui.container(inner_card_style(&t).p(8).gap(4)).children(|ui| {
                         let ((), hdr) = ui
@@ -2848,7 +3209,11 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             .items_center()
                             .justify_between()
                             .children(|ui| {
-                                ui.text(format!("+{} 行 / -{} 行", diff.added, diff.removed))
+                                let summary_lbl = match diff_opt {
+                                    Some(diff) => format!("+{} 行 / -{} 行", diff.added, diff.removed),
+                                    None => "点击展开查看差异".to_string(),
+                                };
+                                ui.text(summary_lbl)
                                     .text_size(11)
                                     .muted()
                                     .mono();
@@ -2856,7 +3221,9 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                     restore_rev_id = Some(rev.id);
                                 }
                             });
-                        if expanded {
+                        if expanded
+                            && let Some(diff) = diff_opt
+                        {
                             divider_h(ui, border);
                             for line in diff.lines.iter().take(18) {
                                 let (prefix, color) = match line.kind {
@@ -2878,27 +3245,27 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
     });
 
     if toggle_pin {
-        app.update_note_meta(note.id, Some(!note.pinned), None, None);
+        app.update_note_meta(note_id, Some(!note_pinned), None, None);
     }
     if toggle_vis {
-        let next = if note.visibility == "org" {
+        let next = if note_visibility == "org" {
             "private"
         } else {
             "org"
         };
-        app.update_note_meta(note.id, None, None, Some(next.to_string()));
+        app.update_note_meta(note_id, None, None, Some(next.to_string()));
     }
     if let Some(rm) = remove_tag {
-        let next: Vec<String> = note.tags.iter().filter(|t| *t != &rm).cloned().collect();
-        app.update_note_meta(note.id, None, Some(next), None);
+        let next: Vec<String> = note_tags.iter().filter(|t| *t != &rm).cloned().collect();
+        app.update_note_meta(note_id, None, Some(next), None);
     }
     if add_tag {
         let raw = std::mem::take(&mut app.note_tag_draft);
         let clean = raw.trim().trim_start_matches('#').to_string();
-        if !clean.is_empty() && !note.tags.iter().any(|t| t == &clean) {
-            let mut next = note.tags;
+        if !clean.is_empty() && !note_tags.iter().any(|t| t == &clean) {
+            let mut next = note_tags;
             next.push(clean);
-            app.update_note_meta(note.id, None, Some(next), None);
+            app.update_note_meta(note_id, None, Some(next), None);
         }
     }
     if let Some(bid) = jump_heading
@@ -2911,7 +3278,7 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
         app.select_note(sid);
     }
     if let Some(sid) = link_mention {
-        app.convert_unlinked_mention(sid, &note.title);
+        app.convert_unlinked_mention(sid, &note_title);
     }
     if let Some(rid) = toggle_rev_id {
         if app.selected_revision_id == Some(rid) {
@@ -2921,6 +3288,6 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
         }
     }
     if let Some(rid) = restore_rev_id {
-        app.restore_note_revision(note.id, rid);
+        app.restore_note_revision(note_id, rid);
     }
 }

@@ -8,26 +8,33 @@
 //! 3. [`resolve_conflict_remote_or_local`]：在线时优先提交远端权威裁决再物化到本地业务表；离线时走本地 scoped 裁决。
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::Utc;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
-    TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    Set, TransactionTrait,
 };
 use kejian_core::entities::{
-    ai_providers, gamification_profiles, habit_logs, habits, members, note_entity_refs, notes,
-    organizations, projects, rewards, settings, sync_state, task_dependencies, tasks, time_entries,
-    users,
+    ai_providers, ai_sessions, clients, fixed_events, gamification_profiles, habit_logs, habits,
+    member_leaves, members, note_entity_refs, note_revisions, notes, organizations,
+    project_members, projects, resource_calendars, rewards, settings, sync_state, tags,
+    task_dependencies, tasks, time_entries, users,
 };
 use kejian_core::{
-    ChangeRecord, Id, PushRequest, PushResult, Resolution, KejianError, KejianResult, SyncOp,
+    ChangeRecord, Id, PushRequest, PushResult, RemoteSyncStatus, Resolution, SyncInventory,
+    KejianError, KejianResult, SyncOp,
 };
 use kejian_sync::applier::{
     ai_provider_payload, gamification_profile_payload, habit_log_payload, habit_payload,
     note_entity_ref_payload, note_payload, project_payload, reward_payload, setting_payload,
     task_dependency_payload, task_payload, time_entry_payload, CoreEntityApplier,
 };
-use kejian_sync::change_log::{insert_change_row, upsert_sync_state_full, NewChange};
+use kejian_sync::change_log::{
+    compute_sync_inventory, insert_change_row, upsert_sync_state_full, NewChange,
+};
 use kejian_sync::client::{
     apply_pulled_with_applier, stage_local_edit, HttpRequest, HttpResponse, HttpSyncClient,
     HttpTransport, SyncClient,
@@ -39,9 +46,253 @@ use kejian_sync::conflict::{
 use kejian_sync::engine::{ApplyContext, EntityApplier};
 use kejian_sync::entities::{load_snapshot, upsert_snapshot};
 
+use crate::state::{SyncPhase, SyncProgressVm};
+
 const MAX_SYNC_HTTP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NOTE_IMAGE_HTTP_BYTES: usize = 10 * 1024 * 1024;
-const MAX_PULL_PAGES: usize = 100;
+const MAX_NOTE_ATTACHMENT_HTTP_BYTES: usize = 52 * 1024 * 1024;
+const MAX_PULL_PAGES: usize = 2000;
+const PUSH_BATCH_MAX_ITEMS: usize = 100;
+const PUSH_BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// 实时同步进度回调（100ms 节流，阶段切换与结束必发）。
+pub type SyncProgressCb = Arc<dyn Fn(SyncProgressVm) + Send + Sync>;
+
+struct ProgressTracker {
+    vm: SyncProgressVm,
+    started: Instant,
+    last_emit: Option<Instant>,
+    cb: Option<SyncProgressCb>,
+}
+
+impl ProgressTracker {
+    fn new(cb: Option<SyncProgressCb>) -> Self {
+        Self {
+            vm: SyncProgressVm {
+                active: true,
+                phase: SyncPhase::Checking,
+                phase_detail: "正在统计本地与远端数据…".into(),
+                ..Default::default()
+            },
+            started: Instant::now(),
+            last_emit: None,
+            cb,
+        }
+    }
+
+    fn apply_local_inventory(&mut self, inv: &SyncInventory) {
+        self.vm.local_total = inv.total;
+        self.vm.local_synced = inv.synced;
+        self.vm.local_pending = inv.pending_push;
+        self.vm.local_notes = inv.notes;
+        self.vm.local_tasks = inv.tasks;
+        self.vm.local_projects = inv.projects;
+        self.vm.local_time_entries = inv.time_entries;
+        self.vm.local_other = inv.other;
+    }
+
+    fn apply_remote_status(&mut self, rs: &RemoteSyncStatus) {
+        self.vm.remote_total = Some(rs.inventory.total);
+        self.vm.remote_notes = Some(rs.inventory.notes);
+        self.vm.remote_tasks = Some(rs.inventory.tasks);
+        self.vm.remote_projects = Some(rs.inventory.projects);
+        self.vm.remote_time_entries = Some(rs.inventory.time_entries);
+        self.vm.remote_other = Some(rs.inventory.other);
+        self.vm.remote_latest_seq = Some(rs.latest_seq);
+        self.vm.remote_pending = Some(rs.pending_pull_changes);
+    }
+
+    fn set_phase(&mut self, phase: SyncPhase, detail: impl Into<String>) {
+        self.vm.phase = phase;
+        self.vm.phase_detail = detail.into();
+        self.emit(true);
+    }
+
+    fn recalc(&mut self) {
+        let elapsed = self.started.elapsed().as_secs_f64();
+        self.vm.elapsed_secs = elapsed;
+        self.vm.done_items = self
+            .vm
+            .media_up_done
+            .saturating_add(self.vm.pushed_done)
+            .saturating_add(self.vm.pulled_done)
+            .saturating_add(self.vm.media_down_done);
+        self.vm.total_items = self
+            .vm
+            .media_up_total
+            .saturating_add(self.vm.pushed_total)
+            .saturating_add(self.vm.pulled_total)
+            .saturating_add(self.vm.media_down_total);
+        if elapsed >= 0.15 && self.vm.done_items > 0 {
+            self.vm.items_per_sec = self.vm.done_items as f64 / elapsed;
+        }
+        if elapsed >= 0.15 && self.vm.bytes_transferred > 0 {
+            self.vm.bytes_per_sec = self.vm.bytes_transferred as f64 / elapsed;
+        }
+        if self.vm.active
+            && self.vm.items_per_sec > 0.05
+            && self.vm.total_items > self.vm.done_items
+        {
+            self.vm.eta_secs =
+                Some((self.vm.total_items - self.vm.done_items) as f64 / self.vm.items_per_sec);
+        } else {
+            self.vm.eta_secs = None;
+        }
+    }
+
+    fn emit(&mut self, force: bool) {
+        self.recalc();
+        if let Some(ref cb) = self.cb
+            && (force || self.last_emit.is_none_or(|t| t.elapsed().as_millis() >= 100))
+        {
+            cb(self.vm.clone());
+            self.last_emit = Some(Instant::now());
+        }
+    }
+}
+
+fn approx_json_bytes(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(b) => if *b { 4 } else { 5 },
+        serde_json::Value::Number(n) => n.to_string().len(),
+        serde_json::Value::String(s) => s.len() + 2,
+        serde_json::Value::Array(arr) => {
+            2 + arr.iter().map(|x| approx_json_bytes(x) + 1).sum::<usize>()
+        }
+        serde_json::Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, x)| k.len() + 4 + approx_json_bytes(x))
+                .sum::<usize>()
+        }
+    }
+}
+
+fn split_push_batches(items: &[ChangeRecord]) -> Vec<&[ChangeRecord]> {
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    let mut bytes = 0usize;
+    for (i, ch) in items.iter().enumerate() {
+        let est = 256 + approx_json_bytes(&ch.payload_json);
+        let count = i - start;
+        if count > 0 && (count >= PUSH_BATCH_MAX_ITEMS || bytes.saturating_add(est) > PUSH_BATCH_MAX_BYTES)
+        {
+            batches.push(&items[start..i]);
+            start = i;
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(est);
+    }
+    if start < items.len() {
+        batches.push(&items[start..]);
+    }
+    batches
+}
+
+struct MediaTransferItem {
+    is_attachment: bool,
+    filename: String,
+    rel: String,
+}
+
+fn collect_upload_media_plan(
+    org_id: Id,
+    dirty_changes: &[ChangeRecord],
+    storage: &kejian_core::storage::Storage,
+) -> Vec<MediaTransferItem> {
+    let mut seen = HashSet::new();
+    let mut plan = Vec::new();
+    for ch in dirty_changes {
+        if ch.entity_type != "note" || ch.op != SyncOp::Upsert {
+            continue;
+        }
+        let Some(body) = ch.payload_json.get("body").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        for filename in kejian_notes::image_store::extract_note_image_filenames(body, org_id) {
+            if !seen.insert(filename.clone()) {
+                continue;
+            }
+            let rel = format!("{org_id}/notes/{filename}");
+            if storage.exists("local", &rel) {
+                plan.push(MediaTransferItem {
+                    is_attachment: false,
+                    filename,
+                    rel,
+                });
+            } else {
+                tracing::warn!(%filename, "referenced local note image missing during sync push");
+            }
+        }
+        for filename in kejian_notes::image_store::extract_note_attachment_filenames(body, org_id) {
+            let key = format!("att:{filename}");
+            if !seen.insert(key) {
+                continue;
+            }
+            let rel = format!("{org_id}/attachments/{filename}");
+            if storage.exists("local", &rel) {
+                plan.push(MediaTransferItem {
+                    is_attachment: true,
+                    filename,
+                    rel,
+                });
+            } else {
+                tracing::warn!(%filename, "referenced local note attachment missing during sync push");
+            }
+        }
+    }
+    plan
+}
+
+async fn collect_download_media_plan(
+    db: &DatabaseConnection,
+    org_id: Id,
+    user_id: Id,
+    storage: &kejian_core::storage::Storage,
+) -> KejianResult<Vec<MediaTransferItem>> {
+    let local_notes = notes::Entity::find()
+        .filter(notes::Column::OrganizationId.eq(org_id))
+        .filter(notes::Column::DeletedAt.is_null())
+        .all(db)
+        .await?;
+    let mut seen = HashSet::new();
+    let mut plan = Vec::new();
+    for n in local_notes {
+        if n.format == "folder" || (n.visibility == "private" && n.author_id != user_id) {
+            continue;
+        }
+        for filename in kejian_notes::image_store::extract_note_image_filenames(&n.body, org_id) {
+            if !seen.insert(filename.clone()) {
+                continue;
+            }
+            let rel = format!("{org_id}/notes/{filename}");
+            if !storage.exists("local", &rel) {
+                plan.push(MediaTransferItem {
+                    is_attachment: false,
+                    filename,
+                    rel,
+                });
+            }
+        }
+        for filename in kejian_notes::image_store::extract_note_attachment_filenames(&n.body, org_id)
+        {
+            let key = format!("att:{filename}");
+            if !seen.insert(key) {
+                continue;
+            }
+            let rel = format!("{org_id}/attachments/{filename}");
+            if !storage.exists("local", &rel) {
+                plan.push(MediaTransferItem {
+                    is_attachment: true,
+                    filename,
+                    rel,
+                });
+            }
+        }
+    }
+    Ok(plan)
+}
 
 /// 远端配对结果。
 #[derive(Debug, Clone)]
@@ -51,6 +302,17 @@ pub struct PairResult {
     pub member_id: Id,
     pub org_name: String,
     pub user_name: String,
+}
+
+/// 绑定远端前的只读探测结果（不改动本地数据库，也不切换当前空间）。
+#[derive(Debug, Clone)]
+pub struct RemoteBindingInspection {
+    pub remote_user_name: String,
+    pub local_org_id: Id,
+    pub local_org_name: String,
+    pub local_item_count: u64,
+    pub remote_has_current: bool,
+    pub remote_orgs: Vec<(Id, String, String)>,
 }
 
 /// 单轮双向同步摘要。
@@ -76,120 +338,158 @@ fn build_raw_http_client() -> KejianResult<reqwest::Client> {
         .map_err(|e| KejianError::Internal(format!("构造同步 HTTP 客户端失败：{e}")))
 }
 
-async fn upload_note_images(
+async fn upload_media_plan(
     client: &reqwest::Client,
     remote_url: &str,
     token: &str,
     org_id: Id,
-    dirty_changes: &[ChangeRecord],
+    plan: &[MediaTransferItem],
     storage: &kejian_core::storage::Storage,
+    tracker: &mut ProgressTracker,
 ) -> KejianResult<usize> {
-    let mut seen = HashSet::new();
+    if plan.is_empty() {
+        return Ok(0);
+    }
+    tracker.set_phase(
+        SyncPhase::UploadingMedia,
+        format!("正在上传 {} 个图片/附件…", plan.len()),
+    );
     let mut uploaded = 0usize;
-    for ch in dirty_changes {
-        if ch.entity_type != "note" || ch.op != SyncOp::Upsert {
-            continue;
-        }
-        let Some(body) = ch.payload_json.get("body").and_then(|v| v.as_str()) else {
-            continue;
+    for item in plan {
+        let bytes = storage
+            .get("local", &item.rel)
+            .map_err(KejianError::Internal)?;
+        let len = bytes.len() as u64;
+        let url = if item.is_attachment {
+            format!(
+                "{remote_url}/api/v1/organizations/{org_id}/notes/attachments/{}",
+                item.filename
+            )
+        } else {
+            format!(
+                "{remote_url}/api/v1/organizations/{org_id}/notes/images/{}",
+                item.filename
+            )
         };
-        for filename in kejian_notes::image_store::extract_note_image_filenames(body, org_id) {
-            if !seen.insert(filename.clone()) {
-                continue;
-            }
-            let rel = format!("{org_id}/notes/{filename}");
-            if !storage.exists("local", &rel) {
-                tracing::warn!(%filename, "referenced local note image missing during sync push");
-                continue;
-            }
-            let bytes = storage
-                .get("local", &rel)
-                .map_err(KejianError::Internal)?;
-            let url = format!("{remote_url}/api/v1/organizations/{org_id}/notes/images/{filename}");
-            let mut req = client.put(&url).body(bytes);
-            if !token.is_empty() {
-                req = req.bearer_auth(token);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| KejianError::Internal(format!("上传笔记图片失败（{filename}）：{e}")))?;
-            if !resp.status().is_success() {
-                return Err(KejianError::Internal(format!(
-                    "上传笔记图片失败（{filename}）：HTTP {}",
-                    resp.status().as_u16()
-                )));
-            }
-            uploaded += 1;
+        let mut req = client.put(&url).body(bytes);
+        if !token.is_empty() {
+            req = req.bearer_auth(token);
         }
+        let resp = req.send().await.map_err(|e| {
+            let label = if item.is_attachment { "附件" } else { "图片" };
+            KejianError::Internal(format!("上传笔记{label}失败（{}）：{e}", item.filename))
+        })?;
+        if !resp.status().is_success() {
+            let label = if item.is_attachment { "附件" } else { "图片" };
+            return Err(KejianError::Internal(format!(
+                "上传笔记{label}失败（{}）：HTTP {}",
+                item.filename,
+                resp.status().as_u16()
+            )));
+        }
+        uploaded += 1;
+        tracker.vm.media_up_done = uploaded as u64;
+        tracker.vm.bytes_transferred = tracker.vm.bytes_transferred.saturating_add(len);
+        tracker.vm.phase_detail = format!("上传媒体 {uploaded}/{}：{}", plan.len(), item.filename);
+        tracker.emit(false);
     }
     Ok(uploaded)
 }
 
-async fn download_missing_note_images(
-    db: &DatabaseConnection,
+async fn download_media_plan(
     client: &reqwest::Client,
     remote_url: &str,
     token: &str,
     org_id: Id,
-    user_id: Id,
+    plan: &[MediaTransferItem],
     storage: &kejian_core::storage::Storage,
+    tracker: &mut ProgressTracker,
 ) -> KejianResult<usize> {
-    let local_notes = notes::Entity::find()
-        .filter(notes::Column::OrganizationId.eq(org_id))
-        .filter(notes::Column::DeletedAt.is_null())
-        .all(db)
-        .await?;
-    let mut seen = HashSet::new();
+    if plan.is_empty() {
+        return Ok(0);
+    }
+    tracker.set_phase(
+        SyncPhase::DownloadingMedia,
+        format!("正在下载 {} 个图片/附件…", plan.len()),
+    );
     let mut downloaded = 0usize;
-    for n in local_notes {
-        if n.format == "folder" || (n.visibility == "private" && n.author_id != user_id) {
+    for (idx, item) in plan.iter().enumerate() {
+        let url = if item.is_attachment {
+            format!(
+                "{remote_url}/api/v1/organizations/{org_id}/notes/attachments/{}",
+                item.filename
+            )
+        } else {
+            format!(
+                "{remote_url}/api/v1/organizations/{org_id}/notes/images/{}",
+                item.filename
+            )
+        };
+        let mut req = client.get(&url);
+        if !token.is_empty() {
+            req = req.bearer_auth(token);
+        }
+        let mut resp = req.send().await.map_err(|e| {
+            let label = if item.is_attachment { "附件" } else { "图片" };
+            KejianError::Internal(format!("下载笔记{label}失败（{}）：{e}", item.filename))
+        })?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            tracing::warn!(filename = %item.filename, "referenced remote media not found during sync pull");
+            tracker.vm.media_down_done = (idx + 1) as u64;
+            tracker.emit(false);
             continue;
         }
-        for filename in kejian_notes::image_store::extract_note_image_filenames(&n.body, org_id) {
-            if !seen.insert(filename.clone()) {
-                continue;
-            }
-            let rel = format!("{org_id}/notes/{filename}");
-            if storage.exists("local", &rel) {
-                continue;
-            }
-            let url = format!("{remote_url}/api/v1/organizations/{org_id}/notes/images/{filename}");
-            let mut req = client.get(&url);
-            if !token.is_empty() {
-                req = req.bearer_auth(token);
-            }
-            let mut resp = req
-                .send()
-                .await
-                .map_err(|e| KejianError::Internal(format!("下载笔记图片失败（{filename}）：{e}")))?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                tracing::warn!(%filename, "referenced remote note image not found during sync pull");
-                continue;
-            }
-            if !status.is_success() {
+        if !status.is_success() {
+            let label = if item.is_attachment { "附件" } else { "图片" };
+            return Err(KejianError::Internal(format!(
+                "下载笔记{label}失败（{}）：HTTP {}",
+                item.filename,
+                status.as_u16()
+            )));
+        }
+        let max_bytes = if item.is_attachment {
+            MAX_NOTE_ATTACHMENT_HTTP_BYTES
+        } else {
+            MAX_NOTE_IMAGE_HTTP_BYTES
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            let label = if item.is_attachment { "附件" } else { "图片" };
+            KejianError::Internal(format!("读取笔记{label}失败（{}）：{e}", item.filename))
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                let label = if item.is_attachment { "附件" } else { "图片" };
                 return Err(KejianError::Internal(format!(
-                    "下载笔记图片失败（{filename}）：HTTP {}",
-                    status.as_u16()
+                    "同步笔记{label}超过上限：{}",
+                    item.filename
                 )));
             }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| KejianError::Internal(format!("读取笔记图片失败（{filename}）：{e}")))?
-            {
-                if bytes.len().saturating_add(chunk.len()) > MAX_NOTE_IMAGE_HTTP_BYTES {
-                    return Err(KejianError::Internal(format!(
-                        "同步笔记图片超过 10 MiB 上限：{filename}"
-                    )));
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            kejian_notes::image_store::save_note_image_with_name(storage, org_id, &filename, &bytes)?;
-            downloaded += 1;
+            bytes.extend_from_slice(&chunk);
         }
+        if item.is_attachment {
+            kejian_notes::image_store::save_note_attachment_with_name(
+                storage,
+                org_id,
+                &item.filename,
+                &bytes,
+            )?;
+        } else {
+            kejian_notes::image_store::save_note_image_with_name(
+                storage,
+                org_id,
+                &item.filename,
+                &bytes,
+            )?;
+        }
+        downloaded += 1;
+        tracker.vm.media_down_done = (idx + 1) as u64;
+        tracker.vm.bytes_transferred = tracker
+            .vm
+            .bytes_transferred
+            .saturating_add(bytes.len() as u64);
+        tracker.vm.phase_detail = format!("下载媒体 {}/{}：{}", idx + 1, plan.len(), item.filename);
+        tracker.emit(false);
     }
     Ok(downloaded)
 }
@@ -321,6 +621,7 @@ pub async fn pair_with_remote(
         if let Some(existing_org) = organizations::Entity::find_by_id(org.id).one(db).await? {
             let mut am: organizations::ActiveModel = existing_org.into();
             am = am.reset_all();
+            am.user_id = Set(me.user.id);
             am.name = Set(org.name.clone());
             if let Some(ref cur) = org.currency {
                 am.currency = Set(cur.clone());
@@ -404,6 +705,505 @@ pub async fn pair_with_remote(
     })
 }
 
+/// 只读检查当前本地空间是否已存在于远端账号下（绝不改动本地库或切换当前空间）。
+pub async fn inspect_remote_binding(
+    db: &DatabaseConnection,
+    org_id: Id,
+    user_id: Id,
+    remote_url: &str,
+    token: &str,
+) -> KejianResult<RemoteBindingInspection> {
+    let remote_url = remote_url.trim().trim_end_matches('/');
+    if remote_url.is_empty() {
+        return Err(KejianError::BadRequest("请先填写远端同步服务地址".into()));
+    }
+    if token.trim().is_empty() {
+        return Err(KejianError::BadRequest("请先填写访问令牌".into()));
+    }
+    let transport = build_http_transport()?;
+    let sync = HttpSyncClient::new(remote_url, token.trim(), transport.as_ref());
+    let me = sync.fetch_me().await?;
+    let local_org_name = organizations::Entity::find_by_id(org_id)
+        .one(db)
+        .await?
+        .map(|o| o.name)
+        .unwrap_or_else(|| "当前空间".into());
+    let local_item_count = compute_sync_inventory(db, org_id, Some(user_id), true)
+        .await
+        .map(|inv| inv.total)
+        .unwrap_or(0);
+    let remote_has_current = me.organizations.iter().any(|m| m.organization.id == org_id);
+    let remote_orgs = me
+        .organizations
+        .iter()
+        .map(|m| {
+            (
+                m.organization.id,
+                m.organization.name.clone(),
+                m.role.clone().unwrap_or_else(|| "employee".into()),
+            )
+        })
+        .collect();
+    Ok(RemoteBindingInspection {
+        remote_user_name: me.user.name,
+        local_org_id: org_id,
+        local_org_name,
+        local_item_count,
+        remote_has_current,
+        remote_orgs,
+    })
+}
+
+/// 将指定本地空间内的旧本地成员/用户归属原子对齐至远端账号与成员 ID（严格限定在 `org_id` 范围内）。
+pub async fn realign_local_org_ownership(
+    db: &DatabaseConnection,
+    org_id: Id,
+    remote_user_id: Id,
+    remote_member_id: Id,
+) -> KejianResult<()> {
+    let txn = db.begin().await?;
+    let old_members = members::Entity::find()
+        .filter(members::Column::OrganizationId.eq(org_id))
+        .filter(members::Column::UserId.ne(remote_user_id))
+        .filter(members::Column::DeletedAt.is_null())
+        .all(&txn)
+        .await?;
+    if old_members.is_empty() {
+        txn.commit().await?;
+        return Ok(());
+    }
+    let old_user_ids: Vec<Id> = old_members.iter().map(|m| m.user_id).collect();
+    let old_member_ids: Vec<Id> = old_members.iter().map(|m| m.id).collect();
+    let now = Utc::now().naive_utc();
+
+    // notes
+    notes::Entity::update_many()
+        .col_expr(notes::Column::AuthorId, Expr::value(remote_user_id))
+        .filter(notes::Column::OrganizationId.eq(org_id))
+        .filter(notes::Column::AuthorId.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    notes::Entity::update_many()
+        .col_expr(
+            notes::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(notes::Column::OrganizationId.eq(org_id))
+        .filter(notes::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+
+    // note_revisions
+    note_revisions::Entity::update_many()
+        .col_expr(
+            note_revisions::Column::AuthorId,
+            Expr::value(remote_user_id),
+        )
+        .filter(note_revisions::Column::OrganizationId.eq(org_id))
+        .filter(note_revisions::Column::AuthorId.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    note_revisions::Entity::update_many()
+        .col_expr(
+            note_revisions::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(note_revisions::Column::OrganizationId.eq(org_id))
+        .filter(note_revisions::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+
+    // tasks
+    tasks::Entity::update_many()
+        .col_expr(
+            tasks::Column::AssigneeId,
+            Expr::value(Some(remote_member_id)),
+        )
+        .filter(tasks::Column::OrganizationId.eq(org_id))
+        .filter(tasks::Column::AssigneeId.is_in(old_member_ids.clone()))
+        .exec(&txn)
+        .await?;
+    tasks::Entity::update_many()
+        .col_expr(
+            tasks::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(tasks::Column::OrganizationId.eq(org_id))
+        .filter(tasks::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+
+    // time_entries
+    time_entries::Entity::update_many()
+        .col_expr(time_entries::Column::UserId, Expr::value(remote_user_id))
+        .filter(time_entries::Column::OrganizationId.eq(org_id))
+        .filter(time_entries::Column::UserId.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    time_entries::Entity::update_many()
+        .col_expr(
+            time_entries::Column::MemberId,
+            Expr::value(remote_member_id),
+        )
+        .filter(time_entries::Column::OrganizationId.eq(org_id))
+        .filter(time_entries::Column::MemberId.is_in(old_member_ids.clone()))
+        .exec(&txn)
+        .await?;
+    time_entries::Entity::update_many()
+        .col_expr(
+            time_entries::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(time_entries::Column::OrganizationId.eq(org_id))
+        .filter(time_entries::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+
+    // project_members (scoped to projects owned by org_id; avoid unique (project_id, member_id) collisions)
+    let proj_ids: Vec<Id> = projects::Entity::find()
+        .filter(projects::Column::OrganizationId.eq(org_id))
+        .all(&txn)
+        .await?
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    if !proj_ids.is_empty() {
+        let mut occupied_projs: HashSet<Id> = project_members::Entity::find()
+            .filter(project_members::Column::ProjectId.is_in(proj_ids.clone()))
+            .filter(project_members::Column::MemberId.eq(remote_member_id))
+            .all(&txn)
+            .await?
+            .into_iter()
+            .map(|pm| pm.project_id)
+            .collect();
+        let old_pms = project_members::Entity::find()
+            .filter(project_members::Column::ProjectId.is_in(proj_ids))
+            .filter(project_members::Column::MemberId.is_in(old_member_ids.clone()))
+            .all(&txn)
+            .await?;
+        for pm in old_pms {
+            if !occupied_projs.insert(pm.project_id) {
+                project_members::Entity::delete_by_id(pm.id)
+                    .exec(&txn)
+                    .await?;
+            } else {
+                let mut am: project_members::ActiveModel = pm.into();
+                am = am.reset_all();
+                am.member_id = Set(remote_member_id);
+                am.user_id = Set(remote_user_id);
+                am.last_modified_by = Set(Some(remote_user_id));
+                am.update(&txn).await?;
+            }
+        }
+    }
+
+    // resource_calendars / member_leaves / fixed_events
+    resource_calendars::Entity::update_many()
+        .col_expr(
+            resource_calendars::Column::MemberId,
+            Expr::value(Some(remote_member_id)),
+        )
+        .filter(resource_calendars::Column::OrganizationId.eq(org_id))
+        .filter(resource_calendars::Column::MemberId.is_in(old_member_ids.clone()))
+        .exec(&txn)
+        .await?;
+    resource_calendars::Entity::update_many()
+        .col_expr(
+            resource_calendars::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(resource_calendars::Column::OrganizationId.eq(org_id))
+        .filter(resource_calendars::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    member_leaves::Entity::update_many()
+        .col_expr(
+            member_leaves::Column::MemberId,
+            Expr::value(remote_member_id),
+        )
+        .filter(member_leaves::Column::OrganizationId.eq(org_id))
+        .filter(member_leaves::Column::MemberId.is_in(old_member_ids.clone()))
+        .exec(&txn)
+        .await?;
+    member_leaves::Entity::update_many()
+        .col_expr(
+            member_leaves::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(member_leaves::Column::OrganizationId.eq(org_id))
+        .filter(member_leaves::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    fixed_events::Entity::update_many()
+        .col_expr(
+            fixed_events::Column::MemberId,
+            Expr::value(Some(remote_member_id)),
+        )
+        .filter(fixed_events::Column::OrganizationId.eq(org_id))
+        .filter(fixed_events::Column::MemberId.is_in(old_member_ids.clone()))
+        .exec(&txn)
+        .await?;
+    fixed_events::Entity::update_many()
+        .col_expr(
+            fixed_events::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(fixed_events::Column::OrganizationId.eq(org_id))
+        .filter(fixed_events::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+
+    // ai_sessions
+    ai_sessions::Entity::update_many()
+        .col_expr(ai_sessions::Column::UserId, Expr::value(remote_user_id))
+        .filter(ai_sessions::Column::OrganizationId.eq(org_id))
+        .filter(ai_sessions::Column::UserId.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    ai_sessions::Entity::update_many()
+        .col_expr(
+            ai_sessions::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(ai_sessions::Column::OrganizationId.eq(org_id))
+        .filter(ai_sessions::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+
+    // habits / habit_logs / rewards
+    habits::Entity::update_many()
+        .col_expr(habits::Column::UserId, Expr::value(remote_user_id))
+        .filter(habits::Column::OrganizationId.eq(org_id))
+        .filter(habits::Column::UserId.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    habits::Entity::update_many()
+        .col_expr(
+            habits::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(habits::Column::OrganizationId.eq(org_id))
+        .filter(habits::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    habit_logs::Entity::update_many()
+        .col_expr(habit_logs::Column::UserId, Expr::value(remote_user_id))
+        .filter(habit_logs::Column::OrganizationId.eq(org_id))
+        .filter(habit_logs::Column::UserId.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    habit_logs::Entity::update_many()
+        .col_expr(
+            habit_logs::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(habit_logs::Column::OrganizationId.eq(org_id))
+        .filter(habit_logs::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    rewards::Entity::update_many()
+        .col_expr(rewards::Column::UserId, Expr::value(remote_user_id))
+        .filter(rewards::Column::OrganizationId.eq(org_id))
+        .filter(rewards::Column::UserId.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    rewards::Entity::update_many()
+        .col_expr(
+            rewards::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(rewards::Column::OrganizationId.eq(org_id))
+        .filter(rewards::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+
+    // gamification_profiles (preserve unique (organization_id, user_id))
+    let has_remote_profile = gamification_profiles::Entity::find()
+        .filter(gamification_profiles::Column::OrganizationId.eq(org_id))
+        .filter(gamification_profiles::Column::UserId.eq(remote_user_id))
+        .one(&txn)
+        .await?
+        .is_some();
+    let old_profiles = gamification_profiles::Entity::find()
+        .filter(gamification_profiles::Column::OrganizationId.eq(org_id))
+        .filter(gamification_profiles::Column::UserId.is_in(old_user_ids.clone()))
+        .all(&txn)
+        .await?;
+    let mut kept_one = has_remote_profile;
+    for gp in old_profiles {
+        if !kept_one {
+            kept_one = true;
+            let mut am: gamification_profiles::ActiveModel = gp.into();
+            am = am.reset_all();
+            am.user_id = Set(remote_user_id);
+            am.last_modified_by = Set(Some(remote_user_id));
+            am.update(&txn).await?;
+        } else {
+            gamification_profiles::Entity::delete_by_id(gp.id)
+                .exec(&txn)
+                .await?;
+        }
+    }
+
+    // last_modified_by only tables
+    projects::Entity::update_many()
+        .col_expr(
+            projects::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(projects::Column::OrganizationId.eq(org_id))
+        .filter(projects::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    clients::Entity::update_many()
+        .col_expr(
+            clients::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(clients::Column::OrganizationId.eq(org_id))
+        .filter(clients::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    tags::Entity::update_many()
+        .col_expr(
+            tags::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(tags::Column::OrganizationId.eq(org_id))
+        .filter(tags::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    task_dependencies::Entity::update_many()
+        .col_expr(
+            task_dependencies::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(task_dependencies::Column::OrganizationId.eq(org_id))
+        .filter(task_dependencies::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    ai_providers::Entity::update_many()
+        .col_expr(
+            ai_providers::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(ai_providers::Column::OrganizationId.eq(org_id))
+        .filter(ai_providers::Column::LastModifiedBy.is_in(old_user_ids.clone()))
+        .exec(&txn)
+        .await?;
+    settings::Entity::update_many()
+        .col_expr(
+            settings::Column::LastModifiedBy,
+            Expr::value(Some(remote_user_id)),
+        )
+        .filter(settings::Column::OrganizationId.eq(org_id))
+        .filter(settings::Column::LastModifiedBy.is_in(old_user_ids))
+        .exec(&txn)
+        .await?;
+
+    // Soft-delete old local members inside this org
+    members::Entity::update_many()
+        .col_expr(members::Column::DeletedAt, Expr::value(Some(now)))
+        .col_expr(members::Column::UpdatedAt, Expr::value(Some(now)))
+        .filter(members::Column::Id.is_in(old_member_ids))
+        .exec(&txn)
+        .await?;
+
+    txn.commit().await?;
+    Ok(())
+}
+
+/// 将未绑定的本地空间保留原 UUID/名称/币种幂等发布到远端，绑定并对账本地归属。
+pub async fn publish_local_org_to_remote(
+    db: &DatabaseConnection,
+    device_id: &str,
+    org_id: Id,
+    remote_url: &str,
+    token: &str,
+) -> KejianResult<PairResult> {
+    let remote_url = remote_url.trim().trim_end_matches('/');
+    if remote_url.is_empty() {
+        return Err(KejianError::BadRequest("请先填写远端同步服务地址".into()));
+    }
+    if token.trim().is_empty() {
+        return Err(KejianError::BadRequest("请先填写访问令牌".into()));
+    }
+    let local_org = organizations::Entity::find_by_id(org_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| KejianError::NotFound("本地工作空间不存在".into()))?;
+    let transport = build_http_transport()?;
+    let sync = HttpSyncClient::new(remote_url, token.trim(), transport.as_ref());
+    sync.create_remote_organization(org_id, &local_org.name, Some(&local_org.currency))
+        .await?;
+    let paired = pair_with_remote(db, device_id, remote_url, token.trim(), Some(org_id)).await?;
+    realign_local_org_ownership(db, org_id, paired.user_id, paired.member_id).await?;
+    Ok(paired)
+}
+
+/// 探测本地与远端同步数量统计（不触发推拉，用于进入「同步与冲突」页面时刷新统计卡片）。
+pub async fn probe_sync_status(
+    db: &DatabaseConnection,
+    org_id: Id,
+    user_id: Id,
+    remote_url: &str,
+    token: &str,
+) -> KejianResult<SyncProgressVm> {
+    let remote_url = remote_url.trim().trim_end_matches('/');
+    let mut vm = SyncProgressVm {
+        active: false,
+        phase: SyncPhase::Idle,
+        ..Default::default()
+    };
+    if let Ok(local_inv) = compute_sync_inventory(db, org_id, Some(user_id), true).await {
+        vm.local_total = local_inv.total;
+        vm.local_synced = local_inv.synced;
+        vm.local_pending = local_inv.pending_push;
+        vm.local_notes = local_inv.notes;
+        vm.local_tasks = local_inv.tasks;
+        vm.local_projects = local_inv.projects;
+        vm.local_time_entries = local_inv.time_entries;
+        vm.local_other = local_inv.other;
+    }
+    if remote_url.is_empty() || token.trim().is_empty() {
+        vm.phase_detail = "未配置远端地址或令牌，仅统计本地条数".into();
+        return Ok(vm);
+    }
+    let state_row = sync_state::Entity::find_by_id(org_id).one(db).await?;
+    if state_row
+        .as_ref()
+        .and_then(|s| s.remote_url.as_deref())
+        .is_none_or(|u| u.trim().is_empty())
+    {
+        vm.phase = SyncPhase::Idle;
+        vm.phase_detail = "当前空间尚未绑定远端，仅统计本地条数".into();
+        return Ok(vm);
+    }
+    let cursor = state_row.map(|s| s.last_pulled_seq).unwrap_or(0);
+    let transport = build_http_transport()?;
+    let sync = HttpSyncClient::new(remote_url, token.trim(), transport.as_ref());
+    let rs = sync.fetch_sync_status(org_id, cursor).await?;
+    vm.remote_total = Some(rs.inventory.total);
+    vm.remote_notes = Some(rs.inventory.notes);
+    vm.remote_tasks = Some(rs.inventory.tasks);
+    vm.remote_projects = Some(rs.inventory.projects);
+    vm.remote_time_entries = Some(rs.inventory.time_entries);
+    vm.remote_other = Some(rs.inventory.other);
+    vm.remote_latest_seq = Some(rs.latest_seq);
+    vm.remote_pending = Some(rs.pending_pull_changes);
+    if vm.local_pending == 0 && rs.pending_pull_changes == 0 {
+        vm.phase = SyncPhase::Done;
+        vm.phase_detail = "本地与远端已完全对齐".into();
+    } else {
+        vm.phase = SyncPhase::Idle;
+        vm.phase_detail = format!(
+            "待推送 {} 条 · 待拉取 {} 条",
+            vm.local_pending, rs.pending_pull_changes
+        );
+    }
+    Ok(vm)
+}
+
 /// 执行一轮完整双向增量同步（默认使用进程级 `Storage::default()`）。
 pub async fn sync_once(
     db: &DatabaseConnection,
@@ -440,7 +1240,36 @@ pub async fn sync_once_with_storage(
     pull_limit: u64,
     storage: &kejian_core::storage::Storage,
 ) -> KejianResult<SyncOutcomeSummary> {
+    sync_once_with_progress(
+        db,
+        device_id,
+        org_id,
+        user_id,
+        remote_url,
+        token,
+        pull_limit,
+        storage,
+        None,
+    )
+    .await
+}
+
+/// 执行一轮完整双向增量同步并实时上报分批推送/分页拉取/媒体传输进度。
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_once_with_progress(
+    db: &DatabaseConnection,
+    device_id: &str,
+    org_id: Id,
+    user_id: Id,
+    remote_url: &str,
+    token: &str,
+    pull_limit: u64,
+    storage: &kejian_core::storage::Storage,
+    on_progress: Option<SyncProgressCb>,
+) -> KejianResult<SyncOutcomeSummary> {
     let remote_url = remote_url.trim().trim_end_matches('/');
+    let mut tracker = ProgressTracker::new(on_progress);
+    tracker.emit(true);
     match sync_once_inner(
         db,
         device_id,
@@ -450,12 +1279,17 @@ pub async fn sync_once_with_storage(
         token.trim(),
         pull_limit,
         storage,
+        &mut tracker,
     )
     .await
     {
         Ok(summary) => Ok(summary),
         Err(e) => {
             let msg = e.to_string();
+            tracker.vm.active = false;
+            tracker.vm.phase = SyncPhase::Failed;
+            tracker.vm.phase_detail = msg.clone();
+            tracker.emit(true);
             if let Err(err) = upsert_sync_state_full(
                 db,
                 org_id,
@@ -484,6 +1318,7 @@ async fn sync_once_inner(
     token: &str,
     pull_limit: u64,
     storage: &kejian_core::storage::Storage,
+    tracker: &mut ProgressTracker,
 ) -> KejianResult<SyncOutcomeSummary> {
     if remote_url.is_empty() {
         return Err(KejianError::BadRequest("请先填写远端同步服务地址".into()));
@@ -498,7 +1333,29 @@ async fn sync_once_inner(
         .map(|s| s.last_pulled_seq)
         .unwrap_or(0);
 
+    // 1. 统计本地与远端初始存量（旧服务端缺少 /status 时静默降级为 None）
+    if let Ok(local_inv) = compute_sync_inventory(db, org_id, Some(user_id), true).await {
+        tracker.apply_local_inventory(&local_inv);
+    }
+    if let Ok(rs) = sync.fetch_sync_status(org_id, cursor).await {
+        tracker.apply_remote_status(&rs);
+    }
+
     let dirty_changes = collect_dirty_changes(db, org_id, user_id, device_id).await?;
+    let upload_plan = if !dirty_changes.is_empty() {
+        collect_upload_media_plan(org_id, &dirty_changes, storage)
+    } else {
+        Vec::new()
+    };
+    tracker.vm.media_up_total = upload_plan.len() as u64;
+    tracker.vm.pushed_total = dirty_changes.len() as u64;
+    tracker.vm.pulled_total = tracker.vm.remote_pending.unwrap_or(0);
+    tracker.vm.phase_detail = format!(
+        "待上传媒体 {} · 待推送 {} · 待拉取 {}",
+        tracker.vm.media_up_total, tracker.vm.pushed_total, tracker.vm.pulled_total
+    );
+    tracker.emit(true);
+
     let mut pushed = 0usize;
     let mut merged = 0usize;
     let mut conflicts = 0usize;
@@ -507,103 +1364,143 @@ async fn sync_once_inner(
     let mut max_pushed_seq = 0i64;
     let mut conflicted_entities: HashSet<Id> = HashSet::new();
 
-    // 推送笔记正文前先上传引用的本地图片，保证远端拉取端即可立即加载
-    let images_uploaded = if !dirty_changes.is_empty() {
-        upload_note_images(&raw_http, remote_url, token, org_id, &dirty_changes, storage).await?
-    } else {
-        0
-    };
+    // 2. 推送笔记正文前先上传引用的本地图片与附件
+    let images_uploaded =
+        upload_media_plan(&raw_http, remote_url, token, org_id, &upload_plan, storage, tracker)
+            .await?;
 
+    // 3. 分批推送本地变更（每批 <= 100 条且估算体积 <= 4 MiB），每批即时回写支持断点续传
     if !dirty_changes.is_empty() {
-        let push_req = PushRequest {
-            device_id: device_id.to_string(),
-            organization_id: org_id,
-            changes: dirty_changes.clone(),
-        };
-        let outcomes = sync.push(push_req).await?;
-        if outcomes.len() != dirty_changes.len() {
-            return Err(KejianError::Internal(format!(
-                "remote push returned {} outcomes for {} changes",
-                outcomes.len(),
-                dirty_changes.len()
-            )));
-        }
-        for (ch, out) in dirty_changes.iter().zip(outcomes.iter()) {
-            match &out.result {
-                PushResult::Applied => {
-                    let seq = out.applied_seq.ok_or_else(|| {
-                        KejianError::Internal(format!(
-                            "remote push returned Applied without applied_seq for {}:{}",
-                            ch.entity_type, ch.entity_id
-                        ))
-                    })?;
-                    let ver = out.new_version.unwrap_or(ch.version + 1);
-                    mark_entity_synced(db, &ch.entity_type, ch.entity_id, seq, ver).await?;
-                    upsert_snapshot(
-                        db,
-                        org_id,
-                        &ch.entity_type,
-                        ch.entity_id,
-                        &ch.payload_json,
-                        ver,
-                    )
-                    .await?;
-                    max_pushed_seq = max_pushed_seq.max(seq);
-                    pushed += 1;
-                }
-                PushResult::Merged => {
-                    let seq = out.applied_seq.ok_or_else(|| {
-                        KejianError::Internal(format!(
-                            "remote push returned Merged without applied_seq for {}:{}",
-                            ch.entity_type, ch.entity_id
-                        ))
-                    })?;
-                    let ver = out.new_version.unwrap_or(ch.version + 1);
-                    // 注意：此处不以推送前的本地载荷覆盖快照，交由随后的 pull 写入服务端合并结果。
-                    mark_entity_synced(db, &ch.entity_type, ch.entity_id, seq, ver).await?;
-                    max_pushed_seq = max_pushed_seq.max(seq);
-                    merged += 1;
-                }
-                PushResult::Conflict(cp) => {
-                    upsert_remote_conflict(db, cp).await?;
-                    conflicted_entities.insert(cp.entity_id);
-                    conflicts += 1;
-                }
-                PushResult::Rejected(reason) => {
-                    // 保护未成功推送的本地实体，避免同轮 pull 以 LWW 静默覆盖用户编辑。
-                    conflicted_entities.insert(ch.entity_id);
-                    rejected += 1;
-                    if first_reject_reason.is_none() {
-                        first_reject_reason = Some(reason.clone());
+        let batches = split_push_batches(&dirty_changes);
+        let total_batches = batches.len();
+        tracker.set_phase(
+            SyncPhase::Pushing,
+            format!("正在推送 {} 条变更（共 {total_batches} 批）…", dirty_changes.len()),
+        );
+        for (bi, batch) in batches.into_iter().enumerate() {
+            let est_bytes: u64 = batch
+                .iter()
+                .map(|c| (256 + approx_json_bytes(&c.payload_json)) as u64)
+                .sum();
+            let push_req = PushRequest {
+                device_id: device_id.to_string(),
+                organization_id: org_id,
+                changes: batch.to_vec(),
+            };
+            let outcomes = sync.push(push_req).await?;
+            if outcomes.len() != batch.len() {
+                return Err(KejianError::Internal(format!(
+                    "remote push returned {} outcomes for {} changes",
+                    outcomes.len(),
+                    batch.len()
+                )));
+            }
+            let mut batch_synced = 0u64;
+            let batch_txn = db.begin().await?;
+            for (ch, out) in batch.iter().zip(outcomes.iter()) {
+                match &out.result {
+                    PushResult::Applied => {
+                        let seq = out.applied_seq.ok_or_else(|| {
+                            KejianError::Internal(format!(
+                                "remote push returned Applied without applied_seq for {}:{}",
+                                ch.entity_type, ch.entity_id
+                            ))
+                        })?;
+                        let ver = out.new_version.unwrap_or(ch.version + 1);
+                        mark_entity_synced(&batch_txn, &ch.entity_type, ch.entity_id, seq, ver)
+                            .await?;
+                        upsert_snapshot(
+                            &batch_txn,
+                            org_id,
+                            &ch.entity_type,
+                            ch.entity_id,
+                            &ch.payload_json,
+                            ver,
+                        )
+                        .await?;
+                        max_pushed_seq = max_pushed_seq.max(seq);
+                        pushed += 1;
+                        batch_synced += 1;
                     }
-                    tracing::warn!(
-                        entity_type = %ch.entity_type,
-                        entity_id = %ch.entity_id,
-                        %reason,
-                        "sync push rejected"
-                    );
+                    PushResult::Merged => {
+                        let seq = out.applied_seq.ok_or_else(|| {
+                            KejianError::Internal(format!(
+                                "remote push returned Merged without applied_seq for {}:{}",
+                                ch.entity_type, ch.entity_id
+                            ))
+                        })?;
+                        let ver = out.new_version.unwrap_or(ch.version + 1);
+                        // 注意：此处不以推送前的本地载荷覆盖快照，交由随后的 pull 写入服务端合并结果。
+                        mark_entity_synced(&batch_txn, &ch.entity_type, ch.entity_id, seq, ver)
+                            .await?;
+                        max_pushed_seq = max_pushed_seq.max(seq);
+                        merged += 1;
+                        batch_synced += 1;
+                    }
+                    PushResult::Conflict(cp) => {
+                        upsert_remote_conflict(&batch_txn, cp).await?;
+                        conflicted_entities.insert(cp.entity_id);
+                        conflicts += 1;
+                    }
+                    PushResult::Rejected(reason) => {
+                        // 保护未成功推送的本地实体，避免同轮 pull 以 LWW 静默覆盖用户编辑。
+                        conflicted_entities.insert(ch.entity_id);
+                        rejected += 1;
+                        if first_reject_reason.is_none() {
+                            first_reject_reason = Some(reason.clone());
+                        }
+                        tracing::warn!(
+                            entity_type = %ch.entity_type,
+                            entity_id = %ch.entity_id,
+                            %reason,
+                            "sync push rejected"
+                        );
+                    }
                 }
             }
+            batch_txn.commit().await?;
+            let done_push = (pushed + merged + conflicts + rejected) as u64;
+            tracker.vm.pushed_done = done_push;
+            tracker.vm.bytes_transferred = tracker.vm.bytes_transferred.saturating_add(est_bytes);
+            tracker.vm.local_synced = tracker
+                .vm
+                .local_synced
+                .saturating_add(batch_synced)
+                .min(tracker.vm.local_total);
+            tracker.vm.local_pending = tracker.vm.local_pending.saturating_sub(batch_synced);
+            tracker.vm.phase_detail = format!(
+                "推送批次 {}/{}（{done_push}/{}）",
+                bi + 1,
+                total_batches,
+                dirty_changes.len()
+            );
+            tracker.emit(bi + 1 == total_batches);
         }
     }
 
-    // 拉取并对齐远端全部 open 冲突，确保冲突队列完整且保留服务端 ID
+    // 4. 拉取并对齐远端全部 open 冲突，确保冲突队列完整且保留服务端 ID
     let remote_open = sync.list_open_conflicts(org_id).await?;
     for cp in &remote_open {
         conflicted_entities.insert(cp.entity_id);
     }
     reconcile_local_open_conflicts(db, org_id, &remote_open).await?;
 
-    // 按 has_more 循环分页拉取并真实物化到本地业务表
+    // 5. 按 has_more 循环分页拉取并真实物化到本地业务表
     let applier = CoreEntityApplier::client();
     let effective_limit = pull_limit.max(1);
     let mut total_pulled = 0usize;
-    for _ in 0..MAX_PULL_PAGES {
+    tracker.set_phase(SyncPhase::Pulling, "正在检查远端增量变更…");
+    for page_idx in 0..MAX_PULL_PAGES {
         let pulled = sync
             .pull(org_id, cursor, effective_limit, Some(user_id))
             .await?;
         let batch_len = pulled.changes.len();
         let next_seq = pulled.next_seq;
+        let est_bytes: u64 = pulled
+            .changes
+            .iter()
+            .map(|c| (256 + approx_json_bytes(&c.payload_json)) as u64)
+            .sum();
         apply_pulled_with_applier(
             db,
             org_id,
@@ -618,15 +1515,63 @@ async fn sync_once_inner(
         if next_seq > cursor {
             cursor = next_seq;
         }
+        tracker.vm.pulled_done = total_pulled as u64;
+        tracker.vm.bytes_transferred = tracker.vm.bytes_transferred.saturating_add(est_bytes);
+        if pulled.has_more && tracker.vm.pulled_total <= total_pulled as u64 {
+            tracker.vm.pulled_total = (total_pulled as u64).saturating_add(effective_limit);
+        } else if !pulled.has_more {
+            tracker.vm.pulled_total = total_pulled as u64;
+        }
+        if let Some(rp) = tracker.vm.remote_pending {
+            tracker.vm.remote_pending = Some(rp.saturating_sub(batch_len as u64));
+        }
+        tracker.vm.phase_detail = format!(
+            "拉取第 {} 页（已拉取 {total_pulled} 条，游标 {cursor}）",
+            page_idx + 1
+        );
+        tracker.emit(!pulled.has_more || batch_len == 0);
         if !pulled.has_more || batch_len == 0 {
             break;
         }
     }
 
-    // 拉取完成后补齐本地缺失的远端笔记图片
-    let images_downloaded =
-        download_missing_note_images(db, &raw_http, remote_url, token, org_id, user_id, storage)
-            .await?;
+    // 6. 拉取完成后先扫描缺失媒体得到精确总数，再逐个下载
+    let download_plan = collect_download_media_plan(db, org_id, user_id, storage).await?;
+    tracker.vm.media_down_total = download_plan.len() as u64;
+    let images_downloaded = download_media_plan(
+        &raw_http,
+        remote_url,
+        token,
+        org_id,
+        &download_plan,
+        storage,
+        tracker,
+    )
+    .await?;
+
+    // 7. 复查最终双端计数并发射完成态
+    if let Ok(local_inv) = compute_sync_inventory(db, org_id, Some(user_id), true).await {
+        tracker.apply_local_inventory(&local_inv);
+    }
+    if let Ok(rs) = sync.fetch_sync_status(org_id, cursor).await {
+        tracker.apply_remote_status(&rs);
+    } else {
+        tracker.vm.remote_pending = Some(0);
+    }
+    tracker.vm.active = false;
+    tracker.vm.phase = if rejected > 0 {
+        SyncPhase::Failed
+    } else {
+        SyncPhase::Done
+    };
+    tracker.vm.phase_detail = if rejected > 0 {
+        format!("存在 {rejected} 条被远端拒绝的变更")
+    } else if conflicts > 0 {
+        format!("已完成，存在 {conflicts} 条待裁决冲突")
+    } else {
+        format!("推送 {pushed} · 合并 {merged} · 拉取 {total_pulled} · 媒体 ↑{images_uploaded} ↓{images_downloaded}")
+    };
+    tracker.emit(true);
 
     let pushed_opt = (max_pushed_seq > 0).then_some(max_pushed_seq);
     let reject_err = (rejected > 0).then(|| {
@@ -754,6 +1699,18 @@ pub async fn resolve_conflict_remote_or_local(
 
 pub(crate) async fn collect_dirty_changes(
     db: &DatabaseConnection,
+    org_id: Id,
+    actor_user_id: Id,
+    device_id: &str,
+) -> KejianResult<Vec<ChangeRecord>> {
+    let txn = db.begin().await?;
+    let changes = collect_dirty_changes_inner(&txn, org_id, actor_user_id, device_id).await?;
+    txn.commit().await?;
+    Ok(changes)
+}
+
+async fn collect_dirty_changes_inner<C: ConnectionTrait>(
+    db: &C,
     org_id: Id,
     actor_user_id: Id,
     device_id: &str,
@@ -1260,8 +2217,8 @@ pub(crate) async fn collect_dirty_changes(
     Ok(changes)
 }
 
-async fn mark_entity_synced(
-    db: &DatabaseConnection,
+async fn mark_entity_synced<C: ConnectionTrait>(
+    db: &C,
     entity_type: &str,
     entity_id: Id,
     new_seq: i64,

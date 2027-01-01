@@ -70,11 +70,15 @@ impl KejianBackend {
                 || database_url.contains("mode=memory"));
         if is_sqlite {
             opts.map_sqlx_sqlite_opts(move |mut s| {
-                s = s.busy_timeout(std::time::Duration::from_millis(5000));
+                s = s
+                    .busy_timeout(std::time::Duration::from_millis(5000))
+                    .pragma("temp_store", "MEMORY");
                 if !is_memory {
                     s = s
                         .journal_mode(sea_orm::sqlx::sqlite::SqliteJournalMode::Wal)
-                        .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Full);
+                        .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Full)
+                        .pragma("cache_size", "-64000")
+                        .pragma("mmap_size", "268435456");
                 }
                 s
             });
@@ -88,7 +92,10 @@ impl KejianBackend {
     pub async fn connect_memory() -> KejianResult<Self> {
         let mut opts = sea_orm::ConnectOptions::new("sqlite::memory:");
         opts.max_connections(1).sqlx_logging(false);
-        opts.map_sqlx_sqlite_opts(|s| s.busy_timeout(std::time::Duration::from_millis(5000)));
+        opts.map_sqlx_sqlite_opts(|s| {
+            s.busy_timeout(std::time::Duration::from_millis(5000))
+                .pragma("temp_store", "MEMORY")
+        });
         let db = sea_orm::Database::connect(opts).await?;
         crate::migration::Migrator::up(&db, None).await?;
         Ok(KejianBackend::new(
@@ -2678,6 +2685,30 @@ mod durability_tests {
             .expect("busy_timeout row");
         let busy_ms: i64 = bt_row.try_get_by_index(0).expect("busy_timeout i64");
         assert_eq!(busy_ms, 5000);
+
+        let cs_row = backend
+            .db()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA cache_size;",
+            ))
+            .await
+            .expect("cache_size query")
+            .expect("cache_size row");
+        let cache_size: i64 = cs_row.try_get_by_index(0).expect("cache_size i64");
+        assert_eq!(cache_size, -64000);
+
+        let ts_row = backend
+            .db()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA temp_store;",
+            ))
+            .await
+            .expect("temp_store query")
+            .expect("temp_store row");
+        let temp_store: i64 = ts_row.try_get_by_index(0).expect("temp_store i64");
+        assert_eq!(temp_store, 2, "temp_store must be MEMORY (2)");
     }
 
     #[tokio::test]

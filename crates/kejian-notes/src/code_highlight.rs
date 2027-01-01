@@ -642,6 +642,12 @@ fn theme(dark: bool) -> &'static Theme {
     }
 }
 
+/// 在后台启动线程预热 `two_face` 语法集与主题集，避免首次打开代码块笔记时主线程卡顿。
+pub fn warm_up_syntax() {
+    let _ = syntax_set();
+    let _ = theme(false);
+}
+
 /// 将 `fdl_core::lang` 显示名或常见缩写归一化为 `syntect` 可识别的 token。
 pub fn resolve_code_lang_token(lang: &str) -> &str {
     let raw = lang.trim();

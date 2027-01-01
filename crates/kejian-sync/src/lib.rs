@@ -29,7 +29,10 @@ pub use applier::{
     project_payload, publish_dirty_server_entities, setting_payload, sync_write_permission,
     task_dependency_payload, task_payload, time_entry_payload, CoreEntityApplier,
 };
-pub use change_log::{upsert_sync_state_full, NewChange, MAX_PULL_LIMIT};
+pub use change_log::{
+    compute_remote_sync_status, compute_sync_inventory, upsert_sync_state_full, NewChange,
+    MAX_PULL_LIMIT,
+};
 pub use client::{
     apply_pulled, apply_pulled_with_applier, build_push_request, stage_local_edit, HttpRequest,
     HttpResponse, HttpSyncClient, HttpTransport, LoopbackClient, RemoteMe, RemoteMembership,

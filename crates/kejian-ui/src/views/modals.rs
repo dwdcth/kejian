@@ -12,6 +12,7 @@ use crate::state::Tab;
 use crate::theme::{divider_h, inner_card_style, risk_tone};
 
 pub const DLG_CONFLICT: &str = "kejian-conflict-modal";
+pub const DLG_SYNC_BIND_CHOICE: &str = "kejian-sync-bind-choice-modal";
 pub const DLG_AI_CONFIRM: &str = "kejian-ai-confirm-modal";
 pub const DLG_HELP: &str = "kejian-help-modal";
 pub const DLG_COMMAND_PALETTE: &str = "kejian-command-palette";
@@ -26,6 +27,7 @@ pub const DLG_EQUATION_EDIT: &str = "kejian-equation-edit-modal";
 
 pub fn any_open(ui: &Ui<'_>) -> bool {
     ui.is_dialog_open(DLG_CONFLICT)
+        || ui.is_dialog_open(DLG_SYNC_BIND_CHOICE)
         || ui.is_dialog_open(DLG_AI_CONFIRM)
         || ui.is_dialog_open(DLG_HELP)
         || ui.is_dialog_open(DLG_COMMAND_PALETTE)
@@ -41,6 +43,7 @@ pub fn any_open(ui: &Ui<'_>) -> bool {
 
 pub fn render_all(app: &mut KejianApp, ui: &mut Ui<'_>) {
     render_conflict_modal(app, ui);
+    render_sync_bind_choice_modal(app, ui);
     render_ai_confirm_modal(app, ui);
     render_help_modal(app, ui);
     render_command_palette(app, ui);
@@ -78,6 +81,138 @@ pub struct PaletteEntry {
     pub action: PaletteAction,
 }
 
+/// 零克隆直扫快照切片构建命令面板条目（供 1.4 万+ 笔记大库按 `(notes_rev, tasks_rev, query)` 缓存复用）。
+pub fn build_palette_entries_from_snap(
+    query: &str,
+    notes: &[crate::state::NoteVm],
+    tasks: &[crate::state::TaskVm],
+) -> Vec<PaletteEntry> {
+    build_palette_entries_with_meta(query, notes, tasks, None)
+}
+
+/// 同 [`build_palette_entries_from_snap`]，允许传入懒加载缓存的 [`crate::state::NoteSearchMeta`]，
+/// 支持多词 AND 与拼音检索（笔记仅匹配标题、标签与拼音，不受 `body_loaded` 影响）。
+pub fn build_palette_entries_with_meta(
+    query: &str,
+    notes: &[crate::state::NoteVm],
+    tasks: &[crate::state::TaskVm],
+    note_meta: Option<&[crate::state::NoteSearchMeta]>,
+) -> Vec<PaletteEntry> {
+    let q_trim = query.trim();
+    let q_lower = q_trim.to_lowercase();
+    let pq = crate::state::ParsedQuery::parse(q_trim);
+
+    let mut out = Vec::with_capacity(22);
+    let core_commands: [(&str, &str, PaletteAction); 9] = [
+        ("新建笔记", "⌘N", PaletteAction::CreateNote(None)),
+        ("打开今日日记", "日记", PaletteAction::OpenDailyNote),
+        ("聚焦快速录入", "⌘L", PaletteAction::FocusQuickCapture),
+        ("预览自动排班", "排班", PaletteAction::PreviewSchedule),
+        ("开始 / 停止计时器", "计时", PaletteAction::ToggleTimer),
+        ("切换专注写作模式", "⌘.", PaletteAction::ToggleFocus),
+        ("切换明暗主题", "主题", PaletteAction::ToggleDark),
+        ("立即双向同步", "同步", PaletteAction::SyncNow),
+        ("快捷键与语法速查", "⌘/", PaletteAction::ShowHelp),
+    ];
+    for (label, hint, action) in core_commands {
+        if pq.matches_pair_uncached(label, hint) {
+            out.push(PaletteEntry {
+                label: label.to_string(),
+                hint: hint.to_string(),
+                badge: "命令",
+                action,
+            });
+        }
+    }
+
+    let mut exact_note = false;
+    let mut note_count = 0usize;
+    let max_notes = if pq.is_empty() { 6 } else { 22 };
+    for (idx, n) in notes.iter().enumerate() {
+        if n.is_folder {
+            continue;
+        }
+        if !q_lower.is_empty() && !exact_note && n.title.to_lowercase() == q_lower {
+            exact_note = true;
+        }
+        if note_count < max_notes && pq.matches_note_meta_only(n, note_meta.and_then(|m| m.get(idx)))
+        {
+            out.push(PaletteEntry {
+                label: n.title.clone(),
+                hint: if n.tags.is_empty() {
+                    "打开笔记".into()
+                } else {
+                    n.tags
+                        .iter()
+                        .take(4)
+                        .map(|t| format!("#{t}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                },
+                badge: "笔记",
+                action: PaletteAction::OpenNote(n.id),
+            });
+            note_count += 1;
+        }
+        if note_count >= max_notes && (pq.is_empty() || exact_note) {
+            break;
+        }
+    }
+
+    let mut task_count = 0usize;
+    let max_tasks = if pq.is_empty() { 6 } else { 22 };
+    for tk in tasks {
+        if pq.is_empty() && tk.status == kejian_core::TaskStatus::Done {
+            continue;
+        }
+        if crate::state::matches_task_filter(tk, crate::state::TaskFilter::All, q_trim) {
+            out.push(PaletteEntry {
+                label: tk.title.clone(),
+                hint: tk.project_name.clone(),
+                badge: "任务",
+                action: PaletteAction::OpenTask(tk.id),
+            });
+            task_count += 1;
+            if task_count >= max_tasks {
+                break;
+            }
+        }
+    }
+
+    let tab_commands: [(&str, &str, PaletteAction); 8] = [
+        ("前往：时间轴（全屏周视图）", "Alt+1", PaletteAction::SwitchTab(Tab::Timeline)),
+        ("前往：工作台（任务 × 时间轴）", "Alt+2", PaletteAction::SwitchTab(Tab::Tasks)),
+        ("前往：排班与甘特图", "Alt+3", PaletteAction::SwitchTab(Tab::Schedule)),
+        ("前往：笔记", "Alt+4", PaletteAction::SwitchTab(Tab::Notes)),
+        ("前往：报表", "Alt+5", PaletteAction::SwitchTab(Tab::Reports)),
+        ("前往：AI 助手", "Alt+6", PaletteAction::SwitchTab(Tab::Ai)),
+        ("前往：同步与冲突", "Alt+7", PaletteAction::SwitchTab(Tab::SyncConflicts)),
+        ("前往：设置", "Alt+8", PaletteAction::SwitchTab(Tab::Settings)),
+    ];
+    for (label, hint, action) in tab_commands {
+        if pq.matches_pair_uncached(label, hint) {
+            out.push(PaletteEntry {
+                label: label.to_string(),
+                hint: hint.to_string(),
+                badge: "页面",
+                action,
+            });
+        }
+    }
+
+    if !q_trim.is_empty() && !exact_note {
+        out.push(PaletteEntry {
+            label: format!("+ 新建笔记「{q_trim}」"),
+            hint: "回车创建并打开".into(),
+            badge: "新建",
+            action: PaletteAction::CreateNote(Some(q_trim.to_string())),
+        });
+    }
+
+    out.truncate(22);
+    out
+}
+
 /// 纯函数：按查询词过滤命令面板条目（快速命令 + 笔记 + 任务 + 8 大页面 + 新建兜底）。
 pub fn build_palette_entries(
     query: &str,
@@ -86,7 +221,7 @@ pub fn build_palette_entries(
 ) -> Vec<PaletteEntry> {
     let q_trim = query.trim();
     let q_lower = q_trim.to_lowercase();
-    let matches = |text: &str| q_lower.is_empty() || text.to_lowercase().contains(&q_lower);
+    let pq = crate::state::ParsedQuery::parse(q_trim);
 
     let mut out = Vec::new();
     let core_commands: [(&str, &str, PaletteAction); 9] = [
@@ -101,7 +236,7 @@ pub fn build_palette_entries(
         ("快捷键与语法速查", "⌘/", PaletteAction::ShowHelp),
     ];
     for (label, hint, action) in core_commands {
-        if matches(label) || matches(hint) {
+        if pq.matches_pair_uncached(label, hint) {
             out.push(PaletteEntry {
                 label: label.to_string(),
                 hint: hint.to_string(),
@@ -117,9 +252,26 @@ pub fn build_palette_entries(
         if !q_lower.is_empty() && title.to_lowercase() == q_lower {
             exact_note = true;
         }
-        let tags_joined = tags.join(" ");
-        if matches(title) || (!q_lower.is_empty() && matches(&tags_joined)) {
-            if note_count < 6 || !q_lower.is_empty() {
+        let title_low = title.to_lowercase();
+        let tags_low: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
+        let hit_note = pq.is_empty()
+            || pq.terms.iter().zip(pq.term_can_pinyin.iter()).all(|(t, &can_py)| {
+                if let Some(tag_q) = kejian_notes::fdl_core::search::tag_term(t) {
+                    let tag_py = crate::state::is_pinyin_token(tag_q);
+                    return tags_low.iter().zip(tags.iter()).any(|(tl, orig)| {
+                        tl.contains(tag_q)
+                            || (tag_py && kejian_notes::fdl_core::spell::matches(orig, tag_q))
+                    });
+                }
+                title_low.contains(t.as_str())
+                    || (can_py && kejian_notes::fdl_core::spell::matches(title, t))
+                    || tags_low.iter().zip(tags.iter()).any(|(tl, orig)| {
+                        tl.contains(t.as_str())
+                            || (can_py && kejian_notes::fdl_core::spell::matches(orig, t))
+                    })
+            });
+        if hit_note {
+            if note_count < 6 || !pq.is_empty() {
                 out.push(PaletteEntry {
                     label: title.clone(),
                     hint: if tags.is_empty() {
@@ -137,11 +289,11 @@ pub fn build_palette_entries(
 
     let mut task_count = 0usize;
     for (id, title, proj_name, done) in tasks {
-        if q_lower.is_empty() && *done {
+        if pq.is_empty() && *done {
             continue;
         }
-        if matches(title) || (!q_lower.is_empty() && matches(proj_name)) {
-            if task_count < 6 || !q_lower.is_empty() {
+        if pq.matches_pair_uncached(title, proj_name) {
+            if task_count < 6 || !pq.is_empty() {
                 out.push(PaletteEntry {
                     label: title.clone(),
                     hint: proj_name.clone(),
@@ -164,7 +316,7 @@ pub fn build_palette_entries(
         ("前往：设置", "Alt+8", PaletteAction::SwitchTab(Tab::Settings)),
     ];
     for (label, hint, action) in tab_commands {
-        if matches(label) || matches(hint) {
+        if pq.matches_pair_uncached(label, hint) {
             out.push(PaletteEntry {
                 label: label.to_string(),
                 hint: hint.to_string(),
@@ -345,6 +497,171 @@ fn render_conflict_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
         }
     } else if close_now {
         ui.close_dialog(DLG_CONFLICT);
+    }
+}
+
+fn render_sync_bind_choice_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
+    if app.show_sync_bind_choice_modal {
+        app.show_sync_bind_choice_modal = false;
+        ui.open_dialog(DLG_SYNC_BIND_CHOICE);
+    }
+
+    let Some(choice) = app.pending_sync_bind_choice.clone() else {
+        if ui.is_dialog_open(DLG_SYNC_BIND_CHOICE) {
+            ui.close_dialog(DLG_SYNC_BIND_CHOICE);
+        }
+        return;
+    };
+
+    let t = ui.theme();
+    let border = t.border;
+    let max_body_h = (ui.window_size().1 - 280.0).clamp(180.0, 380.0);
+    let est_body_h = if choice.remote_orgs.is_empty() {
+        170.0
+    } else {
+        235.0 + choice.remote_orgs.len() as f32 * 42.0
+    };
+    let body_h = est_body_h.min(max_body_h);
+    let mut close_now = false;
+    let mut publish_now = false;
+    let mut switch_target: Option<Id> = None;
+
+    let publish_btn_label = if choice.sync_after_bind {
+        "发布当前空间并同步"
+    } else {
+        "发布并绑定当前空间"
+    };
+    let switch_btn_label = if choice.sync_after_bind {
+        "切换并同步"
+    } else {
+        "绑定并切换"
+    };
+
+    ui.dialog(DLG_SYNC_BIND_CHOICE).children(|ui| {
+        ui.column().w_fill().gap(10).children(|ui| {
+            if dialog_header(ui, "选择远端同步空间", Some(&choice.remote_user_name)) {
+                close_now = true;
+            }
+            ui.text(format!(
+                "当前本地空间「{}」尚未出现在远端账号中，不会自动切换走你的工作空间。",
+                choice.local_org_name
+            ))
+            .text_sm()
+            .muted();
+            divider_h(ui, border);
+
+            ui.scroll().w_fill().h(body_h).children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.container(inner_card_style(&t).w_fill().p(10).gap(8))
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .justify_between()
+                                .gap(8)
+                                .children(|ui| {
+                                    ui.row().gap(6).items_center().children(|ui| {
+                                        ui.badge("推荐").tone(Tone::Success);
+                                        ui.text(format!(
+                                            "发布当前空间「{}」",
+                                            choice.local_org_name
+                                        ))
+                                        .text_sm()
+                                        .font_semibold()
+                                        .truncate();
+                                    });
+                                    ui.text(format!("{} 条本地数据", choice.local_item_count))
+                                        .text_sm()
+                                        .muted()
+                                        .mono();
+                                });
+                            ui.text(
+                                "在远端保留当前空间名称、UUID 和全部本地笔记/任务/图片，并将本地归属对齐到该远端账号，不会切换工作空间。",
+                            )
+                            .text_sm()
+                            .muted();
+                            ui.row().w_fill().justify_end().children(|ui| {
+                                if ui
+                                    .button(publish_btn_label)
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Upload)
+                                    .clicked()
+                                {
+                                    publish_now = true;
+                                }
+                            });
+                        });
+
+                    if !choice.remote_orgs.is_empty() {
+                        ui.container(inner_card_style(&t).w_fill().p(10).gap(8))
+                            .children(|ui| {
+                                ui.text("或切换到远端已有空间（不迁移当前本地空间数据）")
+                                    .text_sm()
+                                    .font_semibold();
+                                for ro in &choice.remote_orgs {
+                                    ui.key(ro.id, |ui| {
+                                        ui.row()
+                                            .w_fill()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(8)
+                                            .children(|ui| {
+                                                ui.row().gap(6).items_center().children(|ui| {
+                                                    ui.text(&ro.name)
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .truncate();
+                                                    ui.badge(crate::theme::role_label_zh(&ro.role))
+                                                        .tone(Tone::Neutral);
+                                                });
+                                                if ui
+                                                    .button(switch_btn_label)
+                                                    .outline()
+                                                    .small()
+                                                    .clicked()
+                                                {
+                                                    switch_target = Some(ro.id);
+                                                }
+                                            });
+                                    });
+                                }
+                            });
+                    }
+                });
+            });
+
+            divider_h(ui, border);
+            ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                if ui.button("取消").ghost().small().clicked() {
+                    close_now = true;
+                }
+            });
+        });
+    });
+
+    let dismissed = ui.dialog_dismissed(DLG_SYNC_BIND_CHOICE);
+    if publish_now {
+        app.publish_local_org_and_bind(
+            choice.remote_url,
+            choice.token,
+            choice.local_org_id,
+            choice.sync_after_bind,
+        );
+        app.pending_sync_bind_choice = None;
+        ui.close_dialog(DLG_SYNC_BIND_CHOICE);
+    } else if let Some(target_org_id) = switch_target {
+        app.bind_existing_remote_org(
+            choice.remote_url,
+            choice.token,
+            target_org_id,
+            choice.sync_after_bind,
+        );
+        app.pending_sync_bind_choice = None;
+        ui.close_dialog(DLG_SYNC_BIND_CHOICE);
+    } else if close_now || dismissed {
+        app.pending_sync_bind_choice = None;
+        ui.close_dialog(DLG_SYNC_BIND_CHOICE);
     }
 }
 
@@ -531,27 +848,25 @@ fn render_command_palette(app: &mut KejianApp, ui: &mut Ui<'_>) {
         return;
     }
 
-    let notes_summary: Vec<(Id, String, Vec<String>)> = app
-        .snap
-        .notes
-        .iter()
-        .filter(|n| !n.is_folder)
-        .map(|n| (n.id, n.title.clone(), n.tags.clone()))
-        .collect();
-    let tasks_summary: Vec<(Id, String, String, bool)> = app
-        .snap
-        .tasks
-        .iter()
-        .map(|tk| {
-            (
-                tk.id,
-                tk.title.clone(),
-                tk.project_name.clone(),
-                tk.status == kejian_core::TaskStatus::Done,
-            )
-        })
-        .collect();
-    let entries = build_palette_entries(&app.palette_query, &notes_summary, &tasks_summary);
+    if app.palette_cache_key.0 != app.notes_rev
+        || app.palette_cache_key.1 != app.tasks_rev
+        || app.palette_cache_key.2 != app.palette_query
+    {
+        let meta = if !app.palette_query.trim().is_empty() {
+            Some(app.ensure_note_search_meta())
+        } else {
+            None
+        };
+        let built = build_palette_entries_with_meta(
+            &app.palette_query,
+            &app.snap.notes,
+            &app.snap.tasks,
+            meta.as_deref().map(Vec::as_slice),
+        );
+        app.palette_cache = std::sync::Arc::new(built);
+        app.palette_cache_key = (app.notes_rev, app.tasks_rev, app.palette_query.clone());
+    }
+    let entries = std::sync::Arc::clone(&app.palette_cache);
     if entries.is_empty() {
         app.palette_selected_idx = 0;
     } else if app.palette_selected_idx >= entries.len() {
@@ -579,7 +894,7 @@ fn render_command_palette(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let mut close_now = false;
     let ctx = crate::views::short_syntax_ui::local_parse_context();
     let projects_snap = app.snap.projects.clone();
-    let known_tags = crate::views::short_syntax_ui::collect_known_tags_from_snap(&app.snap);
+    let known_tags = app.known_tags();
     let quick_preview = {
         let trimmed = app.palette_query.trim();
         if trimmed.is_empty() {
@@ -928,7 +1243,9 @@ fn render_right_panel_sheet(app: &mut KejianApp, ui: &mut Ui<'_>) {
         .size(380)
         .children(|ui| {
             if tab == Tab::Tasks {
-                crate::views::timeline::render_workbench_pane(app, ui, layout);
+                if !app.last_show_right_inline {
+                    crate::views::timeline::render_workbench_pane(app, ui, layout);
+                }
             } else {
                 ui.scroll().w_fill().h_fill().children(|ui| {
                     ui.column().w_fill().gap(10).children(|ui| match tab {
@@ -1013,7 +1330,7 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
 
     let ctx = crate::views::short_syntax_ui::local_parse_context();
     let projects_snap = app.snap.projects.clone();
-    let known_tags = crate::views::short_syntax_ui::collect_known_tags_from_snap(&app.snap);
+    let known_tags = app.known_tags();
 
     let mut save_now = false;
     let mut cancel_now = false;
@@ -1026,6 +1343,25 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let mut apply_duration_to_end = false;
     let mut sync_from_syntax = false;
     let mut create_proj_req: Option<String> = None;
+    let mut jump_task_id: Option<kejian_core::Id> = None;
+
+    let linked_task_uuid = uuid::Uuid::parse_str(app.time_record_modal.task_link_choice.trim()).ok();
+    let mut task_opts: Vec<(String, String)> = vec![
+        (
+            crate::state::TASK_LINK_CREATE.to_string(),
+            "同步创建/匹配同名待办".to_string(),
+        ),
+        (String::new(), "仅记录工时（不加入待办）".to_string()),
+    ];
+    for tk in &app.snap.tasks {
+        let is_open = !matches!(
+            tk.status,
+            kejian_core::TaskStatus::Done | kejian_core::TaskStatus::Dropped
+        );
+        if is_open || linked_task_uuid == Some(tk.id) {
+            task_opts.push((tk.id.to_string(), tk.title.clone()));
+        }
+    }
 
     let tr_body_h = (ui.window_size().1 - 230.0).clamp(240.0, 480.0);
     ui.dialog(DLG_TIME_RECORD_EDIT).children(|ui| {
@@ -1407,6 +1743,28 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             .w(210);
                     });
 
+                    // 关联待办行（默认同步创建/匹配同名待办，避免时间轴记录与待办列表脱节）
+                    let prev_task_choice = app.time_record_modal.task_link_choice.clone();
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text("关联待办").text_sm().muted();
+                        ui.select(&mut app.time_record_modal.task_link_choice, &task_opts)
+                            .small()
+                            .w(230);
+                        if let Some(tid) = linked_task_uuid
+                            && ui.button("查看待办").ghost().small().clicked()
+                        {
+                            jump_task_id = Some(tid);
+                        }
+                    });
+                    if app.time_record_modal.task_link_choice != prev_task_choice
+                        && let Ok(tid) =
+                            uuid::Uuid::parse_str(app.time_record_modal.task_link_choice.trim())
+                        && let Some(tk) = app.snap.tasks.iter().find(|t| t.id == tid)
+                    {
+                        app.time_record_modal.project_id_str =
+                            tk.project_id.map(|p| p.to_string()).unwrap_or_default();
+                    }
+
                     // 块颜色选择器（单条覆盖 + 自动继承来源回显 + 12 色色板 + Hex）
                     let preview_proj_col = (!app.time_record_modal.project_id_str.trim().is_empty())
                         .then(|| uuid::Uuid::parse_str(app.time_record_modal.project_id_str.trim()).ok())
@@ -1641,7 +1999,10 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
         }
     }
 
-    if save_now {
+    if let Some(tid) = jump_task_id {
+        ui.close_dialog(DLG_TIME_RECORD_EDIT);
+        app.jump_to_task(tid);
+    } else if save_now {
         if app.submit_time_record_modal() {
             ui.close_dialog(DLG_TIME_RECORD_EDIT);
         }
@@ -2942,5 +3303,47 @@ mod tests {
         assert!(!exact
             .iter()
             .any(|e| matches!(e.action, PaletteAction::CreateNote(Some(_)))));
+
+        // 带 NoteSearchMeta 的多词中文与拼音检索
+        let mk_note = |id: uuid::Uuid, title: &str, tags: &[&str]| crate::state::NoteVm {
+            id,
+            title: title.into(),
+            visibility: "org".into(),
+            body: "不应命中未加载或已加载正文".into(),
+            body_loaded: true,
+            project_id: None,
+            project_name: None,
+            task_id: None,
+            parent_note_id: None,
+            format: kejian_core::NoteFormat::Markdown,
+            is_folder: false,
+            pinned: false,
+            archived: false,
+            auto_extract_tasks: false,
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            updated_label: String::new(),
+            outline: vec![],
+            backlinks: vec![],
+            revisions: std::sync::Arc::new(vec![]),
+        };
+        let snap_notes = vec![
+            mk_note(id1, "读书笔记", &["效率"]),
+            mk_note(id2, "草履虫分流配置", &["网络"]),
+        ];
+        let meta: Vec<crate::state::NoteSearchMeta> = snap_notes
+            .iter()
+            .map(crate::state::NoteSearchMeta::from_note)
+            .collect();
+        let snap_tasks = crate::state::WorkspaceSnapshot::demo().tasks;
+
+        let py_note = super::build_palette_entries_with_meta("biji", &snap_notes, &snap_tasks, Some(&meta));
+        assert!(py_note.iter().any(|e| e.action == PaletteAction::OpenNote(id1)));
+        let clc_note = super::build_palette_entries_with_meta("clc 分流", &snap_notes, &snap_tasks, Some(&meta));
+        assert!(clc_note.iter().any(|e| e.action == PaletteAction::OpenNote(id2)));
+        let py_cmd = super::build_palette_entries_with_meta("riji", &snap_notes, &snap_tasks, Some(&meta));
+        assert!(py_cmd.iter().any(|e| e.action == PaletteAction::OpenDailyNote));
+        // 命令面板确定性：不因 body_loaded=true 而匹配正文
+        let body_only = super::build_palette_entries_with_meta("不应命中", &snap_notes, &snap_tasks, Some(&meta));
+        assert!(!body_only.iter().any(|e| e.action == PaletteAction::OpenNote(id1)));
     }
 }

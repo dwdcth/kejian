@@ -88,7 +88,7 @@ impl TimerPolicy {
 /// 放入第一个 `lane_end <= start` 的泳道，否则新开泳道。
 pub fn assign_lanes<K: Ord + Clone>(intervals: &[(K, NaiveDateTime, NaiveDateTime)]) -> BTreeMap<K, usize> {
     let mut sorted: Vec<&(K, NaiveDateTime, NaiveDateTime)> = intervals.iter().collect();
-    sorted.sort_by(|a, b| (a.1, a.2).cmp(&(b.1, b.2)));
+    sorted.sort_by(|a, b| (a.1, a.2, &a.0).cmp(&(b.1, b.2, &b.0)));
 
     let mut lane_ends: Vec<NaiveDateTime> = Vec::new();
     let mut out: BTreeMap<K, usize> = BTreeMap::new();
@@ -168,5 +168,16 @@ mod tests {
         ];
         let lanes = assign_lanes(&intervals);
         assert!(lanes.values().all(|l| *l == 0));
+    }
+
+    #[test]
+    fn lanes_tie_break_deterministically_by_key() {
+        let a_first = vec![("a", dt(9), dt(11)), ("b", dt(9), dt(11))];
+        let b_first = vec![("b", dt(9), dt(11)), ("a", dt(9), dt(11))];
+        let lanes1 = assign_lanes(&a_first);
+        let lanes2 = assign_lanes(&b_first);
+        assert_eq!(lanes1, lanes2);
+        assert_eq!(lanes1["a"], 0);
+        assert_eq!(lanes1["b"], 1);
     }
 }

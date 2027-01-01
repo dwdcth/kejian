@@ -221,6 +221,7 @@ async fn solidtime_export_import_roundtrip_and_idempotency() {
         organization_id: dst_org.id,
         actor_user_id: dst_user.id,
         dry_run: true,
+        storage: None,
     };
     let dry_sum = run_import_bytes(dst_db, ImportKind::Solidtime, &zip_bytes, &dry_opts)
         .await
@@ -245,6 +246,7 @@ async fn solidtime_export_import_roundtrip_and_idempotency() {
         organization_id: dst_org.id,
         actor_user_id: dst_user.id,
         dry_run: false,
+        storage: None,
     };
     let sum = run_import_bytes(dst_db, ImportKind::Solidtime, &zip_bytes, &opts)
         .await
@@ -306,6 +308,7 @@ async fn csv_and_toggl_json_importers() {
         organization_id: org.id,
         actor_user_id: user.id,
         dry_run: false,
+        storage: None,
     };
 
     // generic_projects
@@ -452,6 +455,7 @@ async fn zip_slip_symlink_and_bomb_are_rejected() {
         organization_id: org.id,
         actor_user_id: user.id,
         dry_run: false,
+        storage: None,
     };
 
     // ../evil.json

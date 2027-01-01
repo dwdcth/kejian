@@ -95,6 +95,28 @@ impl Storage {
             .unwrap_or(false)
     }
 
+    /// 解析本地磁盘文件的真实规范路径，拒绝符号链接、非普通文件与路径穿越（CWE-22）。
+    pub fn resolve_local_file(&self, disk_name: &str, path: &str) -> Result<PathBuf, String> {
+        let full = self.resolve(disk_name, path)?;
+        let root = match self.disk(disk_name) {
+            StorageDisk::Local { root } => root,
+            _ => return Err("storage: non-local disk unsupported".into()),
+        };
+        let meta = std::fs::symlink_metadata(&full)
+            .map_err(|e| format!("storage: stat failed: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("storage: symlink or non-file rejected".into());
+        }
+        let root_canon = std::fs::canonicalize(root)
+            .map_err(|e| format!("storage: canonicalize root failed: {e}"))?;
+        let full_canon = std::fs::canonicalize(&full)
+            .map_err(|e| format!("storage: canonicalize file failed: {e}"))?;
+        if !full_canon.starts_with(&root_canon) {
+            return Err("storage: path traversal rejected".into());
+        }
+        Ok(full_canon)
+    }
+
     /// PHP temporaryUrl（5-10 分钟预签名）。本地磁盘：签名路径占位；
     /// S3：预签名 URL（M5 补）。
     pub fn temporary_url(&self, disk_name: &str, path: &str, _minutes: i64) -> String {

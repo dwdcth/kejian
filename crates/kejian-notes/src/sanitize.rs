@@ -789,7 +789,41 @@ impl HtmlWriter {
             close.insert_str(0, "</u>");
         }
         self.push(&open);
-        self.text(text);
+        if text.contains("![") {
+            let imgs = crate::image_store::find_inline_markdown_images(text);
+            if imgs.is_empty() {
+                self.text(text);
+            } else {
+                let mut cursor = 0usize;
+                for img in imgs {
+                    if img.byte_start > cursor {
+                        self.text(&text[cursor..img.byte_start]);
+                    }
+                    if let Some(url) = safe_url(img.url) {
+                        let w_attr = img
+                            .width_hint
+                            .filter(|w| w.is_finite() && *w >= 1.0)
+                            .map(|w| {
+                                format!(" width=\"{}\"", w.clamp(24.0, 1600.0).round() as u32)
+                            })
+                            .unwrap_or_default();
+                        self.push(&format!(
+                            "<img class=\"kejian-inline-img\" src=\"{}\" alt=\"{}\"{w_attr}>",
+                            esc(&url),
+                            esc(img.alt)
+                        ));
+                    } else if !img.alt.is_empty() {
+                        self.text(img.alt);
+                    }
+                    cursor = img.byte_end;
+                }
+                if cursor < text.len() {
+                    self.text(&text[cursor..]);
+                }
+            }
+        } else {
+            self.text(text);
+        }
         self.push(&close);
     }
 }
@@ -946,5 +980,24 @@ mod tests {
         assert!(svg_to_safe_data_uri("<svg onload=\"x\"></svg>").is_none());
         assert!(svg_to_safe_data_uri("<svg><foreignObject/></svg>").is_none());
         assert!(assert_no_active_payload("<a href=\"data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=\">x</a>").is_err());
+    }
+
+    #[test]
+    fn inline_markdown_images_render_safely_and_skip_code_spans() {
+        let md = "![](/storage/local/org1/notes/a.webp)[https://example.com/u/demo](https://example.com/u/demo)\n\n\
+                  危险 ![bad](javascript:alert(1)) 行内\n\n\
+                  代码 `![a](/storage/local/org1/notes/a.webp)` 原样保留\n";
+        let html = markdown_to_safe_html(md, "inline-img");
+        assert_no_active_payload(&html).expect("safe inline image html");
+        assert!(
+            html.contains("<img class=\"kejian-inline-img\" src=\"/storage/local/org1/notes/a.webp\" alt=\"\">"),
+            "missing inline webp img: {html}"
+        );
+        assert!(html.contains("https://example.com/u/demo"));
+        assert!(!html.contains("javascript:alert"));
+        assert!(
+            html.contains("<code>![a](/storage/local/org1/notes/a.webp)</code>"),
+            "code span must not render inline img: {html}"
+        );
     }
 }

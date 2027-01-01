@@ -638,9 +638,27 @@ async fn render_tab_inner_themed(
             ))
         }
         ViewTab::Sync => {
+            kejian_sync::applier::publish_dirty_server_entities(
+                &state.db,
+                Some(&state.bus),
+                org_id,
+                &state.device_id,
+            )
+            .await?;
             let st = sync_state::Entity::find_by_id(org_id)
                 .one(&state.db)
                 .await?;
+            let since_seq = st.as_ref().map(|s| s.last_pulled_seq).unwrap_or(0);
+            let can_view_all_entries =
+                kejian_core::permissions::has_permission(&ctx.perms, "time-entries:view:all");
+            let remote_status = kejian_sync::change_log::compute_remote_sync_status(
+                &state.db,
+                org_id,
+                since_seq,
+                Some(ctx.user.id),
+                can_view_all_entries,
+            )
+            .await?;
             let conflicts: Vec<_> = sync_conflicts::Entity::find()
                 .filter(sync_conflicts::Column::OrganizationId.eq(org_id))
                 .order_by_desc(sync_conflicts::Column::CreatedAt)
@@ -668,6 +686,7 @@ async fn render_tab_inner_themed(
                 ctx,
                 &views::sync::SyncData {
                     state: st,
+                    status: remote_status,
                     conflicts,
                     selected_diff,
                     selected_raw,

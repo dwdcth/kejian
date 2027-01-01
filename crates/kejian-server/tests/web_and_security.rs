@@ -1521,6 +1521,153 @@ async fn note_image_upload_validates_magic_bytes_and_org_isolation() {
 }
 
 #[tokio::test]
+async fn notes_attachments_roundtrip_auth_and_safe_download_headers() {
+    let app_ctx = setup_app().await;
+    let (_, org_a, tok_a) =
+        create_user_with_token(&app_ctx.state.db, "AttA", "att-a@example.com").await;
+    let (_, _org_b, tok_b) =
+        create_user_with_token(&app_ctx.state.db, "AttB", "att-b@example.com").await;
+    let app = build_router(app_ctx.state.clone());
+
+    let html_bytes = b"<!DOCTYPE html><script>alert(1)</script>";
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/api/v1/organizations/{}/notes/attachments/evil_page.html",
+                    org_a.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::from(&html_bytes[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let uploaded: Value = serde_json::from_str(&body_text(put_resp).await).unwrap();
+    let url = uploaded["url"].as_str().expect("attachment url");
+    assert_eq!(
+        url,
+        format!("/storage/local/{}/attachments/evil_page.html", org_a.id)
+    );
+    assert_eq!(uploaded["mime"], "application/octet-stream");
+
+    // 经 /api/v1/.../attachments/{filename} 读取必须强制下载且禁止 HTML 内联
+    let get_api = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/organizations/{}/notes/attachments/evil_page.html",
+                    org_a.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_api.status(), StatusCode::OK);
+    assert_eq!(
+        get_api.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        get_api.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+        "attachment"
+    );
+    assert_eq!(
+        get_api.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+
+    // 经 /storage/local/{org}/attachments/... 读取同样强制下载且禁止 text/html
+    let get_storage = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(url)
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_storage.status(), StatusCode::OK);
+    assert_eq!(
+        get_storage.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        get_storage
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap(),
+        "attachment"
+    );
+    assert_eq!(
+        get_storage
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+
+    // 跨组织拒绝
+    let get_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(url)
+                .header(header::AUTHORIZATION, format!("Bearer {tok_b}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_b.status(), StatusCode::FORBIDDEN);
+
+    // PDF 附件经 /storage/local/.../attachments/ 也强制 attachment 下载
+    let put_pdf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/api/v1/organizations/{}/notes/attachments/doc1.pdf",
+                    org_a.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::from(&b"%PDF-1.4 ok"[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_pdf.status(), StatusCode::OK);
+    let get_pdf = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/storage/local/{}/attachments/doc1.pdf", org_a.id))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_pdf.status(), StatusCode::OK);
+    assert_eq!(
+        get_pdf.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/pdf"
+    );
+    assert_eq!(
+        get_pdf.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+        "attachment"
+    );
+}
+
+#[tokio::test]
 async fn p2_token_default_scopes_settings_validation_and_bulk_time_entry_color() {
     let app_ctx = setup_app().await;
     let (alice, org_a, tok_a) =

@@ -475,6 +475,8 @@ fn render_import_export(app: &mut KejianApp, ui: &mut Ui<'_>) {
         .unwrap_or(&descs[0]);
 
     let mut run_import = false;
+    let mut toggle_warnings = false;
+    let mut copy_warnings: Option<String> = None;
     let mut export_kind: Option<ExportKind> = None;
 
     ui.column().w_fill().gap(12).children(|ui| {
@@ -563,17 +565,135 @@ fn render_import_export(app: &mut KejianApp, ui: &mut Ui<'_>) {
                     .text_sm()
                     .font_semibold();
                     ui.text(format!(
-                        "客户 +{} · 项目 +{} · 任务 +{} · 工时 +{} · 笔记 +{} · 依赖 +{} · 跳过 {}",
+                        "客户 +{} · 项目 +{} · 任务 +{} · 工时 +{} · 笔记 +{} · 图片 +{} · 附件 +{} · 依赖 +{} · 跳过 {}",
                         summary.clients_created,
                         summary.projects_created,
                         summary.tasks_created,
                         summary.time_entries_created,
                         summary.notes_created,
+                        summary.images_imported,
+                        summary.attachments_imported,
                         summary.dependencies_created,
                         summary.skipped_existing
                     ))
                     .text_sm()
                     .mono();
+                    if !summary.warnings.is_empty() {
+                        let (mut missing, mut skipped_att, mut transcode_err, mut db_info, mut other) =
+                            (0usize, 0usize, 0usize, 0usize, 0usize);
+                        for w in &summary.warnings {
+                            if w.contains("未找到本地图片附件") || w.contains("未找到本地附件") {
+                                missing += 1;
+                            } else if w.contains("跳过空附件")
+                                || w.contains("跳过超限附件")
+                                || w.contains("跳过不安全或超限附件")
+                                || w.contains("跳过非图片附件")
+                                || w.contains("跳过非位图附件")
+                            {
+                                skipped_att += 1;
+                            } else if w.contains("转码图片失败")
+                                || w.contains("保存图片附件失败")
+                                || w.contains("保存附件失败")
+                            {
+                                transcode_err += 1;
+                            } else if w.contains("思源数据库") {
+                                db_info += 1;
+                            } else {
+                                other += 1;
+                            }
+                        }
+                        let mut parts = Vec::new();
+                        if missing > 0 {
+                            parts.push(format!("未找到 {missing}"));
+                        }
+                        if skipped_att > 0 {
+                            parts.push(format!("已跳过附件 {skipped_att}"));
+                        }
+                        if transcode_err > 0 {
+                            parts.push(format!("转码失败 {transcode_err}"));
+                        }
+                        if db_info > 0 {
+                            parts.push(format!("数据库说明 {db_info}"));
+                        }
+                        if other > 0 {
+                            parts.push(format!("其他 {other}"));
+                        }
+                        let stats_text = if parts.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", parts.join(" / "))
+                        };
+                        let total_w = summary.warnings.len();
+                        let expanded = app.import_warnings_expanded;
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .justify_between()
+                                .gap(8)
+                                .children(|ui| {
+                                    ui.text(format!("导入提示（共 {total_w} 条）{stats_text}"))
+                                        .text_sm()
+                                        .font_semibold()
+                                        .truncate();
+                                    ui.row().gap(6).items_center().children(|ui| {
+                                        if total_w > 5
+                                            && ui
+                                                .button(if expanded { "收起" } else { "展开全部" })
+                                                .ghost()
+                                                .small()
+                                                .clicked()
+                                        {
+                                            toggle_warnings = true;
+                                        }
+                                        if ui
+                                            .button("复制全部提示")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .clicked()
+                                        {
+                                            copy_warnings = Some(summary.warnings.join("\n"));
+                                        }
+                                    });
+                                });
+                            if expanded {
+                                ui.scroll().w_fill().h(240).children(|ui| {
+                                    ui.column().w_fill().gap(2).children(|ui| {
+                                        for w in &summary.warnings {
+                                            ui.text(format!("提示：{w}"))
+                                                .text_sm()
+                                                .muted()
+                                                .w_fill()
+                                                .truncate()
+                                                .tooltip(w);
+                                        }
+                                    });
+                                });
+                            } else {
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    for w in summary.warnings.iter().take(5) {
+                                        ui.text(format!("提示：{w}"))
+                                            .text_sm()
+                                            .muted()
+                                            .w_fill()
+                                            .truncate()
+                                            .tooltip(w);
+                                    }
+                                    if total_w > 5 {
+                                        ui.text(format!(
+                                            "… 另有 {} 条提示（可点击「展开全部」或「复制全部提示」）",
+                                            total_w - 5
+                                        ))
+                                        .text_sm()
+                                        .muted()
+                                        .w_fill()
+                                        .truncate();
+                                    }
+                                });
+                            }
+                        });
+                    }
                 });
             }
         });
@@ -603,6 +723,12 @@ fn render_import_export(app: &mut KejianApp, ui: &mut Ui<'_>) {
 
     if run_import {
         app.start_import();
+    }
+    if toggle_warnings {
+        app.import_warnings_expanded = !app.import_warnings_expanded;
+    }
+    if let Some(txt) = copy_warnings {
+        app.copy_to_clipboard(&txt, "已复制全部导入提示");
     }
     if let Some(k) = export_kind {
         app.request_export_dialog(k);
@@ -838,6 +964,62 @@ fn render_appearance_desktop(app: &mut KejianApp, ui: &mut Ui<'_>) {
             {
                 save_settings = true;
             }
+        });
+
+        ui.container(card_style(&t)).children(|ui| {
+            use crate::config::RemoteImageMode;
+            let cur_mode = app.settings.remote_image_mode;
+            let (badge_label, badge_tone, mode_desc) = match cur_mode {
+                RemoteImageMode::PersistToLibrary => (
+                    "自动入库",
+                    Tone::Success,
+                    "打开含 http(s) 外链图片的笔记时，后台安全下载并转存到当前工作空间图库，同时将正文链接无损改写为本地路径，永久离线可用并支持跨设备同步。",
+                ),
+                RemoteImageMode::CacheOnly => (
+                    "仅放缓存",
+                    Tone::Accent,
+                    "后台下载外链图片后写入本机磁盘缓存（二次打开秒开且离线可见），绝不修改笔记正文与同步版本号。",
+                ),
+                RemoteImageMode::Disabled => (
+                    "已禁用",
+                    Tone::Neutral,
+                    "不发起任何外链图片网络请求，适合纯离线或严格隐私环境；外链图片将显示禁用提示。",
+                ),
+            };
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .children(|ui| {
+                    ui.text("笔记外链图片（HTTP / HTTPS）")
+                        .text_size(15)
+                        .font_semibold();
+                    ui.badge(badge_label).tone(badge_tone);
+                });
+            divider_h(ui, border);
+            let mut next_mode = cur_mode;
+            ui.segmented(&mut next_mode).small().children(|g| {
+                g.item(RemoteImageMode::PersistToLibrary, "直接入库（推荐）");
+                g.item(RemoteImageMode::CacheOnly, "仅放缓存");
+                g.item(RemoteImageMode::Disabled, "不加载");
+            });
+            if next_mode != cur_mode {
+                app.set_remote_image_mode(next_mode);
+            }
+            ui.text(mode_desc).text_sm().muted();
+            ui.row().w_fill().items_center().justify_between().children(|ui| {
+                ui.text("仅清理本机 cache/remote_images 临时缓存，不影响已入库图片。")
+                    .text_sm()
+                    .muted();
+                if ui
+                    .button("清理外链磁盘缓存")
+                    .outline()
+                    .small()
+                    .clicked()
+                {
+                    app.clear_remote_image_cache();
+                }
+            });
         });
 
         ui.container(card_style(&t)).children(|ui| {

@@ -641,6 +641,60 @@ pub fn update_note_line_from_entity_tz(
 }
 
 /// DocxXML 无损 D13 同步：仅抽取待办与 `@time` 块生成合成指令行交给
+/// 快速判断正文是否可能包含 D13 任务/工时指令（用于保存时跳过全组织 `note_entity_refs` 扫描）。
+pub fn note_has_directives(body: &str, is_docxml: bool, syntax: &Syntax<'_>) -> bool {
+    if is_docxml {
+        if !body.contains("<checkbox") && !body.contains("@time") {
+            return false;
+        }
+        let Ok(doc) = crate::engine::parse_docxml(body) else {
+            return true;
+        };
+        fn check_blocks(blocks: &[fdl_core::model::Block], syntax: &Syntax<'_>) -> bool {
+            for b in blocks {
+                match b.kind {
+                    fdl_core::model::BlockKind::Code { .. } => {}
+                    fdl_core::model::BlockKind::Todo { done } => {
+                        let synth = format!("- [{}] {}", if done { 'x' } else { ' ' }, b.text.text);
+                        if !parse_note_directives(&synth, syntax).is_empty() {
+                            return true;
+                        }
+                    }
+                    fdl_core::model::BlockKind::Bullet | fdl_core::model::BlockKind::Text => {
+                        let trimmed = b.text.text.trim_start();
+                        if let Some(after) = trimmed.strip_prefix("@time")
+                            && after.chars().next().is_some_and(char::is_whitespace)
+                        {
+                            let synth = format!("- {trimmed}");
+                            if !parse_note_directives(&synth, syntax).is_empty() {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if check_blocks(&b.children, syntax) {
+                    return true;
+                }
+                if let fdl_core::model::BlockKind::Table(t) = &b.kind {
+                    for cell in t.rows.iter().flatten() {
+                        if check_blocks(&cell.blocks, syntax) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        check_blocks(&doc.blocks, syntax)
+    } else {
+        if !body.contains('[') && !body.contains("@time") {
+            return false;
+        }
+        !parse_note_directives(body, syntax).is_empty()
+    }
+}
+
 /// [`sync_note_directives`] 处理，随后把新锚点与工时回写**原位**附加回对应
 /// `BlockId`（完全保留文档其余块、文字颜色、荧光高亮、块背景、折叠态与图片宽度）。
 pub fn sync_docxml_directives(

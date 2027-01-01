@@ -27,7 +27,7 @@ use kejian_core::auth::permissions_in_org;
 use kejian_core::entities::sync_conflicts;
 use kejian_core::permissions::{has_permission, require_permission};
 use kejian_core::{PushRequest, Resolution, KejianError};
-use kejian_sync::change_log::{MAX_PULL_LIMIT, pull_changes_scoped};
+use kejian_sync::change_log::{compute_remote_sync_status, MAX_PULL_LIMIT, pull_changes_scoped};
 use kejian_sync::conflict::{diff_for_ui, load_conflict, resolve_conflict_scoped};
 use kejian_sync::push_changes;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
@@ -40,6 +40,7 @@ use crate::sync_applier::{CoreEntityApplier, is_valid_sync_entity, sync_write_pe
 
 pub fn router() -> Router<ServerState> {
     Router::new()
+        .route("/api/v1/sync/status", get(sync_status))
         .route("/api/v1/sync/push", post(sync_push))
         .route("/api/v1/sync/pull", get(sync_pull))
         .route("/api/v1/sync/conflicts", get(list_conflicts))
@@ -81,6 +82,39 @@ struct ResolveRequest {
 struct EventsQuery {
     #[serde(alias = "org_id")]
     organization_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusQuery {
+    #[serde(alias = "org_id")]
+    organization_id: Uuid,
+    #[serde(default)]
+    since_seq: i64,
+}
+
+async fn sync_status(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Query(q): Query<StatusQuery>,
+) -> ApiResult<Json<Value>> {
+    let perms = require_org_member(&state.db, auth.user.id, q.organization_id).await?;
+    kejian_sync::applier::publish_dirty_server_entities(
+        &state.db,
+        Some(&state.bus),
+        q.organization_id,
+        &state.device_id,
+    )
+    .await?;
+    let can_view_all_entries = has_permission(&perms, "time-entries:view:all");
+    let status = compute_remote_sync_status(
+        &state.db,
+        q.organization_id,
+        q.since_seq,
+        Some(auth.user.id),
+        can_view_all_entries,
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(status).unwrap_or_else(|_| json!({}))))
 }
 
 async fn sync_push(

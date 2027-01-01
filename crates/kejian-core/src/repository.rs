@@ -1469,9 +1469,22 @@ impl Repositories<'_> {
         currency: Option<&str>,
         defaults: &LocalizationDefaults,
     ) -> KejianResult<organizations::Model> {
+        self.create_organization_with_id(Uuid::new_v4(), name, owner, personal, currency, defaults)
+            .await
+    }
+
+    pub async fn create_organization_with_id(
+        &self,
+        id: Uuid,
+        name: &str,
+        owner: &users::Model,
+        personal: bool,
+        currency: Option<&str>,
+        defaults: &LocalizationDefaults,
+    ) -> KejianResult<organizations::Model> {
         let now = Utc::now().naive_utc();
         let org = organizations::ActiveModel {
-            id: sea_orm::Set(Uuid::new_v4()),
+            id: sea_orm::Set(id),
             user_id: sea_orm::Set(owner.id),
             name: sea_orm::Set(name.to_string()),
             personal_team: sea_orm::Set(personal),

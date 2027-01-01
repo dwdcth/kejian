@@ -1,11 +1,25 @@
 //! 桌面端本地配置（`dirs::config_dir()/kejian/desktop.toml`，仅本地保存，不参与同步）。
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::theme::ACCENT_PRESETS;
+
+/// 笔记内 HTTP/HTTPS 外链图片加载策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteImageMode {
+    /// 下载校验后持久化到当前工作空间图库并改写为本地链接（永久离线可用、支持跨设备同步）。
+    #[default]
+    PersistToLibrary,
+    /// 仅下载到本机磁盘缓存（秒开且离线可用，不修改笔记正文与同步版本号）。
+    CacheOnly,
+    /// 禁用所有外链图片网络请求（纯离线隐私模式）。
+    Disabled,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -14,6 +28,7 @@ pub struct UiSettings {
     pub accent_seed: u32,
     pub compact: bool,
     pub show_tab_badges: bool,
+    pub remote_image_mode: RemoteImageMode,
     pub hotkey: String,
     pub close_to_tray: bool,
     pub launch_minimized: bool,
@@ -32,6 +47,7 @@ pub struct UiSettings {
     pub workbench_right_w: f32,
     pub notes_left_w: f32,
     pub context_right_w: f32,
+    pub expanded_note_folders: BTreeMap<String, Vec<Uuid>>,
 }
 
 impl std::fmt::Debug for UiSettings {
@@ -46,6 +62,7 @@ impl std::fmt::Debug for UiSettings {
             .field("accent_seed", &self.accent_seed)
             .field("compact", &self.compact)
             .field("show_tab_badges", &self.show_tab_badges)
+            .field("remote_image_mode", &self.remote_image_mode)
             .field("hotkey", &self.hotkey)
             .field("close_to_tray", &self.close_to_tray)
             .field("launch_minimized", &self.launch_minimized)
@@ -64,6 +81,7 @@ impl std::fmt::Debug for UiSettings {
             .field("workbench_right_w", &self.workbench_right_w)
             .field("notes_left_w", &self.notes_left_w)
             .field("context_right_w", &self.context_right_w)
+            .field("expanded_note_folders_orgs", &self.expanded_note_folders.len())
             .finish()
     }
 }
@@ -75,6 +93,7 @@ impl Default for UiSettings {
             accent_seed: ACCENT_PRESETS[0].seed,
             compact: false,
             show_tab_badges: true,
+            remote_image_mode: RemoteImageMode::PersistToLibrary,
             hotkey: "alt+shift+s".to_string(),
             close_to_tray: true,
             launch_minimized: false,
@@ -93,6 +112,7 @@ impl Default for UiSettings {
             workbench_right_w: 368.0,
             notes_left_w: 240.0,
             context_right_w: 320.0,
+            expanded_note_folders: BTreeMap::new(),
         }
     }
 }
@@ -172,6 +192,40 @@ impl UiSettings {
     pub fn database_url(&self) -> String {
         let p = self.resolved_db_path();
         format!("sqlite://{}?mode=rwc", p.display())
+    }
+
+    /// 读取指定组织已保存的展开文件夹集合（默认为空，即全部折叠）。
+    pub fn expanded_folders_for_org(&self, org_id: Uuid) -> HashSet<Uuid> {
+        if org_id.is_nil() {
+            return HashSet::new();
+        }
+        self.expanded_note_folders
+            .get(&org_id.to_string())
+            .map(|v| v.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// 更新指定组织的展开文件夹集合；返回是否发生实际变更（避免无意义写盘）。
+    pub fn set_expanded_folders_for_org(
+        &mut self,
+        org_id: Uuid,
+        expanded: &HashSet<Uuid>,
+    ) -> bool {
+        if org_id.is_nil() {
+            return false;
+        }
+        let key = org_id.to_string();
+        if expanded.is_empty() {
+            return self.expanded_note_folders.remove(&key).is_some();
+        }
+        let mut sorted: Vec<Uuid> = expanded.iter().copied().collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if self.expanded_note_folders.get(&key) == Some(&sorted) {
+            return false;
+        }
+        self.expanded_note_folders.insert(key, sorted);
+        true
     }
 }
 
@@ -258,6 +312,54 @@ mod tests {
             std::fs::read_to_string(&bak).unwrap(),
             "dark_mode = [not valid toml"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expanded_note_folders_roundtrip_and_compat_default() {
+        let dir = std::env::temp_dir().join(format!("kejian-ui-exp-{}", Uuid::new_v4().simple()));
+        let path = dir.join("desktop.toml");
+
+        // 旧版配置缺省字段应解析为空映射
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "dark_mode = true\ncompact = false\n").unwrap();
+        let legacy = UiSettings::load_from(&path);
+        assert!(legacy.expanded_note_folders.is_empty());
+        assert_eq!(legacy.remote_image_mode, RemoteImageMode::PersistToLibrary);
+
+        let org_a = Uuid::from_u128(0xAAAA_0001);
+        let org_b = Uuid::from_u128(0xBBBB_0001);
+        let fa1 = Uuid::from_u128(0x0001_0002);
+        let fa2 = Uuid::from_u128(0x0001_0001);
+        let fb1 = Uuid::from_u128(0x0002_0001);
+
+        let mut s = legacy;
+        let set_a: HashSet<Uuid> = [fa1, fa2].into_iter().collect();
+        let set_b: HashSet<Uuid> = [fb1].into_iter().collect();
+        assert!(s.set_expanded_folders_for_org(org_a, &set_a));
+        assert!(!s.set_expanded_folders_for_org(org_a, &set_a), "unchanged set must return false");
+        assert!(s.set_expanded_folders_for_org(org_b, &set_b));
+        assert!(!s.set_expanded_folders_for_org(Uuid::nil(), &set_a));
+        assert_eq!(
+            s.expanded_note_folders.get(&org_a.to_string()).unwrap(),
+            &vec![fa2, fa1]
+        );
+
+        s.remote_image_mode = RemoteImageMode::CacheOnly;
+        s.save_to(&path).expect("save");
+        let reloaded = UiSettings::load_from(&path);
+        assert_eq!(reloaded.remote_image_mode, RemoteImageMode::CacheOnly);
+        assert_eq!(reloaded.expanded_folders_for_org(org_a), set_a);
+        assert_eq!(reloaded.expanded_folders_for_org(org_b), set_b);
+        assert!(reloaded.expanded_folders_for_org(Uuid::nil()).is_empty());
+
+        // 清空集合时移除对应 org 键
+        let mut s2 = reloaded;
+        assert!(s2.set_expanded_folders_for_org(org_a, &HashSet::new()));
+        assert!(!s2.expanded_note_folders.contains_key(&org_a.to_string()));
+        assert!(!s2.set_expanded_folders_for_org(org_a, &HashSet::new()));
+        assert_eq!(s2.expanded_folders_for_org(org_b), set_b);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

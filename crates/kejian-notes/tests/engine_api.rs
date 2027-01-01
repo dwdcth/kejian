@@ -52,6 +52,13 @@ fn diff_documents_summary() {
     // 相同文本 → 零增删
     let same = diff_documents(old, old, true);
     assert_eq!((same.added, same.removed), (0, 0));
+
+    // diff_note_bodies 对相同大文本直接 O(N) 短路返回空 Diff
+    let big = "相同段落内容\n".repeat(20_000);
+    let fast_same =
+        kejian_notes::engine::diff_note_bodies(&big, &big, kejian_core::NoteFormat::Markdown);
+    assert_eq!((fast_same.added, fast_same.removed), (0, 0));
+    assert!(fast_same.lines.is_empty());
 }
 
 #[test]

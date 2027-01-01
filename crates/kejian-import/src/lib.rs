@@ -1,10 +1,10 @@
-//! `kejian-import`：保留 solidtime 10 个导入器 + 新增 `pagico3` v3 SQLite /
-//! `quiet.md` 库 / `SiYuan` 笔记本导入器（dry-run 与幂等去重）。
+//! `kejian-import`：保留 solidtime 10 个导入器 + 新增 `SiYuan`（含思源数据库）/ `quiet.md` 库 / `pagico3` v3 SQLite 导入器（dry-run 与幂等去重）。
 
 pub mod contracts;
 pub mod pagico3;
 pub mod quiet_md;
 pub mod siyuan;
+mod siyuan_av;
 pub mod solidtime;
 mod util;
 pub mod zip_safe;

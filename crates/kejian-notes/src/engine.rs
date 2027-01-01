@@ -171,6 +171,9 @@ pub(crate) fn unescape_wikilinks_md(md: &str) -> String {
 /// - 混合格式（历史 Markdown → 当前 DocxXML）先归一化为可读纯文本再比较；
 /// - 同为 Markdown 时按原文逐行比较。
 pub fn diff_note_bodies(old_body: &str, new_body: &str, format: NoteFormat) -> DocDiff {
+    if old_body == new_body {
+        return DocDiff::default();
+    }
     let old_xml = looks_like_docxml(old_body);
     let new_xml = looks_like_docxml(new_body);
     if old_xml && new_xml {

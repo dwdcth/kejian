@@ -140,6 +140,29 @@ pub struct SyncEvent {
     pub op: SyncOp,
 }
 
+/// 单端可同步实体统计（基于 12 张可同步业务表 `COUNT(*)` 聚合，零正文读取）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncInventory {
+    pub total: u64,
+    pub synced: u64,
+    pub pending_push: u64,
+    pub notes: u64,
+    pub tasks: u64,
+    pub projects: u64,
+    pub time_entries: u64,
+    pub other: u64,
+}
+
+/// 远端同步状态与统计（`GET /api/v1/sync/status`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSyncStatus {
+    pub organization_id: Id,
+    pub inventory: SyncInventory,
+    pub latest_seq: i64,
+    pub pending_pull_changes: u64,
+    pub open_conflicts: u64,
+}
+
 // ---------------------------------------------------------------- D13 笔记指令
 
 /// 行尾锚点：`^t_<8hex>`（任务）或 `^e_<8hex>`（工时），per-org 唯一。

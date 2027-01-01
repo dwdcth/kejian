@@ -26,9 +26,16 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
         .map(|p| format!("{} · {}", p.name, p.model))
         .unwrap_or_else(|| "未启用提供商（可在设置中配置）".into());
     let mut cancel_wait = false;
+    app.ensure_note_index();
     let active_note_title = app
         .selected_note_id
-        .and_then(|nid| app.snap.notes.iter().find(|n| n.id == nid && !n.is_folder))
+        .and_then(|nid| {
+            app.note_ui_cache
+                .note_by_id
+                .get(&nid)
+                .and_then(|&idx| app.snap.notes.get(idx))
+                .filter(|n| !n.is_folder)
+        })
         .map(|n| n.title.clone());
 
     ui.column().fill().gap(12).children(|ui| {

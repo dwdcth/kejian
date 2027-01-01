@@ -173,8 +173,8 @@ mod tests {
             .unwrap();
         assert_eq!(row2.try_get::<Option<String>>("", "color").unwrap().as_deref(), Some("#E11D48"));
 
-        // 验证 M0005 down -> up 可逆降级与再升级（当前最新为 M0006，需回退 2 步）
-        Migrator::down(&db, Some(2)).await.unwrap();
+        // 验证 M0005 down -> up 可逆降级与再升级（当前最新为 M0007，需回退 3 步）
+        Migrator::down(&db, Some(3)).await.unwrap();
         let cols_down = db
             .query_all(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
@@ -230,7 +230,7 @@ mod tests {
         .await
         .unwrap();
 
-        Migrator::up(&db, None).await.unwrap();
+        Migrator::up(&db, Some(1)).await.unwrap();
 
         let row = db
             .query_one(sea_orm::Statement::from_string(
@@ -277,6 +277,88 @@ mod tests {
         );
         Migrator::up(&db, None).await.unwrap();
     }
+
+    #[tokio::test]
+    async fn m0007_adds_perf_indexes_and_fts5_preserving_notes() {
+        let mut opts = sea_orm::ConnectOptions::new("sqlite::memory:");
+        opts.max_connections(1).sqlx_logging(false);
+        let db = sea_orm::Database::connect(opts).await.unwrap();
+        Migrator::up(&db, Some(6)).await.unwrap();
+
+        let org_id = uuid::Uuid::new_v4();
+        let user_id = uuid::Uuid::new_v4();
+        let note_id = uuid::Uuid::new_v4();
+        db.execute_unprepared(&format!(
+            "INSERT INTO users (id, name, email, password, week_start, timezone, is_placeholder) VALUES ('{user_id}', 'Lin', 'lin@example.com', 'hash', 'monday', 'UTC', 0)"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO organizations (id, user_id, name, personal_team, currency, employees_can_see_billable_rates, employees_can_manage_tasks, prevent_overlapping_time_entries, breaks_enabled, number_format, currency_format, date_format, interval_format, time_format) VALUES ('{org_id}', '{user_id}', 'Org', 1, 'CNY', 1, 1, 0, 0, '1,000.00', 'symbol_first', 'YYYY-MM-DD', 'h:mm', '24h')"
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO notes (id, organization_id, author_id, visibility, title, format, body, body_plain, pinned, archived, tags, auto_extract_tasks, sync_seq, sync_version) VALUES ('{note_id}', '{org_id}', '{user_id}', 'org', '系统架构速通笔记', 'markdown', '草履虫分流配置教程', '草履虫分流配置教程', 0, 0, '[]', 0, 0, 1)"
+        ))
+        .await
+        .unwrap();
+
+        Migrator::up(&db, None).await.unwrap();
+
+        for idx in [
+            "notes_org_active_sort_index",
+            "note_links_org_target_title_index",
+            "note_entity_refs_org_type_deleted_index",
+            "note_revisions_org_note_created_index",
+        ] {
+            let found = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    format!("SELECT name FROM sqlite_master WHERE type = 'index' AND name = '{idx}'"),
+                ))
+                .await
+                .unwrap();
+            assert!(found.is_some(), "missing index {idx}");
+        }
+
+        let hits = db
+            .query_all(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT n.id FROM notes_fts JOIN notes n ON n.rowid = notes_fts.rowid WHERE notes_fts MATCH ?",
+                vec!["\"草履虫分流\"".into()],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+
+        // 更新触发器同步刷新 FTS5
+        db.execute_unprepared(&format!(
+            "UPDATE notes SET title = '分布式存储调优' WHERE id = '{note_id}'"
+        ))
+        .await
+        .unwrap();
+        let updated_hits = db
+            .query_all(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT n.id FROM notes_fts JOIN notes n ON n.rowid = notes_fts.rowid WHERE notes_fts MATCH ?",
+                vec!["\"分布式存储\"".into()],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(updated_hits.len(), 1);
+
+        // down(1) 可逆回滚 M0007
+        Migrator::down(&db, Some(1)).await.unwrap();
+        let fts_after = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'notes_fts'",
+            ))
+            .await
+            .unwrap();
+        assert!(fts_after.is_none(), "M0007 down must drop notes_fts");
+    }
 }
 
 #[async_trait::async_trait]
@@ -289,6 +371,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0004KejianExtensions),
             Box::new(M0005TimeEntryColor),
             Box::new(M0006RecurrenceHabitsGamification),
+            Box::new(M0007NotesPerfIndexesAndFts5),
         ]
     }
 }
@@ -2882,6 +2965,65 @@ impl MigrationTrait for M0006RecurrenceHabitsGamification {
             .await?;
         conn.execute_unprepared("ALTER TABLE tasks DROP COLUMN recurrence_rule")
             .await?;
+        Ok(())
+    }
+}
+
+pub struct M0007NotesPerfIndexesAndFts5;
+
+impl MigrationName for M0007NotesPerfIndexesAndFts5 {
+    fn name(&self) -> &str {
+        "m0007_notes_perf_indexes_and_fts5"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0007NotesPerfIndexesAndFts5 {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        for sql in [
+            "CREATE INDEX IF NOT EXISTS notes_org_active_sort_index ON notes (organization_id, deleted_at, archived, pinned DESC, updated_at DESC)",
+            "CREATE INDEX IF NOT EXISTS note_links_org_target_title_index ON note_links (organization_id, target_title)",
+            "CREATE INDEX IF NOT EXISTS note_entity_refs_org_type_deleted_index ON note_entity_refs (organization_id, entity_type, deleted_at)",
+            "CREATE INDEX IF NOT EXISTS note_revisions_org_note_created_index ON note_revisions (organization_id, note_id, deleted_at, created_at DESC)",
+        ] {
+            conn.execute_unprepared(sql).await?;
+        }
+        if conn.get_database_backend() == sea_orm::DatabaseBackend::Sqlite {
+            for sql in [
+                "CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(title, body_plain, content='notes', content_rowid='rowid', tokenize='trigram')",
+                "CREATE TRIGGER IF NOT EXISTS notes_fts_ai AFTER INSERT ON notes BEGIN INSERT INTO notes_fts(rowid, title, body_plain) VALUES (new.rowid, new.title, new.body_plain); END",
+                "CREATE TRIGGER IF NOT EXISTS notes_fts_ad AFTER DELETE ON notes BEGIN INSERT INTO notes_fts(notes_fts, rowid, title, body_plain) VALUES ('delete', old.rowid, old.title, old.body_plain); END",
+                "CREATE TRIGGER IF NOT EXISTS notes_fts_au AFTER UPDATE OF title, body_plain ON notes BEGIN INSERT INTO notes_fts(notes_fts, rowid, title, body_plain) VALUES ('delete', old.rowid, old.title, old.body_plain); INSERT INTO notes_fts(rowid, title, body_plain) VALUES (new.rowid, new.title, new.body_plain); END",
+                "INSERT INTO notes_fts(notes_fts) VALUES ('rebuild')",
+                "PRAGMA wal_checkpoint(PASSIVE)",
+            ] {
+                conn.execute_unprepared(sql).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        if conn.get_database_backend() == sea_orm::DatabaseBackend::Sqlite {
+            for sql in [
+                "DROP TRIGGER IF EXISTS notes_fts_au",
+                "DROP TRIGGER IF EXISTS notes_fts_ad",
+                "DROP TRIGGER IF EXISTS notes_fts_ai",
+                "DROP TABLE IF EXISTS notes_fts",
+            ] {
+                conn.execute_unprepared(sql).await?;
+            }
+        }
+        for sql in [
+            "DROP INDEX IF EXISTS note_revisions_org_note_created_index",
+            "DROP INDEX IF EXISTS note_entity_refs_org_type_deleted_index",
+            "DROP INDEX IF EXISTS note_links_org_target_title_index",
+            "DROP INDEX IF EXISTS notes_org_active_sort_index",
+        ] {
+            conn.execute_unprepared(sql).await?;
+        }
         Ok(())
     }
 }

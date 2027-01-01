@@ -20,8 +20,8 @@ use kejian_core::dag::NodeRef;
 use kejian_core::db_enums::time_entry_aggregation_type::TimeEntryAggregationType as AggType;
 use kejian_core::db_enums::{Role, WeekdayEnum};
 use kejian_core::entities::{
-    fixed_events, member_leaves, members, note_entity_refs, notes, oauth_access_tokens, projects,
-    reports, resource_calendars, settings, tasks, users,
+    fixed_events, member_leaves, members, note_entity_refs, notes, oauth_access_tokens,
+    organizations, projects, reports, resource_calendars, settings, tasks, users,
 };
 use kejian_core::oauth::Passport;
 use kejian_core::permissions::has_permission;
@@ -254,6 +254,12 @@ pub fn router() -> Router<ServerState> {
                 .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
         .route(
+            "/api/v1/organizations/{org_id}/notes/attachments/{filename}",
+            get(notes_get_named_attachment)
+                .put(notes_put_named_attachment)
+                .layer(axum::extract::DefaultBodyLimit::max(52 * 1024 * 1024)),
+        )
+        .route(
             "/api/v1/organizations/{org_id}/notes/{id}",
             get(notes_get).put(notes_update).delete(notes_delete),
         )
@@ -336,7 +342,10 @@ pub fn router() -> Router<ServerState> {
             post(gamification_plan_apply),
         )
         // Import / Export
-        .route("/api/v1/import", post(import_data))
+        .route(
+            "/api/v1/import",
+            post(import_data).layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
         .route("/api/v1/export/solidtime.zip", get(export_solidtime))
         .route("/api/v1/export/backup.zip", get(export_solidtime))
         .route("/api/v1/export/detailed.csv", get(export_csv))
@@ -528,7 +537,15 @@ async fn storage_get(
         Ok(b) => b,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
-    let (mime, force_download) = safe_storage_mime(&resolved);
+    let (mime, mut force_download) = safe_storage_mime(&resolved);
+    let is_attachment = path
+        .trim_start_matches('/')
+        .split('/')
+        .nth(1)
+        == Some("attachments");
+    if is_attachment {
+        force_download = true;
+    }
     let mut resp = (StatusCode::OK, bytes).into_response();
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
@@ -891,15 +908,70 @@ async fn orgs_create(
     auth: AuthUser,
     Json(body): Json<OrganizationStoreBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    if body.name.trim().is_empty() {
+    let trimmed_name = body.name.trim();
+    if trimmed_name.is_empty() {
         return Err(ApiError::bad_request("organization name required"));
     }
+    let normalized_currency = match body.currency.as_deref().map(str::trim) {
+        Some(c) if !c.is_empty() => {
+            if c.len() != 3 || !c.chars().all(|ch| ch.is_ascii_alphabetic()) {
+                return Err(ApiError::bad_request("currency must be a 3-letter ISO code"));
+            }
+            Some(c.to_ascii_uppercase())
+        }
+        _ => None,
+    };
+
+    if let Some(req_id) = body.id {
+        if req_id.is_nil() {
+            return Err(ApiError::bad_request("organization id cannot be nil"));
+        }
+        if let Some(existing) = organizations::Entity::find_by_id(req_id)
+            .one(&state.db)
+            .await?
+        {
+            if existing.deleted_at.is_some() {
+                return Err(ApiError(kejian_core::KejianError::PolicyDenied(
+                    "organization id already deleted".into(),
+                )));
+            }
+            let is_member = members::Entity::find()
+                .filter(members::Column::OrganizationId.eq(req_id))
+                .filter(members::Column::UserId.eq(auth.user.id))
+                .filter(members::Column::DeletedAt.is_null())
+                .one(&state.db)
+                .await?
+                .is_some();
+            if is_member {
+                return Ok((
+                    StatusCode::OK,
+                    Json(json!({ "data": resources::organization_json(&existing, true) })),
+                ));
+            }
+            return Err(ApiError::forbidden("organization id belongs to another account"));
+        }
+        let org = Repositories { db: &state.db }
+            .create_organization_with_id(
+                req_id,
+                trimmed_name,
+                &auth.user,
+                false,
+                normalized_currency.as_deref(),
+                &LocalizationDefaults::default(),
+            )
+            .await?;
+        return Ok((
+            StatusCode::CREATED,
+            Json(json!({ "data": resources::organization_json(&org, true) })),
+        ));
+    }
+
     let org = Repositories { db: &state.db }
         .create_organization(
-            body.name.trim(),
+            trimmed_name,
             &auth.user,
             false,
-            None,
+            normalized_currency.as_deref(),
             &LocalizationDefaults::default(),
         )
         .await?;
@@ -3286,6 +3358,82 @@ async fn notes_get_named_image(
         .into_response())
 }
 
+async fn notes_put_named_attachment(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path((org_id, filename)): Path<(Uuid, String)>,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    let (url, mime) = kejian_notes::image_store::save_note_attachment_with_name(
+        &state.storage,
+        org_id,
+        &filename,
+        &body,
+    )?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "url": url,
+            "mime": mime,
+            "bytes": body.len(),
+        })),
+    ))
+}
+
+async fn notes_get_named_attachment(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Path((org_id, filename)): Path<(Uuid, String)>,
+) -> ApiResult<Response> {
+    require_org_member(&state.db, auth.user.id, org_id).await?;
+    if !kejian_notes::image_store::is_safe_note_attachment_filename(&filename) {
+        return Err(ApiError::bad_request("invalid attachment filename"));
+    }
+    let rel = format!("{org_id}/attachments/{filename}");
+    let resolved = match resolve_storage_hardened(&state.storage, "local", &rel) {
+        Ok(p) => p,
+        Err(code) => {
+            return Ok((
+                code,
+                Json(json!({ "code": code.as_u16(), "error": "access denied" })),
+            )
+                .into_response());
+        }
+    };
+    let bytes = match tokio::fs::read(&resolved).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "code": 404, "error": "attachment not found" })),
+            )
+                .into_response());
+        }
+        Err(e) => {
+            return Err(ApiError::internal(format!("read note attachment failed: {e}")));
+        }
+    };
+    let ext = filename.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let mime = kejian_notes::image_store::attachment_mime_for_ext(ext);
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 async fn notes_export_md(
     State(state): State<ServerState>,
     auth: AuthUser,
@@ -3455,6 +3603,7 @@ async fn import_data(
         organization_id: org_id,
         actor_user_id: auth.user.id,
         dry_run,
+        storage: Some((*state.storage).clone()),
     };
     let summary = kejian_import::run_import_bytes(&state.db, kind, &payload_bytes, &opts).await?;
     Ok(Json(json!({ "summary": summary })))

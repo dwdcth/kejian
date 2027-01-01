@@ -468,6 +468,10 @@ pub struct InvitationStoreBody {
 #[derive(Clone, Debug, Deserialize)]
 pub struct OrganizationStoreBody {
     pub name: String,
+    #[serde(default)]
+    pub id: Option<Uuid>,
+    #[serde(default)]
+    pub currency: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

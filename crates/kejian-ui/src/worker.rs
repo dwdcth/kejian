@@ -13,8 +13,8 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrde
 use kejian_ai::contracts::{LlmProviderView, UpsertProviderInput};
 use kejian_core::backend::KejianBackend;
 use kejian_core::entities::{
-    ai_messages, ai_providers, ai_sessions, members, note_entity_refs, notes, projects, settings,
-    sync_conflicts, sync_state, task_dependencies, tasks, time_entries, users,
+    ai_messages, ai_providers, ai_sessions, members, note_entity_refs, notes, organizations,
+    projects, settings, sync_conflicts, sync_state, task_dependencies, tasks, time_entries, users,
 };
 use kejian_core::enums::NoteVisibility;
 use kejian_core::short_syntax::{self, ParseContext};
@@ -25,7 +25,6 @@ use kejian_core::{
 };
 use kejian_import::{export_detailed_csv, export_solidtime_zip, run_import_path, ImportOptions};
 use kejian_notes::directives::CoreSyntaxAdapter;
-use kejian_notes::engine::outline;
 use kejian_notes::fs_sync::export_notes_to_dir;
 use kejian_notes::service::{NewNote, NotesService};
 use kejian_sched::{
@@ -81,6 +80,7 @@ pub fn spawn_worker(
     let tx_loop = tx.clone();
     let handle = std::thread::Builder::new()
         .name("kejian-ui-worker".into())
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -110,11 +110,38 @@ struct WorkerState {
     org_id: Option<Id>,
     user_id: Option<Id>,
     member_id: Option<Id>,
+    active_note_id: Option<Id>,
+    cached_note_titles: std::collections::HashMap<Id, (String, Option<Id>)>,
     report_group_by: String,
     last_preview: Option<SchedulePreview>,
     auto_sync: Option<AutoSyncCfg>,
     sync_in_flight: Arc<AtomicBool>,
+    backlinks_seq: Arc<std::sync::atomic::AtomicU64>,
+    backup_handle: Option<tokio::task::JoinHandle<()>>,
     worker_tx: tokio::sync::mpsc::UnboundedSender<WorkerCmd>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReloadScope {
+    Full,
+    NonNotes,
+}
+
+fn note_header_patch_from_model(m: &notes::Model) -> crate::bus::NoteHeaderPatch {
+    crate::bus::NoteHeaderPatch {
+        id: m.id,
+        title: m.title.clone(),
+        parent_note_id: m.parent_note_id,
+        pinned: m.pinned,
+        archived: m.archived,
+        visibility: m.visibility.clone(),
+        tags: serde_json::from_value(m.tags.clone()).unwrap_or_default(),
+        auto_extract_tasks: m.auto_extract_tasks,
+        updated_label: m
+            .updated_at
+            .map(|d| d.format("%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "刚刚".into()),
+    }
 }
 
 struct ResetInFlight(Arc<AtomicBool>);
@@ -125,9 +152,685 @@ impl Drop for ResetInFlight {
     }
 }
 
+async fn cmd_start_timer(
+    st: &mut WorkerState,
+    title: String,
+    project_id: Option<Id>,
+    task_id: Option<Id>,
+    project_name_hint: Option<String>,
+    create_linked_task: bool,
+    bus: &UiBus,
+) -> KejianResult<()> {
+    let (backend, org_id, user_id, member_id) = require_ctx(st)?;
+    let ctx = local_parse_context();
+    let parsed = short_syntax::parse_rich(&title, &ctx);
+    let resolved_proj = Box::pin(resolve_project_for_cmd(
+        backend,
+        org_id,
+        user_id,
+        project_id,
+        project_name_hint
+            .as_deref()
+            .or(parsed.directive.project.as_deref()),
+    ))
+    .await?;
+    let clean = short_syntax::strip_project_and_time_for_entry(&title, &ctx);
+    let desc = if clean.is_empty() {
+        title.trim().to_string()
+    } else {
+        clean
+    };
+    let now_utc = Utc::now();
+    let local_date = now_utc.with_timezone(&chrono::Local).date_naive();
+    let linked_task_id = Box::pin(resolve_or_create_linked_task(
+        backend,
+        org_id,
+        user_id,
+        member_id,
+        task_id,
+        create_linked_task,
+        &desc,
+        resolved_proj,
+        local_date,
+        None,
+        true,
+        ctx.tz,
+    ))
+    .await?;
+    backend
+        .start_timer(
+            org_id,
+            user_id,
+            member_id,
+            resolved_proj,
+            linked_task_id,
+            &desc,
+            now_utc,
+            vec![],
+        )
+        .await?;
+    let msg = if task_id.is_none() && linked_task_id.is_some() {
+        format!("计时已开始：{desc}（已同步待办）")
+    } else {
+        format!("计时已开始：{desc}")
+    };
+    bus.toast(ToastTone::Success, msg);
+    Box::pin(reload_and_send_scoped(st, bus, ReloadScope::NonNotes)).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_create_time_entry(
+    st: &mut WorkerState,
+    title: String,
+    project_id: Option<Id>,
+    task_id: Option<Id>,
+    start: chrono::DateTime<Utc>,
+    end: Option<chrono::DateTime<Utc>>,
+    color_override: Option<u32>,
+    project_name_hint: Option<String>,
+    create_linked_task: bool,
+    bus: &UiBus,
+) -> KejianResult<()> {
+    let (backend, org_id, user_id, member_id) = require_ctx(st)?;
+    let ctx = local_parse_context();
+    let parsed = short_syntax::parse_rich(&title, &ctx);
+    let resolved_proj = Box::pin(resolve_project_for_cmd(
+        backend,
+        org_id,
+        user_id,
+        project_id,
+        project_name_hint
+            .as_deref()
+            .or(parsed.directive.project.as_deref()),
+    ))
+    .await?;
+    let stripped = short_syntax::strip_project_and_time_for_entry(&title, &ctx);
+    let clean_title = if stripped.trim().is_empty() {
+        "时间记录".to_string()
+    } else {
+        stripped
+    };
+    let local_date = start.with_timezone(&chrono::Local).date_naive();
+    let dur_mins = end.map(|e| ((e - start).num_minutes().max(5)) as i32);
+    let linked_task_id = Box::pin(resolve_or_create_linked_task(
+        backend,
+        org_id,
+        user_id,
+        member_id,
+        task_id,
+        create_linked_task,
+        &clean_title,
+        resolved_proj,
+        local_date,
+        dur_mins,
+        end.is_none(),
+        ctx.tz,
+    ))
+    .await?;
+    let color_hex_owned = color_override.map(crate::theme::format_hex_rgb);
+    backend
+        .create_time_entry_with_color(
+            org_id,
+            user_id,
+            member_id,
+            resolved_proj,
+            linked_task_id,
+            &clean_title,
+            true,
+            vec![],
+            start,
+            end,
+            color_hex_owned.as_deref(),
+        )
+        .await?;
+    let mut msg = if end.is_none() {
+        format!("计时已开始：{clean_title}")
+    } else {
+        format!("已记录工时：{clean_title}")
+    };
+    if task_id.is_none() && linked_task_id.is_some() {
+        msg.push_str("（已同步待办）");
+    }
+    if let Some(end_dt) = end
+        && let Ok((dxp, dcoins, _)) = backend
+            .award_focus_for_entry(org_id, user_id, start.naive_utc(), end_dt.naive_utc())
+            .await
+        && (dxp > 0 || dcoins > 0)
+    {
+        msg.push_str(&format!("（+{dxp} 修为 / +{dcoins} 青蚨）"));
+    }
+    bus.toast(ToastTone::Success, msg);
+    Box::pin(reload_and_send_scoped(st, bus, ReloadScope::NonNotes)).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_update_time_entry(
+    st: &mut WorkerState,
+    entry_id: Id,
+    title: Option<String>,
+    project_id: Option<Option<Id>>,
+    task_id: Option<Option<Id>>,
+    start: Option<chrono::DateTime<Utc>>,
+    end: Option<Option<chrono::DateTime<Utc>>>,
+    color_override: Option<Option<u32>>,
+    project_name_hint: Option<String>,
+    create_linked_task: bool,
+    bus: &UiBus,
+) -> KejianResult<()> {
+    use chrono::TimeZone;
+    let (backend, org_id, user_id, member_id) = require_ctx(st)?;
+    let ctx = local_parse_context();
+    let mut proj_patch = project_id;
+    let mut title_patch = title;
+    if let Some(raw_t) = title_patch.take() {
+        let parsed = short_syntax::parse_rich(&raw_t, &ctx);
+        let hint = project_name_hint
+            .as_deref()
+            .or(parsed.directive.project.as_deref());
+        if proj_patch.flatten().is_none() && hint.is_some() {
+            let resolved = Box::pin(resolve_project_for_cmd(
+                backend, org_id, user_id, None, hint,
+            ))
+            .await?;
+            if resolved.is_some() {
+                proj_patch = Some(resolved);
+            }
+        }
+        let stripped = short_syntax::strip_project_and_time_for_entry(&raw_t, &ctx);
+        title_patch = Some(if stripped.trim().is_empty() {
+            raw_t.trim().to_string()
+        } else {
+            stripped
+        });
+    } else if proj_patch.flatten().is_none() && project_name_hint.is_some() {
+        let resolved = Box::pin(resolve_project_for_cmd(
+            backend,
+            org_id,
+            user_id,
+            None,
+            project_name_hint.as_deref(),
+        ))
+        .await?;
+        if resolved.is_some() {
+            proj_patch = Some(resolved);
+        }
+    }
+    let mut task_patch = task_id;
+    if create_linked_task || matches!(task_patch, Some(Some(_))) {
+        let existing = backend
+            .repos()
+            .time_entry_find_in_org(entry_id, org_id)
+            .await?
+            .ok_or_else(|| KejianError::NotFound("time entry".into()))?;
+        if create_linked_task {
+            let eff_title = title_patch.as_deref().unwrap_or(&existing.description);
+            let eff_proj = proj_patch.unwrap_or(existing.project_id);
+            let eff_start = start.unwrap_or_else(|| Utc.from_utc_datetime(&existing.start));
+            let eff_end = match end {
+                Some(v) => v,
+                None => existing.end_.map(|d| Utc.from_utc_datetime(&d)),
+            };
+            let local_date = eff_start.with_timezone(&chrono::Local).date_naive();
+            let dur_mins = eff_end.map(|e| ((e - eff_start).num_minutes().max(5)) as i32);
+            let linked = Box::pin(resolve_or_create_linked_task(
+                backend,
+                org_id,
+                user_id,
+                member_id,
+                None,
+                true,
+                eff_title,
+                eff_proj,
+                local_date,
+                dur_mins,
+                eff_end.is_none(),
+                ctx.tz,
+            ))
+            .await?;
+            task_patch = Some(linked);
+        } else if let Some(Some(tid)) = task_patch
+            && let Some(t) = backend.repos().task_find_in_org(tid, org_id).await?
+        {
+            let eff_proj = proj_patch.unwrap_or(existing.project_id);
+            if eff_proj.is_some() && t.project_id != eff_proj {
+                proj_patch = Some(t.project_id);
+            }
+        }
+    }
+    let hex_owned = color_override.map(|ov| ov.map(crate::theme::format_hex_rgb));
+    let color_patch = hex_owned.as_ref().map(|ov| ov.as_deref());
+    match backend
+        .update_time_entry_with_color(
+            org_id,
+            entry_id,
+            None,
+            proj_patch,
+            task_patch,
+            start,
+            end,
+            None,
+            None,
+            title_patch,
+            None,
+            color_patch,
+        )
+        .await
+    {
+        Ok(updated) => {
+            if let Some(end_n) = updated.end_ {
+                let secs = (end_n - updated.start).num_seconds().max(0);
+                let range = kejian_core::TimeRange {
+                    start: chrono::TimeZone::from_utc_datetime(&Utc, &updated.start),
+                    end: chrono::TimeZone::from_utc_datetime(&Utc, &end_n),
+                };
+                if let Ok(written) = sync_entity_back_to_notes_local(
+                    backend,
+                    org_id,
+                    user_id,
+                    "time_entry",
+                    entry_id,
+                    kejian_core::EntityLineChange::TimeEntryDuration {
+                        range,
+                        seconds: secs,
+                    },
+                    ctx.tz,
+                )
+                .await
+                {
+                    for (nid, next_body) in written {
+                        bus.send(AppMsg::NoteSaved {
+                            note_id: nid,
+                            new_body: next_body,
+                            created_count: 0,
+                            save_token: 0,
+                            silent: true,
+                        });
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            bus.send(AppMsg::Error(e.to_string()));
+            Box::pin(reload_and_send_scoped(st, bus, ReloadScope::NonNotes)).await?;
+            return Ok(());
+        }
+    }
+    bus.toast(ToastTone::Info, "时间记录已更新");
+    Box::pin(reload_and_send_scoped(st, bus, ReloadScope::NonNotes)).await?;
+    Ok(())
+}
+
+async fn cmd_schedule_task(
+    st: &mut WorkerState,
+    task_id: Id,
+    start: chrono::DateTime<Utc>,
+    end: chrono::DateTime<Utc>,
+    pin: bool,
+    bus: &UiBus,
+) -> KejianResult<()> {
+    if end <= start {
+        return Err(KejianError::BadRequest(
+            "排入结束时间必须晚于开始时间".into(),
+        ));
+    }
+    let (backend, org_id, user_id, _) = require_ctx(st)?;
+    let task = backend
+        .repos()
+        .task_find_in_org(task_id, org_id)
+        .await?
+        .ok_or_else(|| KejianError::NotFound("task".into()))?;
+    let next_ver = task.sync_version + 1;
+    let mut am: tasks::ActiveModel = task.into();
+    am = am.reset_all();
+    am.scheduled_start = Set(Some(start));
+    am.scheduled_end = Set(Some(end));
+    am.schedule_pinned = Set(pin);
+    am.updated_at = Set(Some(Utc::now().naive_utc()));
+    am.sync_seq = Set(0);
+    am.sync_version = Set(next_ver);
+    am.last_modified_by = Set(Some(user_id));
+    am.last_device_id = Set(Some(backend.device_id().to_string()));
+    am.update(backend.db()).await?;
+    Box::pin(reload_and_send_scoped(st, bus, ReloadScope::NonNotes)).await?;
+    Ok(())
+}
+
+async fn cmd_unschedule_task(
+    st: &mut WorkerState,
+    task_id: Id,
+    bus: &UiBus,
+) -> KejianResult<()> {
+    let (backend, org_id, user_id, _) = require_ctx(st)?;
+    let task = backend
+        .repos()
+        .task_find_in_org(task_id, org_id)
+        .await?
+        .ok_or_else(|| KejianError::NotFound("task".into()))?;
+    let next_ver = task.sync_version + 1;
+    let mut am: tasks::ActiveModel = task.into();
+    am = am.reset_all();
+    am.scheduled_start = Set(None);
+    am.scheduled_end = Set(None);
+    am.schedule_pinned = Set(false);
+    am.updated_at = Set(Some(Utc::now().naive_utc()));
+    am.sync_seq = Set(0);
+    am.sync_version = Set(next_ver);
+    am.last_modified_by = Set(Some(user_id));
+    am.last_device_id = Set(Some(backend.device_id().to_string()));
+    am.update(backend.db()).await?;
+    bus.toast(ToastTone::Info, "已取消排入时间轴");
+    Box::pin(reload_and_send_scoped(st, bus, ReloadScope::NonNotes)).await?;
+    Ok(())
+}
+
+async fn cmd_promote_time_entry_to_task(
+    st: &mut WorkerState,
+    entry_id: Id,
+    bus: &UiBus,
+) -> KejianResult<()> {
+    use chrono::TimeZone;
+    let (backend, org_id, user_id, member_id) = require_ctx(st)?;
+    let ctx = local_parse_context();
+    let existing = backend
+        .repos()
+        .time_entry_find_in_org(entry_id, org_id)
+        .await?
+        .ok_or_else(|| KejianError::NotFound("time entry".into()))?;
+    if existing.task_id.is_some() {
+        bus.toast(ToastTone::Info, "该时间记录已关联待办");
+        return Ok(());
+    }
+    if is_generic_timer_title(&existing.description) {
+        bus.toast(
+            ToastTone::Warning,
+            "通用标题无法自动转待办，请先编辑记录描述",
+        );
+        return Ok(());
+    }
+    let local_date = Utc
+        .from_utc_datetime(&existing.start)
+        .with_timezone(&chrono::Local)
+        .date_naive();
+    let dur_mins = existing
+        .end_
+        .map(|e| ((e - existing.start).num_minutes().max(5)) as i32);
+    let linked = Box::pin(resolve_or_create_linked_task(
+        backend,
+        org_id,
+        user_id,
+        member_id,
+        None,
+        true,
+        &existing.description,
+        existing.project_id,
+        local_date,
+        dur_mins,
+        existing.end_.is_none(),
+        ctx.tz,
+    ))
+    .await?;
+    if let Some(tid) = linked {
+        backend
+            .update_time_entry_with_color(
+                org_id,
+                entry_id,
+                None,
+                None,
+                Some(Some(tid)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        bus.toast(ToastTone::Success, "已添加到待办清单并关联工时");
+        Box::pin(reload_and_send_scoped(st, bus, ReloadScope::NonNotes)).await?;
+    }
+    Ok(())
+}
+
+/// 同步顶层分发器：把高频/大栈命令直接 Box::pin 独立执行，绕过 handle_cmd 巨大的调试栈帧。
+fn dispatch_cmd<'a>(
+    st: &'a mut WorkerState,
+    cmd: WorkerCmd,
+    bus: &'a UiBus,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = KejianResult<()>> + Send + 'a>> {
+    match cmd {
+        WorkerCmd::StartTimer {
+            title,
+            project_id,
+            task_id,
+            project_name_hint,
+            create_linked_task,
+        } => Box::pin(cmd_start_timer(
+            st,
+            title,
+            project_id,
+            task_id,
+            project_name_hint,
+            create_linked_task,
+            bus,
+        )),
+        WorkerCmd::CreateTimeEntry {
+            title,
+            project_id,
+            task_id,
+            start,
+            end,
+            color_override,
+            project_name_hint,
+            create_linked_task,
+        } => Box::pin(cmd_create_time_entry(
+            st,
+            title,
+            project_id,
+            task_id,
+            start,
+            end,
+            color_override,
+            project_name_hint,
+            create_linked_task,
+            bus,
+        )),
+        WorkerCmd::UpdateTimeEntry {
+            entry_id,
+            title,
+            project_id,
+            task_id,
+            start,
+            end,
+            color_override,
+            project_name_hint,
+            create_linked_task,
+        } => Box::pin(cmd_update_time_entry(
+            st,
+            entry_id,
+            title,
+            project_id,
+            task_id,
+            start,
+            end,
+            color_override,
+            project_name_hint,
+            create_linked_task,
+            bus,
+        )),
+        WorkerCmd::ScheduleTask {
+            task_id,
+            start,
+            end,
+            pin,
+        } => Box::pin(cmd_schedule_task(st, task_id, start, end, pin, bus)),
+        WorkerCmd::UnscheduleTask { task_id } => Box::pin(cmd_unschedule_task(st, task_id, bus)),
+        WorkerCmd::PromoteTimeEntryToTask { entry_id } => {
+            Box::pin(cmd_promote_time_entry_to_task(st, entry_id, bus))
+        }
+        WorkerCmd::QuickCapture(raw) => Box::pin(handle_quick_capture_cmd(st, raw, bus)),
+        WorkerCmd::CreateTaskQuick(input) => Box::pin(handle_create_task_quick_cmd(st, input, bus)),
+        other => Box::pin(handle_cmd(st, other, bus)),
+    }
+}
+
 fn local_parse_context() -> ParseContext {
     let local_now = chrono::Local::now();
     ParseContext::new(local_now.date_naive(), Utc::now(), *local_now.offset())
+}
+
+fn is_generic_timer_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || matches!(trimmed, "专注计时" | "时间记录" | "快速记录工时")
+}
+
+fn local_day_end_utc(
+    date: chrono::NaiveDate,
+    tz: chrono::FixedOffset,
+) -> Option<chrono::DateTime<Utc>> {
+    date.and_hms_opt(23, 59, 0)
+        .map(|dt| chrono::TimeZone::from_utc_datetime(&Utc, &(dt - tz)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_or_create_linked_task(
+    backend: &KejianBackend,
+    org_id: Id,
+    user_id: Id,
+    member_id: Id,
+    explicit_task_id: Option<Id>,
+    create_if_missing: bool,
+    title: &str,
+    project_id: Option<Id>,
+    local_date: chrono::NaiveDate,
+    duration_mins: Option<i32>,
+    is_running: bool,
+    tz: chrono::FixedOffset,
+) -> KejianResult<Option<Id>> {
+    use chrono::TimeZone;
+    let now = Utc::now().naive_utc();
+    if let Some(tid) = explicit_task_id {
+        if let Some(task) = backend.repos().task_find_in_org(tid, org_id).await? {
+            if is_running && task.status_enum() == TaskStatus::Todo {
+                let next_ver = task.sync_version + 1;
+                let mut am: tasks::ActiveModel = task.into();
+                am = am.reset_all();
+                am.set_status(TaskStatus::Doing);
+                am.updated_at = Set(Some(now));
+                am.sync_seq = Set(0);
+                am.sync_version = Set(next_ver);
+                am.last_modified_by = Set(Some(user_id));
+                am.last_device_id = Set(Some(backend.device_id().to_string()));
+                am.update(backend.db()).await?;
+            }
+            return Ok(Some(tid));
+        }
+        return Err(KejianError::NotFound("关联待办任务不存在".into()));
+    }
+    if !create_if_missing || is_generic_timer_title(title) {
+        return Ok(None);
+    }
+    let trimmed = title.trim();
+    let existing_tasks = tasks::Entity::find()
+        .filter(tasks::Column::OrganizationId.eq(org_id))
+        .filter(tasks::Column::DeletedAt.is_null())
+        .all(backend.db())
+        .await?;
+    if let Some(matched) = existing_tasks.into_iter().find(|t| {
+        !matches!(t.status_enum(), TaskStatus::Done | TaskStatus::Dropped)
+            && t.name.trim().eq_ignore_ascii_case(trimmed)
+            && (project_id.is_none() || t.project_id == project_id)
+    }) {
+        let tid = matched.id;
+        let need_doing = is_running && matched.status_enum() == TaskStatus::Todo;
+        let need_due = matched.due_at.is_none() && matched.scheduled_start.is_none();
+        if need_doing || need_due {
+            let next_ver = matched.sync_version + 1;
+            let mut am: tasks::ActiveModel = matched.into();
+            am = am.reset_all();
+            if need_doing {
+                am.set_status(TaskStatus::Doing);
+            }
+            if need_due {
+                am.due_at = Set(local_day_end_utc(local_date, tz));
+            }
+            am.updated_at = Set(Some(now));
+            am.sync_seq = Set(0);
+            am.sync_version = Set(next_ver);
+            am.last_modified_by = Set(Some(user_id));
+            am.last_device_id = Set(Some(backend.device_id().to_string()));
+            am.update(backend.db()).await?;
+        }
+        return Ok(Some(tid));
+    }
+
+    let est = duration_mins.map(|m| m.clamp(5, 1440));
+    let status = if is_running {
+        TaskStatus::Doing
+    } else {
+        TaskStatus::Todo
+    };
+    let mut active = tasks::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set(trimmed.to_string()),
+        project_id: Set(project_id),
+        organization_id: Set(org_id),
+        estimated_time: Set(est.map(|m| i64::from(m) * 60)),
+        estimate_minutes: Set(est),
+        spent_time: Set(0),
+        priority: Set(500),
+        assignee_id: Set(Some(member_id)),
+        parent_id: Set(None),
+        due_at: Set(local_day_end_utc(local_date, tz).or_else(|| {
+            local_date
+                .and_hms_opt(23, 59, 0)
+                .map(|dt| Utc.from_utc_datetime(&dt))
+        })),
+        scheduled_start: Set(None),
+        scheduled_end: Set(None),
+        recurrence_rule: Set(None),
+        difficulty: Set("normal".into()),
+        status: Set(status.as_str().to_string()),
+        created_at: Set(Some(now)),
+        updated_at: Set(Some(now)),
+        last_modified_by: Set(Some(user_id)),
+        last_device_id: Set(Some(backend.device_id().to_string())),
+        ..Default::default()
+    };
+    active.set_status(status);
+    let created = backend.repos().task_insert(active).await?;
+    Ok(Some(created.id))
+}
+
+struct CatchUnwindFuture<F: ?Sized>(std::pin::Pin<Box<F>>);
+
+impl<F: std::future::Future + ?Sized> std::future::Future for CatchUnwindFuture<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let fut = self.0.as_mut();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.poll(cx))) {
+            Ok(std::task::Poll::Ready(val)) => std::task::Poll::Ready(Ok(val)),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(payload) => std::task::Poll::Ready(Err(payload)),
+        }
+    }
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic 异常".to_string()
+    }
 }
 
 async fn worker_loop(
@@ -140,10 +843,14 @@ async fn worker_loop(
         org_id: None,
         user_id: None,
         member_id: None,
+        active_note_id: None,
+        cached_note_titles: std::collections::HashMap::new(),
         report_group_by: "project".into(),
         last_preview: None,
         auto_sync: None,
         sync_in_flight: Arc::new(AtomicBool::new(false)),
+        backlinks_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        backup_handle: None,
         worker_tx,
     };
 
@@ -156,8 +863,16 @@ async fn worker_loop(
             maybe_cmd = rx.recv() => match maybe_cmd {
                 Some(WorkerCmd::Shutdown) | None => break,
                 Some(cmd) => {
-                    if let Err(e) = handle_cmd(&mut state, cmd, &bus).await {
-                        bus.send(AppMsg::Error(e.to_string()));
+                    match CatchUnwindFuture(dispatch_cmd(&mut state, cmd, &bus)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => bus.send(AppMsg::Error(e.to_string())),
+                        Err(payload) => {
+                            let msg = panic_payload_message(payload);
+                            tracing::error!("kejian-ui worker panicked: {msg}");
+                            bus.send(AppMsg::Error(format!(
+                                "后台任务发生异常（已自动恢复）：{msg}"
+                            )));
+                        }
                     }
                 }
             },
@@ -182,6 +897,20 @@ async fn worker_loop(
                 }
             }
         }
+    }
+
+    if let Some(h) = state.backup_handle.take() {
+        let _ = h.await;
+    }
+    if let Some(ref backend) = state.backend
+        && sea_orm::ConnectionTrait::get_database_backend(backend.db())
+            == sea_orm::DatabaseBackend::Sqlite
+    {
+        let _ = sea_orm::ConnectionTrait::execute_unprepared(
+            backend.db(),
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+        )
+        .await;
     }
 }
 
@@ -230,10 +959,15 @@ pub fn backup_sqlite_files(db_path: &std::path::Path) -> Result<Option<PathBuf>,
 }
 
 fn clear_worker_conn(st: &mut WorkerState) {
+    if let Some(h) = st.backup_handle.take() {
+        h.abort();
+    }
     st.backend = None;
     st.org_id = None;
     st.user_id = None;
     st.member_id = None;
+    st.active_note_id = None;
+    st.cached_note_titles.clear();
     st.last_preview = None;
 }
 
@@ -268,22 +1002,30 @@ async fn connect_and_load(
             Some(sys_cur),
         )
         .await?;
-    if let Some(db_path) = kejian_core::backend::sqlite_path_from_url(&database_url)
-        && let Err(e) = backend.backup_daily_sqlite(&db_path, 14).await
-    {
-        tracing::warn!(error = %e, "daily sqlite backup failed");
-    }
     let mut chosen: Option<(Id, Id, Id)> = None;
     if let Some(oid) = active_org_id {
-        // 优先恢复已配对远端组织的成员身份（重启后保持同步绑定）
+        // 优先恢复已配对远端组织的远端 owner 成员身份（重启后保持同步绑定）
         let org_members = members::Entity::find()
             .filter(members::Column::OrganizationId.eq(oid))
             .filter(members::Column::DeletedAt.is_null())
             .all(backend.db())
             .await?;
-        if let Some(m) = org_members
-            .iter()
-            .find(|m| m.user_id == user.id)
+        let bound_owner_id = if sync_state::Entity::find_by_id(oid)
+            .one(backend.db())
+            .await?
+            .and_then(|s| s.remote_url)
+            .is_some_and(|u| !u.trim().is_empty())
+        {
+            organizations::Entity::find_by_id(oid)
+                .one(backend.db())
+                .await?
+                .map(|o| o.user_id)
+        } else {
+            None
+        };
+        if let Some(m) = bound_owner_id
+            .and_then(|owner_id| org_members.iter().find(|m| m.user_id == owner_id))
+            .or_else(|| org_members.iter().find(|m| m.user_id == user.id))
             .or_else(|| org_members.first())
         {
             chosen = Some((m.user_id, oid, m.id));
@@ -305,9 +1047,23 @@ async fn connect_and_load(
     st.user_id = Some(uid);
     st.member_id = Some(member_id);
     st.backend = Some(backend);
-    // 启动时后台预热 usvg 与 charts-rs 系统字体库，消除首帧 UI 线程卡顿
-    tokio::task::spawn_blocking(kejian_notes::svg_raster::warm_up_fonts);
-    reload_and_send(st, bus).await
+    // 启动时后台预热 usvg、charts-rs 系统字体库与 two_face 语法库，消除首帧 UI 线程卡顿
+    tokio::task::spawn_blocking(|| {
+        kejian_notes::svg_raster::warm_up_fonts();
+        kejian_notes::code_highlight::warm_up_syntax();
+    });
+    reload_and_send(st, bus).await?;
+    if let Some(db_path) = kejian_core::backend::sqlite_path_from_url(&database_url)
+        && let Some(ref backend) = st.backend
+    {
+        let db = backend.db().clone();
+        st.backup_handle = Some(tokio::spawn(async move {
+            if let Err(e) = kejian_core::backend::backup_daily_sqlite(&db, &db_path, 14).await {
+                tracing::warn!(error = %e, "daily sqlite backup failed");
+            }
+        }));
+    }
+    Ok(())
 }
 
 async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> KejianResult<()> {
@@ -352,26 +1108,43 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 .filter(members::Column::DeletedAt.is_null())
                 .all(backend.db())
                 .await?;
-            let picked = st
-                .user_id
-                .and_then(|uid| org_members.iter().find(|m| m.user_id == uid))
+            let bound_owner_id = if sync_state::Entity::find_by_id(org_id)
+                .one(backend.db())
+                .await?
+                .and_then(|s| s.remote_url)
+                .is_some_and(|u| !u.trim().is_empty())
+            {
+                organizations::Entity::find_by_id(org_id)
+                    .one(backend.db())
+                    .await?
+                    .map(|o| o.user_id)
+            } else {
+                None
+            };
+            let picked = bound_owner_id
+                .and_then(|owner_id| org_members.iter().find(|m| m.user_id == owner_id))
+                .or_else(|| st.user_id.and_then(|uid| org_members.iter().find(|m| m.user_id == uid)))
                 .or_else(|| org_members.first());
             if let Some(m) = picked {
                 st.org_id = Some(org_id);
                 st.user_id = Some(m.user_id);
                 st.member_id = Some(m.id);
+                st.active_note_id = None;
+                st.cached_note_titles.clear();
                 st.last_preview = None;
                 reload_and_send(st, bus).await?;
             } else {
                 return Err(KejianError::NotFound("目标团队不存在或无有效成员".into()));
             }
         }
-        WorkerCmd::QuickCapture(raw) => {
-            Box::pin(handle_quick_capture_cmd(st, raw, bus)).await?;
-        }
-        WorkerCmd::CreateTaskQuick(input) => {
-            Box::pin(handle_create_task_quick_cmd(st, input, bus)).await?;
-        }
+        WorkerCmd::StartTimer { .. }
+        | WorkerCmd::CreateTimeEntry { .. }
+        | WorkerCmd::UpdateTimeEntry { .. }
+        | WorkerCmd::ScheduleTask { .. }
+        | WorkerCmd::UnscheduleTask { .. }
+        | WorkerCmd::PromoteTimeEntryToTask { .. }
+        | WorkerCmd::QuickCapture(_)
+        | WorkerCmd::CreateTaskQuick(_) => {}
         WorkerCmd::CreateProject { name } => {
             let (backend, org_id, user_id, _) = require_ctx(st)?;
             let (proj, created) = backend
@@ -385,45 +1158,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                     format!("已匹配项目：{}", proj.name)
                 },
             );
-            reload_and_send(st, bus).await?;
-        }
-        WorkerCmd::StartTimer {
-            title,
-            project_id,
-            task_id,
-            project_name_hint,
-        } => {
-            let (backend, org_id, user_id, member_id) = require_ctx(st)?;
-            let ctx = local_parse_context();
-            let parsed = short_syntax::parse_rich(&title, &ctx);
-            let resolved_proj = Box::pin(resolve_project_for_cmd(
-                backend,
-                org_id,
-                user_id,
-                project_id,
-                project_name_hint.as_deref().or(parsed.directive.project.as_deref()),
-            ))
-            .await?;
-            let clean = short_syntax::strip_project_and_time_for_entry(&title, &ctx);
-            let desc = if clean.is_empty() {
-                title.trim().to_string()
-            } else {
-                clean
-            };
-            backend
-                .start_timer(
-                    org_id,
-                    user_id,
-                    member_id,
-                    resolved_proj,
-                    task_id,
-                    &desc,
-                    Utc::now(),
-                    vec![],
-                )
-                .await?;
-            bus.toast(ToastTone::Success, format!("计时已开始：{desc}"));
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::StartDirectiveTimer {
             note_id,
@@ -465,7 +1200,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                     format!("计时已开始：{title}")
                 },
             );
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::StopTimer(entry_id) => {
             let (backend, org_id, user_id, _) = require_ctx(st)?;
@@ -478,7 +1213,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                     start: chrono::TimeZone::from_utc_datetime(&Utc, &stopped.start),
                     end: chrono::TimeZone::from_utc_datetime(&Utc, &end_n),
                 };
-                let _ = sync_entity_back_to_notes_local(
+                if let Ok(written) = sync_entity_back_to_notes_local(
                     backend,
                     org_id,
                     user_id,
@@ -487,7 +1222,18 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                     kejian_core::EntityLineChange::TimeEntryDuration { range, seconds: secs },
                     ctx.tz,
                 )
-                .await;
+                .await
+                {
+                    for (nid, next_body) in written {
+                        bus.send(AppMsg::NoteSaved {
+                            note_id: nid,
+                            new_body: next_body,
+                            created_count: 0,
+                            save_token: 0,
+                            silent: true,
+                        });
+                    }
+                }
                 if let Ok((dxp, dcoins, lv_up)) = backend
                     .award_focus_for_entry(org_id, user_id, stopped.start, end_n)
                     .await
@@ -500,7 +1246,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 }
             }
             bus.toast(ToastTone::Info, msg);
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::StopAllTimers => {
             let (backend, org_id, user_id, member_id) = require_ctx(st)?;
@@ -521,7 +1267,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                         start: chrono::TimeZone::from_utc_datetime(&Utc, &stopped.start),
                         end: chrono::TimeZone::from_utc_datetime(&Utc, &end_n),
                     };
-                    let _ = sync_entity_back_to_notes_local(
+                    if let Ok(written) = sync_entity_back_to_notes_local(
                         backend,
                         org_id,
                         user_id,
@@ -530,7 +1276,18 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                         kejian_core::EntityLineChange::TimeEntryDuration { range, seconds: secs },
                         ctx.tz,
                     )
-                    .await;
+                    .await
+                    {
+                        for (nid, next_body) in written {
+                            bus.send(AppMsg::NoteSaved {
+                                note_id: nid,
+                                new_body: next_body,
+                                created_count: 0,
+                                save_token: 0,
+                                silent: true,
+                            });
+                        }
+                    }
                     if let Ok((dxp, dcoins, _)) = backend
                         .award_focus_for_entry(org_id, user_id, stopped.start, end_n)
                         .await
@@ -548,170 +1305,13 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
             } else {
                 bus.toast(ToastTone::Info, format!("已停止 {count} 个运行中计时器"));
             }
-            reload_and_send(st, bus).await?;
-        }
-        WorkerCmd::CreateTimeEntry {
-            title,
-            project_id,
-            task_id,
-            start,
-            end,
-            color_override,
-            project_name_hint,
-        } => {
-            let (backend, org_id, user_id, member_id) = require_ctx(st)?;
-            let ctx = local_parse_context();
-            let parsed = short_syntax::parse_rich(&title, &ctx);
-            let resolved_proj = Box::pin(resolve_project_for_cmd(
-                backend,
-                org_id,
-                user_id,
-                project_id,
-                project_name_hint
-                    .as_deref()
-                    .or(parsed.directive.project.as_deref()),
-            ))
-            .await?;
-            let stripped = short_syntax::strip_project_and_time_for_entry(&title, &ctx);
-            let clean_title = if stripped.trim().is_empty() {
-                "时间记录".to_string()
-            } else {
-                stripped
-            };
-            let color_hex_owned = color_override.map(crate::theme::format_hex_rgb);
-            backend
-                .create_time_entry_with_color(
-                    org_id,
-                    user_id,
-                    member_id,
-                    resolved_proj,
-                    task_id,
-                    &clean_title,
-                    true,
-                    vec![],
-                    start,
-                    end,
-                    color_hex_owned.as_deref(),
-                )
-                .await?;
-            let mut msg = if end.is_none() {
-                format!("计时已开始：{clean_title}")
-            } else {
-                format!("已记录工时：{clean_title}")
-            };
-            if let Some(end_dt) = end
-                && let Ok((dxp, dcoins, _)) = backend
-                    .award_focus_for_entry(org_id, user_id, start.naive_utc(), end_dt.naive_utc())
-                    .await
-                && (dxp > 0 || dcoins > 0)
-            {
-                msg.push_str(&format!("（+{dxp} 修为 / +{dcoins} 青蚨）"));
-            }
-            bus.toast(ToastTone::Success, msg);
-            reload_and_send(st, bus).await?;
-        }
-        WorkerCmd::UpdateTimeEntry {
-            entry_id,
-            title,
-            project_id,
-            start,
-            end,
-            color_override,
-            project_name_hint,
-        } => {
-            let (backend, org_id, user_id, _) = require_ctx(st)?;
-            let mut proj_patch = project_id;
-            let mut title_patch = title;
-            if let Some(raw_t) = title_patch.take() {
-                let ctx = local_parse_context();
-                let parsed = short_syntax::parse_rich(&raw_t, &ctx);
-                let hint = project_name_hint
-                    .as_deref()
-                    .or(parsed.directive.project.as_deref());
-                if proj_patch.flatten().is_none() && hint.is_some() {
-                    let resolved = Box::pin(resolve_project_for_cmd(
-                        backend, org_id, user_id, None, hint,
-                    ))
-                    .await?;
-                    if resolved.is_some() {
-                        proj_patch = Some(resolved);
-                    }
-                }
-                let stripped = short_syntax::strip_project_and_time_for_entry(&raw_t, &ctx);
-                title_patch = Some(if stripped.trim().is_empty() {
-                    raw_t.trim().to_string()
-                } else {
-                    stripped
-                });
-            } else if proj_patch.flatten().is_none() && project_name_hint.is_some() {
-                let resolved = Box::pin(resolve_project_for_cmd(
-                    backend,
-                    org_id,
-                    user_id,
-                    None,
-                    project_name_hint.as_deref(),
-                ))
-                .await?;
-                if resolved.is_some() {
-                    proj_patch = Some(resolved);
-                }
-            }
-            let hex_owned = color_override.map(|ov| ov.map(crate::theme::format_hex_rgb));
-            let color_patch = hex_owned.as_ref().map(|ov| ov.as_deref());
-            match backend
-                .update_time_entry_with_color(
-                    org_id,
-                    entry_id,
-                    None,
-                    proj_patch,
-                    None,
-                    start,
-                    end,
-                    None,
-                    None,
-                    title_patch,
-                    None,
-                    color_patch,
-                )
-                .await
-            {
-                Ok(updated) => {
-                    if let Some(end_n) = updated.end_ {
-                        let ctx = local_parse_context();
-                        let secs = (end_n - updated.start).num_seconds().max(0);
-                        let range = kejian_core::TimeRange {
-                            start: chrono::TimeZone::from_utc_datetime(&Utc, &updated.start),
-                            end: chrono::TimeZone::from_utc_datetime(&Utc, &end_n),
-                        };
-                        let _ = sync_entity_back_to_notes_local(
-                            backend,
-                            org_id,
-                            user_id,
-                            "time_entry",
-                            entry_id,
-                            kejian_core::EntityLineChange::TimeEntryDuration {
-                                range,
-                                seconds: secs,
-                            },
-                            ctx.tz,
-                        )
-                        .await;
-                    }
-                }
-                Err(e) => {
-                    bus.send(AppMsg::Error(e.to_string()));
-                    reload_and_send(st, bus).await?;
-                    return Ok(());
-                }
-            }
-            bus.toast(ToastTone::Info, "时间记录已更新");
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::DeleteTimeEntry(entry_id) => {
             let (backend, org_id, _, _) = require_ctx(st)?;
             backend.delete_time_entry(org_id, entry_id).await?;
             bus.toast(ToastTone::Info, "已删除时间记录");
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::SplitTimeEntry { entry_id, split_at } => {
             let (backend, org_id, user_id, member_id) = require_ctx(st)?;
@@ -760,18 +1360,18 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 )
                 .await?;
             bus.toast(ToastTone::Success, "已拆分为两段连续时间记录");
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::SaveTimelineColorPrefs(prefs) => {
             let (backend, org_id, user_id, _) = require_ctx(st)?;
             let prefs = prefs.normalized();
             if let Err(e) = save_timeline_color_prefs(backend, org_id, user_id, &prefs).await {
                 bus.send(AppMsg::Error(e.to_string()));
-                reload_and_send(st, bus).await?;
+                reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
                 return Ok(());
             }
             bus.toast(ToastTone::Success, "时间块配色已保存");
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::ClearAllTimeEntryColors => {
             let (backend, org_id, _, _) = require_ctx(st)?;
@@ -786,7 +1386,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                     bus.send(AppMsg::Error(e.to_string()));
                 }
             }
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::UpdateProjectColor {
             project_id,
@@ -822,7 +1422,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
             } else {
                 bus.toast(ToastTone::Success, "项目配色已更新");
             }
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::CreateTask {
             title,
@@ -844,7 +1444,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 )
                 .await?;
             bus.toast(ToastTone::Success, format!("已添加任务：{title}"));
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::CreateTaskExtended { .. }
         | WorkerCmd::UpdateTaskMeta { .. }
@@ -864,7 +1464,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 .complete_task_with_gamification(org_id, user_id, task_id, status)
                 .await?;
             let ctx = local_parse_context();
-            let _ = sync_entity_back_to_notes_local(
+            if let Ok(written) = sync_entity_back_to_notes_local(
                 backend,
                 org_id,
                 user_id,
@@ -875,7 +1475,18 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 },
                 ctx.tz,
             )
-            .await;
+            .await
+            {
+                for (nid, next_body) in written {
+                    bus.send(AppMsg::NoteSaved {
+                        note_id: nid,
+                        new_body: next_body,
+                        created_count: 0,
+                        save_token: 0,
+                        silent: true,
+                    });
+                }
+            }
             let mut msg = format!("任务状态已更新为 {}", status.as_str());
             if outcome.delta_xp > 0 || outcome.delta_coins > 0 {
                 msg.push_str(&format!(
@@ -893,7 +1504,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 msg.push_str(&format!(" · 晋升 {lv} 级·{}！", rk.title));
             }
             bus.toast(ToastTone::Success, msg);
-            Box::pin(reload_and_send(st, bus)).await?;
+            Box::pin(reload_and_send_scoped(st, bus, ReloadScope::NonNotes)).await?;
         }
         WorkerCmd::CreateNote {
             title,
@@ -929,6 +1540,9 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                     device_id: Some(backend.device_id().to_string()),
                 })
                 .await?;
+            if !is_folder {
+                st.active_note_id = Some(created.id);
+            }
             bus.send(AppMsg::NoteCreated {
                 note_id: created.id,
                 is_folder,
@@ -969,6 +1583,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                     device_id: Some(backend.device_id().to_string()),
                 })
                 .await?;
+            st.active_note_id = Some(created.id);
             bus.send(AppMsg::NoteCreated {
                 note_id: created.id,
                 is_folder: false,
@@ -1003,6 +1618,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                     device_id: Some(backend.device_id().to_string()),
                 })
                 .await?;
+            st.active_note_id = Some(created.id);
             bus.send(AppMsg::NoteCreated {
                 note_id: created.id,
                 is_folder: false,
@@ -1012,16 +1628,89 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
         }
         WorkerCmd::SetReportGroupBy(key) => {
             st.report_group_by = key;
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
+        }
+        WorkerCmd::LoadNoteDetail { note_id } => {
+            let (backend, org_id, user_id, _) = require_ctx(st)?;
+            let db_note = backend.db().clone();
+            let svc = NotesService::new(db_note.clone());
+            let note = svc.get_note(org_id, note_id).await?;
+            if note.format == "folder" {
+                return Ok(());
+            }
+            st.active_note_id = Some(note_id);
+            let revs: Vec<NoteRevisionVm> = svc
+                .list_revisions_for_active_note(note_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| NoteRevisionVm {
+                    id: r.id,
+                    summary: r.summary.unwrap_or_else(|| "历史版本".into()),
+                    created_label: r
+                        .created_at
+                        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_default(),
+                    body: r.body,
+                })
+                .collect();
+            let fmt = note.format_enum();
+            let note_title = note.title.clone();
+            // 两段式极速开文：先立即回传正文与修订，再独立 task 补发反链（不阻塞 worker_loop）
+            bus.send(AppMsg::NoteDetailLoaded {
+                note_id,
+                title: note.title,
+                body: note.body,
+                format: fmt,
+                revisions: revs,
+                backlinks: Vec::new(),
+                mentions: Vec::new(),
+            });
+            let seq = st.backlinks_seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            let db_bl = db_note;
+            let bus_bl = bus.clone();
+            let seq_guard = Arc::clone(&st.backlinks_seq);
+            tokio::spawn(async move {
+                if seq_guard.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                let svc = NotesService::new(db_bl);
+                let (backlinks, mentions) = svc
+                    .note_backlinks_and_mentions(org_id, user_id, note_id, &note_title, 20)
+                    .await
+                    .unwrap_or_default();
+                if seq_guard.load(Ordering::SeqCst) == seq {
+                    bus_bl.send(AppMsg::NoteBacklinksLoaded {
+                        note_id,
+                        backlinks,
+                        mentions,
+                    });
+                }
+            });
+        }
+        WorkerCmd::SearchNoteBodies { query, seq } => {
+            let (backend, org_id, user_id, _) = require_ctx(st)?;
+            let svc = NotesService::new(backend.db().clone());
+            let ids = svc
+                .search_note_ids_by_body(org_id, user_id, &query, 200)
+                .await
+                .unwrap_or_default();
+            bus.send(AppMsg::NoteSearchHits { seq, query, ids });
         }
         WorkerCmd::RenameNote { note_id, title } => {
             let (backend, org_id, _, _) = require_ctx(st)?;
             let svc = NotesService::new(backend.db().clone());
-            let _ = svc
+            let updated = svc
                 .update_meta(org_id, note_id, Some(title.clone()), None, None, None, None)
                 .await?;
+            if updated.format != "folder" {
+                st.cached_note_titles
+                    .insert(updated.id, (updated.title.clone(), updated.task_id));
+            }
+            bus.send(AppMsg::NoteHeaderPatched(Box::new(
+                note_header_patch_from_model(&updated),
+            )));
             bus.toast(ToastTone::Success, format!("已重命名为：{title}"));
-            reload_and_send(st, bus).await?;
         }
         WorkerCmd::DuplicateNote { note_id } => {
             let (backend, org_id, user_id, _) = require_ctx(st)?;
@@ -1068,9 +1757,11 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
         } => {
             let (backend, org_id, _, _) = require_ctx(st)?;
             let svc = NotesService::new(backend.db().clone());
-            let _ = svc.move_note(org_id, note_id, parent_note_id).await?;
+            let updated = svc.move_note(org_id, note_id, parent_note_id).await?;
+            bus.send(AppMsg::NoteHeaderPatched(Box::new(
+                note_header_patch_from_model(&updated),
+            )));
             bus.toast(ToastTone::Success, "已移动位置");
-            reload_and_send(st, bus).await?;
         }
         WorkerCmd::DeleteNote { note_id } => {
             let (backend, org_id, _, _) = require_ctx(st)?;
@@ -1082,11 +1773,12 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
         WorkerCmd::OpenOrCreateDailyNote { date_str } => {
             let (backend, org_id, user_id, _) = require_ctx(st)?;
             let svc = NotesService::new(backend.db().clone());
-            let all = svc.list_notes(org_id, user_id, false).await?;
+            let all = svc.list_note_headers(org_id, user_id, false).await?;
             if let Some(existing) = all
                 .iter()
                 .find(|n| n.format != "folder" && n.title == date_str)
             {
+                st.active_note_id = Some(existing.id);
                 bus.send(AppMsg::NoteCreated {
                     note_id: existing.id,
                     is_folder: false,
@@ -1157,12 +1849,12 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 return Ok(());
             }
             let svc = NotesService::new(backend.db().clone());
-            let all = svc.list_notes(org_id, user_id, false).await?;
+            let all = svc.list_note_headers(org_id, user_id, false).await?;
             let target = if let Some(existing) = all
                 .iter()
                 .find(|n| n.format != "folder" && n.title == date_str)
             {
-                existing.clone()
+                svc.get_note(org_id, existing.id).await?
             } else {
                 let folder_id = if let Some(f) = all
                     .iter()
@@ -1258,21 +1950,26 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
         } => {
             let (backend, org_id, _, _) = require_ctx(st)?;
             let svc = NotesService::new(backend.db().clone());
-            let _ = svc
+            let mut updated = svc
                 .update_meta(org_id, note_id, None, pinned, None, None, tags)
                 .await?;
             if let Some(vis) = visibility {
-                let model = svc.get_note(org_id, note_id).await?;
-                let next_ver = model.sync_version + 1;
-                let mut am: notes::ActiveModel = model.into();
+                let next_ver = updated.sync_version + 1;
+                let mut am: notes::ActiveModel = updated.into();
                 am.visibility = Set(vis);
                 am.updated_at = Set(Some(Utc::now().naive_utc()));
                 am.sync_seq = Set(0);
                 am.sync_version = Set(next_ver);
-                am.update(backend.db()).await?;
+                updated = am.update(backend.db()).await?;
             }
+            if updated.format != "folder" {
+                st.cached_note_titles
+                    .insert(updated.id, (updated.title.clone(), updated.task_id));
+            }
+            bus.send(AppMsg::NoteHeaderPatched(Box::new(
+                note_header_patch_from_model(&updated),
+            )));
             bus.toast(ToastTone::Success, "文档属性已更新");
-            reload_and_send(st, bus).await?;
         }
         WorkerCmd::RestoreNoteRevision {
             note_id,
@@ -1283,6 +1980,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
             let updated = svc
                 .restore_revision(org_id, note_id, revision_id, user_id)
                 .await?;
+            st.active_note_id = Some(note_id);
             bus.send(AppMsg::NoteSaved {
                 note_id,
                 new_body: updated.body,
@@ -1341,7 +2039,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
             save_token,
             silent,
         } => {
-            let save_res: KejianResult<(String, usize)> = async {
+            let save_res: KejianResult<(String, usize, bool)> = async {
                 let (backend, org_id, user_id, member_id) = require_ctx(st)?;
                 let svc = NotesService::new(backend.db().clone());
                 let existing = svc.get_note(org_id, note_id).await?;
@@ -1366,6 +2064,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                     )
                     .await?;
                 // 按预分配 id 异步落库 D13 实体（保证 note_entity_refs.entity_id 与业务表主键严格一致，零 block_on）。
+                let touched_entities = !sink.ops.is_empty();
                 let now_naive = Utc::now().naive_utc();
                 for op in sink.ops {
                     match op {
@@ -1521,12 +2220,13 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                         }
                     }
                 }
-                Ok((updated.body, outcome.created_total()))
+                Ok((updated.body, outcome.created_total(), touched_entities))
             }
             .await;
 
             match save_res {
-                Ok((new_body, created_count)) => {
+                Ok((new_body, created_count, touched_entities)) => {
+                    st.active_note_id = Some(note_id);
                     bus.send(AppMsg::NoteSaved {
                         note_id,
                         new_body,
@@ -1534,8 +2234,8 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                         save_token,
                         silent,
                     });
-                    if !silent || created_count > 0 {
-                        reload_and_send(st, bus).await?;
+                    if created_count > 0 || touched_entities {
+                        reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
                     }
                 }
                 Err(e) => {
@@ -1574,7 +2274,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
             am.last_device_id = Set(Some(backend.device_id().to_string()));
             am.update(backend.db()).await?;
             bus.toast(ToastTone::Info, "已将逾期任务改期至明天");
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::ToggleTaskPin { task_id } => {
             let (backend, org_id, user_id, _) = require_ctx(st)?;
@@ -1596,13 +2296,17 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 ToastTone::Info,
                 format!("任务排班已{}", if next { "锁定" } else { "解锁" }),
             );
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::SetNoteAutoExtract { note_id, enabled } => {
             let (backend, org_id, _, _) = require_ctx(st)?;
             let svc = NotesService::new(backend.db().clone());
-            svc.update_meta(org_id, note_id, None, None, None, Some(enabled), None)
+            let updated = svc
+                .update_meta(org_id, note_id, None, None, None, Some(enabled), None)
                 .await?;
+            bus.send(AppMsg::NoteHeaderPatched(Box::new(
+                note_header_patch_from_model(&updated),
+            )));
             bus.toast(
                 ToastTone::Info,
                 if enabled {
@@ -1611,7 +2315,6 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                     "已关闭本笔记 D13 自动提取"
                 },
             );
-            reload_and_send(st, bus).await?;
         }
         WorkerCmd::PreviewSchedule => {
             let (backend, org_id, _, _) = require_ctx(st)?;
@@ -1624,7 +2327,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
             );
             st.last_preview = Some(preview);
             bus.toast(ToastTone::Info, msg);
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::ApplySchedule => {
             let (backend, org_id, _, _) = require_ctx(st)?;
@@ -1657,9 +2360,99 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
             }
             st.last_preview = None;
             bus.toast(ToastTone::Success, format!("已应用 {applied} 项排班变更"));
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::PairRemote { remote_url, token } => {
+            let (backend, cur_org_id, cur_user_id, _) = require_ctx(st)?;
+            let insp = crate::sync_engine::inspect_remote_binding(
+                backend.db(),
+                cur_org_id,
+                cur_user_id,
+                &remote_url,
+                &token,
+            )
+            .await?;
+            if insp.remote_has_current {
+                let paired = crate::sync_engine::pair_with_remote(
+                    backend.db(),
+                    backend.device_id(),
+                    &remote_url,
+                    &token,
+                    Some(cur_org_id),
+                )
+                .await?;
+                crate::sync_engine::realign_local_org_ownership(
+                    backend.db(),
+                    cur_org_id,
+                    paired.user_id,
+                    paired.member_id,
+                )
+                .await?;
+                st.user_id = Some(paired.user_id);
+                st.org_id = Some(paired.org_id);
+                st.member_id = Some(paired.member_id);
+                st.active_note_id = None;
+                st.cached_note_titles.clear();
+                st.last_preview = None;
+                bus.send(AppMsg::RemoteBound {
+                    org_id: paired.org_id,
+                });
+                bus.toast(
+                    ToastTone::Success,
+                    format!("已绑定远端账号 {} · 组织「{}」", paired.user_name, paired.org_name),
+                );
+                reload_and_send(st, bus).await?;
+            } else {
+                bus.send(AppMsg::SyncBindChoiceRequired(Box::new(
+                    to_bind_choice_vm(insp, remote_url, token, false),
+                )));
+            }
+        }
+        WorkerCmd::PublishLocalOrgAndBind {
+            remote_url,
+            token,
+            org_id,
+            sync_after,
+        } => {
+            let backend = st
+                .backend
+                .as_ref()
+                .ok_or_else(|| KejianError::Internal("本地数据库尚未初始化".into()))?;
+            let paired = crate::sync_engine::publish_local_org_to_remote(
+                backend.db(),
+                backend.device_id(),
+                org_id,
+                &remote_url,
+                &token,
+            )
+            .await?;
+            st.user_id = Some(paired.user_id);
+            st.org_id = Some(paired.org_id);
+            st.member_id = Some(paired.member_id);
+            st.active_note_id = None;
+            st.cached_note_titles.clear();
+            st.last_preview = None;
+            bus.send(AppMsg::RemoteBound {
+                org_id: paired.org_id,
+            });
+            bus.toast(
+                ToastTone::Success,
+                format!(
+                    "已将空间「{}」发布并绑定到远端账号 {}",
+                    paired.org_name, paired.user_name
+                ),
+            );
+            reload_and_send(st, bus).await?;
+            if sync_after {
+                spawn_sync_task(st, remote_url, token, bus, false)?;
+            }
+        }
+        WorkerCmd::BindExistingRemoteOrg {
+            remote_url,
+            token,
+            target_org_id,
+            sync_after,
+        } => {
             let backend = st
                 .backend
                 .as_ref()
@@ -1669,24 +2462,72 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 backend.device_id(),
                 &remote_url,
                 &token,
-                st.org_id,
+                Some(target_org_id),
             )
             .await?;
             st.user_id = Some(paired.user_id);
             st.org_id = Some(paired.org_id);
             st.member_id = Some(paired.member_id);
+            st.active_note_id = None;
+            st.cached_note_titles.clear();
             st.last_preview = None;
             bus.send(AppMsg::RemoteBound {
                 org_id: paired.org_id,
             });
             bus.toast(
                 ToastTone::Success,
-                format!("已绑定远端账号 {} · 组织「{}」", paired.user_name, paired.org_name),
+                format!("已绑定并切换至远端空间「{}」", paired.org_name),
             );
             reload_and_send(st, bus).await?;
+            if sync_after {
+                spawn_sync_task(st, remote_url, token, bus, false)?;
+            }
         }
         WorkerCmd::SyncNow { remote_url, token } => {
             spawn_sync_task(st, remote_url, token, bus, false)?;
+        }
+        WorkerCmd::ProbeSyncStatus {
+            remote_url,
+            token,
+            manual,
+        } => {
+            let (backend, org_id, user_id, _) = require_ctx(st)?;
+            let db = backend.db().clone();
+            let bus_bg = bus.clone();
+            tokio::spawn(async move {
+                match crate::sync_engine::probe_sync_status(&db, org_id, user_id, &remote_url, &token)
+                    .await
+                {
+                    Ok(vm) => {
+                        bus_bg.send(AppMsg::SyncProgress(Box::new(vm)));
+                    }
+                    Err(err) => {
+                        tracing::debug!("探测远端同步统计失败：{err}");
+                        let local_inv =
+                            kejian_sync::compute_sync_inventory(&db, org_id, Some(user_id), true)
+                                .await
+                                .unwrap_or_default();
+                        let vm = crate::state::SyncProgressVm {
+                            active: false,
+                            phase: crate::state::SyncPhase::Failed,
+                            phase_detail: format!("探测远端统计失败：{err}"),
+                            local_total: local_inv.total,
+                            local_synced: local_inv.synced,
+                            local_pending: local_inv.pending_push,
+                            local_notes: local_inv.notes,
+                            local_tasks: local_inv.tasks,
+                            local_projects: local_inv.projects,
+                            local_time_entries: local_inv.time_entries,
+                            local_other: local_inv.other,
+                            ..Default::default()
+                        };
+                        bus_bg.send(AppMsg::SyncProgress(Box::new(vm)));
+                        if manual {
+                            bus_bg.toast(ToastTone::Warning, format!("刷新远端统计失败：{err}"));
+                        }
+                    }
+                }
+            });
         }
         WorkerCmd::RefreshSnapshot => {
             if st.backend.is_some() {
@@ -1750,6 +2591,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 organization_id: org_id,
                 actor_user_id: user_id,
                 dry_run,
+                storage: Some(kejian_core::storage::Storage::default()),
             };
             let summary = run_import_path(backend.db(), kind, &path, &opts).await?;
             bus.send(AppMsg::ImportFinished(summary));
@@ -1797,7 +2639,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 .set_timer_policy(org_id, allow_multiple, allow_overlapping)
                 .await?;
             bus.toast(ToastTone::Success, "组织计时策略已保存");
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::CreateOrganization { name } => {
             Box::pin(handle_create_org_cmd(st, name, bus)).await?;
@@ -1835,7 +2677,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 )
                 .await?;
             bus.toast(ToastTone::Success, "AI 工具免确认白名单已持久化");
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::SendAiMessage {
             prompt,
@@ -1862,7 +2704,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                     format!("已生成 {} 条待确认 AI 操作卡片", resp.pending_actions.len()),
                 );
             }
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::DecideAiActions {
             approved_ids,
@@ -1919,7 +2761,7 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
             )
             .await?;
             bus.toast(ToastTone::Success, "AI 提供商已安全加密保存（密钥已脱敏）");
-            reload_and_send(st, bus).await?;
+            reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await?;
         }
         WorkerCmd::RenderDiagram {
             key,
@@ -1950,11 +2792,203 @@ async fn handle_cmd(st: &mut WorkerState, cmd: WorkerCmd, bus: &UiBus) -> Kejian
                 bus_tx.send(AppMsg::DiagramRendered { key, result: res });
             });
         }
-        WorkerCmd::DecodeNoteImage { url } => {
+        WorkerCmd::DecodeNoteImage {
+            note_id,
+            url,
+            remote_mode,
+        } => {
+            use crate::config::RemoteImageMode;
+            if !crate::remote_image::is_remote_image_url(&url) {
+                let bus_tx = bus.clone();
+                tokio::task::spawn_blocking(move || {
+                    let decoded = crate::rich_canvas::decode_storage_image_raw(&url);
+                    bus_tx.send(AppMsg::NoteImageDecoded {
+                        note_id,
+                        url,
+                        persisted_local_url: None,
+                        decoded,
+                    });
+                });
+            } else if remote_mode == RemoteImageMode::Disabled {
+                bus.send(AppMsg::NoteImageDecoded {
+                    note_id,
+                    url,
+                    persisted_local_url: None,
+                    decoded: None,
+                });
+            } else {
+                static REMOTE_IMG_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+                let sem = REMOTE_IMG_SEM
+                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(6)))
+                    .clone();
+                let org_id = st.org_id;
+                let bus_tx = bus.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
+                    let effective_mode = if remote_mode == RemoteImageMode::PersistToLibrary
+                        && org_id.is_some()
+                    {
+                        RemoteImageMode::PersistToLibrary
+                    } else {
+                        RemoteImageMode::CacheOnly
+                    };
+                    let cache_dir = crate::remote_image::default_cache_dir();
+
+                    // 1. 已入库幂等复用（零网络重复下载）
+                    if effective_mode == RemoteImageMode::PersistToLibrary
+                        && let Some(oid) = org_id
+                    {
+                        let url_probe = url.clone();
+                        let hit = tokio::task::spawn_blocking(move || {
+                            let storage = kejian_core::storage::Storage::default();
+                            let (local_url, bytes) =
+                                crate::remote_image::find_existing_persisted_remote_image(
+                                    &storage, oid, &url_probe,
+                                )?;
+                            let ext_hint = local_url.rsplit_once('.').map(|(_, e)| e);
+                            let decoded =
+                                crate::rich_canvas::decode_image_bytes_raw(&bytes, ext_hint);
+                            Some((local_url, decoded))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some((local_url, decoded)) = hit {
+                            bus_tx.send(AppMsg::NoteImageDecoded {
+                                note_id,
+                                url,
+                                persisted_local_url: Some(local_url),
+                                decoded,
+                            });
+                            return;
+                        }
+                    }
+
+                    // 2. 尝试读取本机磁盘缓存（兼容 CacheOnly 复读及无缝晋升入库）
+                    let url_c = url.clone();
+                    let dir_c = cache_dir.clone();
+                    let cached_bytes = tokio::task::spawn_blocking(move || {
+                        crate::remote_image::read_cached_remote_image(&dir_c, &url_c)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    let (raw_bytes, from_cache) = match cached_bytes {
+                        Some(b) => (b, true),
+                        None => match crate::remote_image::fetch_remote_image_bytes(&url).await {
+                            Ok(b) => (b, false),
+                            Err(err) => {
+                                tracing::warn!("拉取外链图片失败 url={url}: {err}");
+                                bus_tx.send(AppMsg::NoteImageDecoded {
+                                    note_id,
+                                    url,
+                                    persisted_local_url: None,
+                                    decoded: None,
+                                });
+                                return;
+                            }
+                        },
+                    };
+
+                    // 3. 归一化、落盘（入库或缓存）并解码 RGBA
+                    let url_w = url.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let (ext, norm_bytes) =
+                            match crate::remote_image::normalize_remote_image(&raw_bytes, &url_w) {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    tracing::warn!("校验外链图片失败 url={url_w}: {err}");
+                                    return (None, None);
+                                }
+                            };
+                        let persisted_local_url = if effective_mode
+                            == RemoteImageMode::PersistToLibrary
+                            && let Some(oid) = org_id
+                        {
+                            let storage = kejian_core::storage::Storage::default();
+                            match crate::remote_image::persist_remote_image_to_library(
+                                &storage,
+                                oid,
+                                &url_w,
+                                ext,
+                                &norm_bytes,
+                            ) {
+                                Ok(local_url) => Some(local_url),
+                                Err(err) => {
+                                    tracing::warn!("外链图片入库失败 url={url_w}: {err}");
+                                    if !from_cache {
+                                        let _ = crate::remote_image::write_cached_remote_image(
+                                            &cache_dir,
+                                            &url_w,
+                                            &norm_bytes,
+                                        );
+                                    }
+                                    None
+                                }
+                            }
+                        } else {
+                            if !from_cache
+                                && let Err(err) = crate::remote_image::write_cached_remote_image(
+                                    &cache_dir,
+                                    &url_w,
+                                    &norm_bytes,
+                                )
+                            {
+                                tracing::warn!("写入外链图片缓存失败 url={url_w}: {err}");
+                            }
+                            None
+                        };
+                        let decoded =
+                            crate::rich_canvas::decode_image_bytes_raw(&norm_bytes, Some(ext));
+                        (persisted_local_url, decoded)
+                    })
+                    .await
+                    .unwrap_or((None, None));
+
+                    bus_tx.send(AppMsg::NoteImageDecoded {
+                        note_id,
+                        url,
+                        persisted_local_url: res.0,
+                        decoded: res.1,
+                    });
+                });
+            }
+        }
+        WorkerCmd::RewriteNoteImageUrl {
+            note_id,
+            from_url,
+            to_url,
+        } => {
+            let (backend, org_id, user_id, _) = require_ctx(st)?;
+            let svc = NotesService::new(backend.db().clone());
+            if let Err(err) = svc
+                .rewrite_image_url_in_note(
+                    org_id,
+                    note_id,
+                    &from_url,
+                    &to_url,
+                    user_id,
+                    Some(backend.device_id()),
+                )
+                .await
+            {
+                tracing::warn!("改写笔记外链图片路径失败 note_id={note_id}: {err}");
+            }
+        }
+        WorkerCmd::ClearRemoteImageCache => {
             let bus_tx = bus.clone();
             tokio::task::spawn_blocking(move || {
-                let decoded = crate::rich_canvas::decode_storage_image_raw(&url);
-                bus_tx.send(AppMsg::NoteImageDecoded { url, decoded });
+                let (removed, freed) = crate::remote_image::clear_remote_image_cache(
+                    &crate::remote_image::default_cache_dir(),
+                );
+                let kb = (freed as f64 / 1024.0).round() as u64;
+                bus_tx.toast(
+                    ToastTone::Success,
+                    format!("已清理 {removed} 个外链图片缓存文件（约 {kb} KB）"),
+                );
             });
         }
         WorkerCmd::Shutdown => {}
@@ -2007,13 +3041,16 @@ fn spawn_sync_task(
             user_id,
             remote_url,
             token,
+            is_auto,
             &bus_bg,
             &worker_tx,
         )
         .await
         {
-            Ok(()) => {
-                let _ = worker_tx.send(WorkerCmd::RefreshSnapshot);
+            Ok(should_refresh) => {
+                if should_refresh {
+                    let _ = worker_tx.send(WorkerCmd::RefreshSnapshot);
+                }
             }
             Err(e) => {
                 let prefix = if is_auto { "自动同步失败：" } else { "同步失败：" };
@@ -2028,16 +3065,18 @@ fn spawn_sync_task(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_sync_now(
     db: sea_orm::DatabaseConnection,
     device_id: String,
-    mut org_id: Id,
+    org_id: Id,
     mut user_id: Id,
     remote_url: String,
     token: String,
+    is_auto: bool,
     bus: &UiBus,
     worker_tx: &tokio::sync::mpsc::UnboundedSender<WorkerCmd>,
-) -> KejianResult<()> {
+) -> KejianResult<bool> {
     let trimmed_url = remote_url.trim().trim_end_matches('/');
     let already_bound = sync_state::Entity::find_by_id(org_id)
         .one(&db)
@@ -2045,6 +3084,23 @@ async fn execute_sync_now(
         .and_then(|s| s.remote_url)
         .is_some_and(|u| u.trim_end_matches('/') == trimmed_url);
     if !already_bound {
+        if is_auto {
+            return Ok(false);
+        }
+        let insp = crate::sync_engine::inspect_remote_binding(
+            &db,
+            org_id,
+            user_id,
+            trimmed_url,
+            &token,
+        )
+        .await?;
+        if !insp.remote_has_current {
+            bus.send(AppMsg::SyncBindChoiceRequired(Box::new(
+                to_bind_choice_vm(insp, trimmed_url.to_string(), token, true),
+            )));
+            return Ok(false);
+        }
         let paired = crate::sync_engine::pair_with_remote(
             &db,
             &device_id,
@@ -2053,12 +3109,23 @@ async fn execute_sync_now(
             Some(org_id),
         )
         .await?;
-        org_id = paired.org_id;
+        crate::sync_engine::realign_local_org_ownership(
+            &db,
+            org_id,
+            paired.user_id,
+            paired.member_id,
+        )
+        .await?;
         user_id = paired.user_id;
         bus.send(AppMsg::RemoteBound { org_id });
         let _ = worker_tx.send(WorkerCmd::SwitchOrg(org_id));
     }
-    let summary = crate::sync_engine::sync_once(
+    let storage = kejian_core::storage::Storage::default();
+    let bus_prog = bus.clone();
+    let on_progress: crate::sync_engine::SyncProgressCb = Arc::new(move |vm| {
+        bus_prog.send(AppMsg::SyncProgress(Box::new(vm)));
+    });
+    let summary = crate::sync_engine::sync_once_with_progress(
         &db,
         &device_id,
         org_id,
@@ -2066,8 +3133,20 @@ async fn execute_sync_now(
         trimmed_url,
         &token,
         200,
+        &storage,
+        Some(on_progress),
     )
     .await?;
+    let has_changes = summary.pushed > 0
+        || summary.merged > 0
+        || summary.conflicts > 0
+        || summary.rejected > 0
+        || summary.pulled > 0
+        || summary.images_uploaded > 0
+        || summary.images_downloaded > 0;
+    if is_auto && !has_changes {
+        return Ok(false);
+    }
     let img_suffix = if summary.images_uploaded > 0 || summary.images_downloaded > 0 {
         format!(
             "，图片 ↑{} ↓{}",
@@ -2083,7 +3162,29 @@ async fn execute_sync_now(
         ),
         ok: true,
     });
-    Ok(())
+    Ok(true)
+}
+
+fn to_bind_choice_vm(
+    insp: crate::sync_engine::RemoteBindingInspection,
+    remote_url: String,
+    token: String,
+    sync_after_bind: bool,
+) -> crate::state::SyncBindChoiceVm {
+    crate::state::SyncBindChoiceVm {
+        remote_url,
+        token,
+        remote_user_name: insp.remote_user_name,
+        local_org_id: insp.local_org_id,
+        local_org_name: insp.local_org_name,
+        local_item_count: insp.local_item_count,
+        remote_orgs: insp
+            .remote_orgs
+            .into_iter()
+            .map(|(id, name, role)| crate::state::RemoteOrgChoiceVm { id, name, role })
+            .collect(),
+        sync_after_bind,
+    }
 }
 
 enum PendingDirectiveOp {
@@ -2207,7 +3308,7 @@ async fn sync_entity_back_to_notes_local(
     entity_id: Id,
     change: kejian_core::EntityLineChange,
     tz: chrono::FixedOffset,
-) -> KejianResult<usize> {
+) -> KejianResult<Vec<(Id, String)>> {
     let db = backend.db();
     let refs = note_entity_refs::Entity::find()
         .filter(note_entity_refs::Column::OrganizationId.eq(org_id))
@@ -2216,7 +3317,7 @@ async fn sync_entity_back_to_notes_local(
         .filter(note_entity_refs::Column::DeletedAt.is_null())
         .all(db)
         .await?;
-    let mut updated = 0usize;
+    let mut updated = Vec::new();
     for r in refs {
         let Some(note) = notes::Entity::find_by_id(r.note_id)
             .filter(notes::Column::OrganizationId.eq(org_id))
@@ -2236,17 +3337,18 @@ async fn sync_entity_back_to_notes_local(
         if next_body != note.body {
             let next_ver = note.sync_version + 1;
             let now_naive = Utc::now().naive_utc();
-            let mut am: notes::ActiveModel = note.clone().into();
+            let note_id = note.id;
+            let mut am: notes::ActiveModel = note.into();
             am = am.reset_all();
             am.body = Set(next_body.clone());
-            am.body_plain = Set(kejian_notes::engine::plain_text(&next_body, &note.title));
+            am.body_plain = Set(kejian_notes::engine::plain_text(&next_body, ""));
             am.updated_at = Set(Some(now_naive));
             am.sync_seq = Set(0);
             am.sync_version = Set(next_ver);
             am.last_modified_by = Set(Some(user_id));
             am.last_device_id = Set(Some(backend.device_id().to_string()));
             am.update(db).await?;
-            updated += 1;
+            updated.push((note_id, next_body));
         }
     }
     Ok(updated)
@@ -2269,13 +3371,25 @@ async fn load_schedule_request(backend: &KejianBackend, org_id: Id) -> KejianRes
         .filter(members::Column::DeletedAt.is_null())
         .all(backend.db())
         .await?;
+    let member_user_ids: Vec<Id> = db_members.iter().map(|m| m.user_id).collect();
+    let user_names_map: std::collections::HashMap<Id, String> = if member_user_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        users::Entity::find()
+            .filter(users::Column::Id.is_in(member_user_ids))
+            .all(backend.db())
+            .await?
+            .into_iter()
+            .map(|u| (u.id, u.name))
+            .collect()
+    };
     for m in &db_members {
-        let u = users::Entity::find_by_id(m.user_id)
-            .one(backend.db())
-            .await?;
         req.members.push(MemberCapacity {
             member_id: m.id,
-            name: u.map(|u| u.name).unwrap_or_else(|| "成员".into()),
+            name: user_names_map
+                .get(&m.user_id)
+                .cloned()
+                .unwrap_or_else(|| "成员".into()),
             daily_capacity_minutes: org.default_daily_capacity_minutes,
         });
     }
@@ -2437,6 +3551,7 @@ async fn handle_quick_capture_cmd(
         parsed.directive.project.as_deref(),
     )
     .await?;
+    let mut created_note = false;
     if let Some(range) = parsed.directive.time {
         let stripped = short_syntax::strip_project_and_time_for_entry(&raw, &ctx);
         let desc = if stripped.trim().is_empty() {
@@ -2448,13 +3563,85 @@ async fn handle_quick_capture_cmd(
         } else {
             stripped
         };
+        let local_date = range.start.with_timezone(&chrono::Local).date_naive();
+        let dur_mins = ((range.end - range.start).num_minutes().max(5)) as i32;
+        let linked_task_id = if !is_generic_timer_title(&desc) {
+            let mut task_qpr = parsed.clone();
+            task_qpr.directive.title = desc.clone();
+            task_qpr.directive.time = None;
+            task_qpr.scheduled_at = None;
+            task_qpr.scheduled_time = None;
+            task_qpr.directive.date = Some(local_date);
+            if task_qpr.directive.estimate_minutes.is_none() {
+                task_qpr.directive.estimate_minutes = Some(dur_mins.clamp(5, 1440));
+            }
+            let existing_tasks = tasks::Entity::find()
+                .filter(tasks::Column::OrganizationId.eq(org_id))
+                .filter(tasks::Column::DeletedAt.is_null())
+                .all(backend.db())
+                .await?;
+            let existing_match = existing_tasks.into_iter().find(|t| {
+                !matches!(t.status_enum(), TaskStatus::Done | TaskStatus::Dropped)
+                    && t.name.trim().eq_ignore_ascii_case(desc.trim())
+                    && (project_id.is_none() || t.project_id == project_id)
+            });
+            let tid = if let Some(m) = existing_match {
+                let tid = m.id;
+                if m.due_at.is_none() && m.scheduled_start.is_none() {
+                    let next_ver = m.sync_version + 1;
+                    let mut am: tasks::ActiveModel = m.into();
+                    am = am.reset_all();
+                    am.due_at = Set(local_day_end_utc(local_date, ctx.tz));
+                    am.updated_at = Set(Some(Utc::now().naive_utc()));
+                    am.sync_seq = Set(0);
+                    am.sync_version = Set(next_ver);
+                    am.last_modified_by = Set(Some(user_id));
+                    am.last_device_id = Set(Some(backend.device_id().to_string()));
+                    am.update(backend.db()).await?;
+                }
+                tid
+            } else {
+                let created = backend
+                    .create_task_from_quick_capture(org_id, member_id, &task_qpr, project_id, ctx.tz)
+                    .await?;
+                if let Some(ref note_text) = parsed.note
+                    && !note_text.trim().is_empty()
+                {
+                    let svc = NotesService::new(backend.db().clone());
+                    let body =
+                        kejian_notes::engine::markdown_to_docxml(note_text.trim(), &created.name);
+                    let _ = svc
+                        .create_note(NewNote {
+                            organization_id: org_id,
+                            author_id: user_id,
+                            visibility: NoteVisibility::Private,
+                            title: created.name.clone(),
+                            format: NoteFormat::Docxml,
+                            body,
+                            project_id,
+                            task_id: Some(created.id),
+                            time_entry_id: None,
+                            parent_note_id: None,
+                            tags: parsed.directive.tags.clone(),
+                            auto_extract_tasks: false,
+                            device_id: Some(backend.device_id().to_string()),
+                        })
+                        .await?;
+                    created_note = true;
+                }
+                created.id
+            };
+            Some(tid)
+        } else {
+            None
+        };
         backend
             .create_time_entry(
                 org_id,
                 user_id,
                 member_id,
                 project_id,
-                None,
+                linked_task_id,
                 &desc,
                 false,
                 vec![],
@@ -2462,7 +3649,14 @@ async fn handle_quick_capture_cmd(
                 Some(range.end),
             )
             .await?;
-        bus.toast(ToastTone::Success, format!("已记录工时：{desc}"));
+        bus.toast(
+            ToastTone::Success,
+            if linked_task_id.is_some() {
+                format!("已创建任务并记录工时：{desc}")
+            } else {
+                format!("已记录工时：{desc}")
+            },
+        );
     } else {
         let created = backend
             .create_task_from_quick_capture(org_id, member_id, &parsed, project_id, ctx.tz)
@@ -2493,6 +3687,7 @@ async fn handle_quick_capture_cmd(
         } else {
             false
         };
+        created_note = has_note;
         bus.toast(
             ToastTone::Success,
             if has_note {
@@ -2502,7 +3697,16 @@ async fn handle_quick_capture_cmd(
             },
         );
     }
-    reload_and_send(st, bus).await
+    reload_and_send_scoped(
+        st,
+        bus,
+        if created_note {
+            ReloadScope::Full
+        } else {
+            ReloadScope::NonNotes
+        },
+    )
+    .await
 }
 
 async fn handle_create_task_quick_cmd(
@@ -2524,11 +3728,100 @@ async fn handle_create_task_quick_cmd(
         input.project_name_hint.as_deref(),
     )
     .await?;
+    let mut created_note = false;
     if let Some(range) = input.time_range {
         let desc = if trimmed_title.is_empty() {
             "快速记录工时"
         } else {
             trimmed_title
+        };
+        let local_date = range.start.with_timezone(&chrono::Local).date_naive();
+        let dur_mins = ((range.end - range.start).num_minutes().max(5)) as i32;
+        let linked_task_id = if !is_generic_timer_title(desc) {
+            let prio = if input.add_to_top {
+                Some(input.priority.unwrap_or(950).max(950))
+            } else {
+                input.priority
+            };
+            let existing_tasks = tasks::Entity::find()
+                .filter(tasks::Column::OrganizationId.eq(org_id))
+                .filter(tasks::Column::DeletedAt.is_null())
+                .all(backend.db())
+                .await?;
+            let existing_match = existing_tasks.into_iter().find(|t| {
+                !matches!(t.status_enum(), TaskStatus::Done | TaskStatus::Dropped)
+                    && t.name.trim().eq_ignore_ascii_case(desc.trim())
+                    && (project_id.is_none() || t.project_id == project_id)
+            });
+            let tid = if let Some(m) = existing_match {
+                let tid = m.id;
+                if m.due_at.is_none() && m.scheduled_start.is_none() {
+                    let next_ver = m.sync_version + 1;
+                    let mut am: tasks::ActiveModel = m.into();
+                    am = am.reset_all();
+                    am.due_at = Set(local_day_end_utc(local_date, ctx.tz));
+                    am.updated_at = Set(Some(Utc::now().naive_utc()));
+                    am.sync_seq = Set(0);
+                    am.sync_version = Set(next_ver);
+                    am.last_modified_by = Set(Some(user_id));
+                    am.last_device_id = Set(Some(backend.device_id().to_string()));
+                    am.update(backend.db()).await?;
+                }
+                tid
+            } else {
+                let qpr = kejian_core::short_syntax::QuickParseResult {
+                    directive: kejian_core::NoteDirectiveText {
+                        title: desc.to_string(),
+                        project: input.project_name_hint.clone(),
+                        tags: input.tags.clone(),
+                        estimate_minutes: input.estimate_minutes.or(Some(dur_mins.clamp(5, 1440))),
+                        date: Some(local_date),
+                        deadline: input.deadline,
+                        time: None,
+                    },
+                    scheduled_at: None,
+                    scheduled_time: None,
+                    is_now: false,
+                    spent_minutes: input.spent_minutes,
+                    priority: prio,
+                    recurrence_rule: input.recurrence_rule.clone(),
+                    nl_time_label: None,
+                    note: input.note_body.clone(),
+                    add_to_top: input.add_to_top,
+                };
+                let created = backend
+                    .create_task_from_quick_capture(org_id, member_id, &qpr, project_id, ctx.tz)
+                    .await?;
+                if let Some(ref note_text) = input.note_body
+                    && !note_text.trim().is_empty()
+                {
+                    let svc = NotesService::new(backend.db().clone());
+                    let body =
+                        kejian_notes::engine::markdown_to_docxml(note_text.trim(), &created.name);
+                    let _ = svc
+                        .create_note(NewNote {
+                            organization_id: org_id,
+                            author_id: user_id,
+                            visibility: NoteVisibility::Private,
+                            title: created.name.clone(),
+                            format: NoteFormat::Docxml,
+                            body,
+                            project_id,
+                            task_id: Some(created.id),
+                            time_entry_id: None,
+                            parent_note_id: None,
+                            tags: input.tags.clone(),
+                            auto_extract_tasks: false,
+                            device_id: Some(backend.device_id().to_string()),
+                        })
+                        .await?;
+                    created_note = true;
+                }
+                created.id
+            };
+            Some(tid)
+        } else {
+            None
         };
         backend
             .create_time_entry(
@@ -2536,7 +3829,7 @@ async fn handle_create_task_quick_cmd(
                 user_id,
                 member_id,
                 project_id,
-                None,
+                linked_task_id,
                 desc,
                 false,
                 vec![],
@@ -2544,7 +3837,14 @@ async fn handle_create_task_quick_cmd(
                 Some(range.end),
             )
             .await?;
-        bus.toast(ToastTone::Success, format!("已记录工时：{desc}"));
+        bus.toast(
+            ToastTone::Success,
+            if linked_task_id.is_some() {
+                format!("已创建任务并记录工时：{desc}")
+            } else {
+                format!("已记录工时：{desc}")
+            },
+        );
     } else {
         let prio = if input.add_to_top {
             Some(input.priority.unwrap_or(950).max(950))
@@ -2600,6 +3900,7 @@ async fn handle_create_task_quick_cmd(
         } else {
             false
         };
+        created_note = has_note;
         bus.toast(
             ToastTone::Success,
             if has_note {
@@ -2609,7 +3910,16 @@ async fn handle_create_task_quick_cmd(
             },
         );
     }
-    reload_and_send(st, bus).await
+    reload_and_send_scoped(
+        st,
+        bus,
+        if created_note {
+            ReloadScope::Full
+        } else {
+            ReloadScope::NonNotes
+        },
+    )
+    .await
 }
 
 async fn handle_create_org_cmd(
@@ -2654,6 +3964,8 @@ async fn handle_create_org_cmd(
     st.org_id = Some(org.id);
     st.user_id = Some(user.id);
     st.member_id = Some(member.id);
+    st.active_note_id = None;
+    st.cached_note_titles.clear();
     st.last_preview = None;
     bus.toast(
         ToastTone::Success,
@@ -2686,7 +3998,7 @@ async fn handle_org_currency_cmd(
     };
     backend.set_org_currency(org_id, &code, customized).await?;
     bus.toast(ToastTone::Success, msg);
-    reload_and_send(st, bus).await
+    reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await
 }
 
 async fn handle_create_api_token_cmd(
@@ -2730,7 +4042,7 @@ async fn handle_create_api_token_cmd(
         ToastTone::Success,
         "已生成 API 令牌（明文仅展示一次，请立即复制保存）",
     );
-    reload_and_send(st, bus).await
+    reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await
 }
 
 async fn handle_revoke_api_token_cmd(
@@ -2751,10 +4063,18 @@ async fn handle_revoke_api_token_cmd(
         .revoke_token(&token_id)
         .await?;
     bus.toast(ToastTone::Success, "已吊销 API 令牌");
-    reload_and_send(st, bus).await
+    reload_and_send_scoped(st, bus, ReloadScope::NonNotes).await
 }
 
-async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
+async fn reload_and_send(st: &mut WorkerState, bus: &UiBus) -> KejianResult<()> {
+    reload_and_send_scoped(st, bus, ReloadScope::Full).await
+}
+
+async fn reload_and_send_scoped(
+    st: &mut WorkerState,
+    bus: &UiBus,
+    scope: ReloadScope,
+) -> KejianResult<()> {
     let (backend, org_id, user_id, member_id) = require_ctx(st)?;
     let db = backend.db();
     let timeline_color_prefs = load_timeline_color_prefs(db, org_id).await?;
@@ -2764,40 +4084,56 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
         .all(db)
         .await?;
     let mut seen_org_ids = std::collections::HashSet::new();
-    let mut org_entries: Vec<((bool, Option<NaiveDateTime>, String, Id), OrgVm)> = Vec::new();
+    let mut raw_orgs = Vec::new();
     for u in &all_users {
         for (_, o) in backend.repos().memberships_of_user(u.id).await? {
             if seen_org_ids.insert(o.id) {
-                let currency_customized = kejian_core::entities::settings::Entity::find()
-                    .filter(kejian_core::entities::settings::Column::OrganizationId.eq(o.id))
-                    .filter(kejian_core::entities::settings::Column::Scope.eq("local"))
-                    .filter(
-                        kejian_core::entities::settings::Column::Key
-                            .eq(kejian_core::backend::KejianBackend::ORG_CURRENCY_CUSTOMIZED_KEY),
-                    )
-                    .filter(kejian_core::entities::settings::Column::DeletedAt.is_null())
-                    .one(db)
-                    .await?
-                    .and_then(|s| s.value_json.as_bool())
-                    .unwrap_or(false);
-                let sort_key = (!o.personal_team, o.created_at, o.name.clone(), o.id);
-                org_entries.push((
-                    sort_key,
-                    OrgVm {
-                        id: o.id,
-                        name: o.name,
-                        currency: o.currency,
-                        currency_customized,
-                        allow_multiple_running_timers: o.allow_multiple_running_timers,
-                        allow_overlapping_entries: o.allow_overlapping_entries,
-                        default_daily_capacity_minutes: o.default_daily_capacity_minutes,
-                        workday_start: o.workday_start,
-                        workday_end: o.workday_end,
-                    },
-                ));
+                raw_orgs.push(o);
             }
         }
     }
+    let org_ids: Vec<Id> = raw_orgs.iter().map(|o| o.id).collect();
+    let currency_custom_map: std::collections::HashMap<Id, bool> = if org_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        kejian_core::entities::settings::Entity::find()
+            .filter(kejian_core::entities::settings::Column::OrganizationId.is_in(org_ids))
+            .filter(kejian_core::entities::settings::Column::Scope.eq("local"))
+            .filter(
+                kejian_core::entities::settings::Column::Key
+                    .eq(kejian_core::backend::KejianBackend::ORG_CURRENCY_CUSTOMIZED_KEY),
+            )
+            .filter(kejian_core::entities::settings::Column::DeletedAt.is_null())
+            .all(db)
+            .await?
+            .into_iter()
+            .filter_map(|s| {
+                s.organization_id
+                    .map(|oid| (oid, s.value_json.as_bool().unwrap_or(false)))
+            })
+            .collect()
+    };
+    let mut org_entries: Vec<((bool, Option<NaiveDateTime>, String, Id), OrgVm)> = raw_orgs
+        .into_iter()
+        .map(|o| {
+            let currency_customized = currency_custom_map.get(&o.id).copied().unwrap_or(false);
+            let sort_key = (!o.personal_team, o.created_at, o.name.clone(), o.id);
+            (
+                sort_key,
+                OrgVm {
+                    id: o.id,
+                    name: o.name,
+                    currency: o.currency,
+                    currency_customized,
+                    allow_multiple_running_timers: o.allow_multiple_running_timers,
+                    allow_overlapping_entries: o.allow_overlapping_entries,
+                    default_daily_capacity_minutes: o.default_daily_capacity_minutes,
+                    workday_start: o.workday_start,
+                    workday_end: o.workday_end,
+                },
+            )
+        })
+        .collect();
     org_entries.sort_by(|a, b| a.0.cmp(&b.0));
     let orgs: Vec<OrgVm> = org_entries.into_iter().map(|(_, vm)| vm).collect();
     let active_org = orgs.iter().find(|o| o.id == org_id);
@@ -2805,10 +4141,10 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
         .map(|o| o.default_daily_capacity_minutes)
         .unwrap_or(480);
 
-    let user_name = users::Entity::find_by_id(user_id)
-        .one(db)
-        .await?
-        .map(|u| u.name)
+    let user_name = all_users
+        .iter()
+        .find(|u| u.id == user_id)
+        .map(|u| u.name.clone())
         .unwrap_or_else(|| "本地用户".into());
 
     let db_projects = projects::Entity::find()
@@ -2866,12 +4202,14 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
             priority: t.priority,
             estimate_minutes: est,
             spent_minutes: (t.spent_time / 60) as i32,
-            due_label: t.due_at.map(|d| d.format("%Y-%m-%d").to_string()),
+            due_label: t
+                .due_at
+                .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()),
             scheduled_label: match (t.scheduled_start, t.scheduled_end) {
                 (Some(s), Some(e)) => Some(format!(
                     "{}–{}",
-                    s.format("%m/%d %H:%M"),
-                    e.format("%H:%M")
+                    s.with_timezone(&chrono::Local).format("%m/%d %H:%M"),
+                    e.with_timezone(&chrono::Local).format("%H:%M")
                 )),
                 _ => None,
             },
@@ -2905,19 +4243,32 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
         .filter(members::Column::DeletedAt.is_null())
         .all(db)
         .await?;
-    let mut member_vms = Vec::new();
+    let member_user_ids: Vec<Id> = db_members.iter().map(|m| m.user_id).collect();
+    let member_users_map: std::collections::HashMap<Id, (String, String)> =
+        if member_user_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            users::Entity::find()
+                .filter(users::Column::Id.is_in(member_user_ids))
+                .all(db)
+                .await?
+                .into_iter()
+                .map(|u| (u.id, (u.name, u.email)))
+                .collect()
+        };
+    let mut member_vms = Vec::with_capacity(db_members.len());
     let mut member_names: BTreeMap<Id, String> = BTreeMap::new();
-    for m in db_members {
-        let u = users::Entity::find_by_id(m.user_id).one(db).await?;
-        let (name, email) = u
-            .map(|x| (x.name, x.email))
+    for m in &db_members {
+        let (name, email) = member_users_map
+            .get(&m.user_id)
+            .cloned()
             .unwrap_or_else(|| ("成员".into(), "".into()));
         member_names.insert(m.id, name.clone());
         member_vms.push(MemberVm {
             id: m.id,
             name,
             email,
-            role: m.role.unwrap_or_else(|| "employee".into()),
+            role: m.role.clone().unwrap_or_else(|| "employee".into()),
             rate_cents: m.billable_rate,
         });
     }
@@ -2931,6 +4282,7 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
         .filter(time_entries::Column::OrganizationId.eq(org_id))
         .filter(time_entries::Column::DeletedAt.is_null())
         .order_by_desc(time_entries::Column::Start)
+        .order_by_asc(time_entries::Column::Id)
         .all(db)
         .await?;
     let mut running_timers = Vec::new();
@@ -3005,6 +4357,7 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
                 title: e.description.clone(),
                 project: pname.clone(),
                 elapsed_secs: secs,
+                started_at: chrono::DateTime::<Utc>::from_naive_utc_and_offset(s, Utc),
                 started_hhmm: s_loc.format("%H:%M").to_string(),
                 color: resolved_color,
             });
@@ -3164,6 +4517,9 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
         }
     }
 
+    // 统一对 Actual / Planned / Fixed 全部时间块按重叠连通簇确定性分配泳道
+    crate::timeline_canvas::assign_day_lanes_all_kinds(&mut timeline_blocks);
+
     let report_rows: Vec<ReportRowVm> = report_map
         .into_iter()
         .map(|(key, (cum, ivs, cost, entries))| ReportRowVm {
@@ -3175,71 +4531,88 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
         })
         .collect();
 
-    let svc = NotesService::new(db.clone());
-    let db_notes = svc.list_notes(org_id, user_id, false).await?;
-    let mut note_vms = Vec::with_capacity(db_notes.len());
-    for n in db_notes {
-        let is_folder = n.format == "folder";
-        let (out_items, bl, revs) = if is_folder {
-            (Vec::new(), Vec::new(), Vec::new())
+    let (note_vms, notes_unchanged, refreshed_note_titles) = if scope == ReloadScope::Full {
+        let svc = NotesService::new(db.clone());
+        let db_notes = svc.list_note_headers(org_id, user_id, false).await?;
+        let preload_id = st
+            .active_note_id
+            .filter(|id| db_notes.iter().any(|h| h.id == *id && h.format != "folder"))
+            .or_else(|| db_notes.iter().find(|h| h.format != "folder").map(|h| h.id));
+        let preloaded = if let Some(pid) = preload_id {
+            match svc.get_note(org_id, pid).await {
+                Ok(note) => {
+                    let revs: Vec<NoteRevisionVm> = svc
+                        .list_revisions(org_id, pid)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|r| NoteRevisionVm {
+                            id: r.id,
+                            summary: r.summary.unwrap_or_else(|| "历史版本".into()),
+                            created_label: r
+                                .created_at
+                                .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                                .unwrap_or_default(),
+                            body: r.body,
+                        })
+                        .collect();
+                    Some((note.id, note.body, revs))
+                }
+                Err(_) => None,
+            }
         } else {
-            let doc = kejian_notes::engine::parse_note_document(&n.body, &n.title, n.format_enum());
-            let out_items: Vec<(u8, String)> = outline(&doc)
-                .into_iter()
-                .map(|o| (o.level, o.text))
-                .collect();
-            let bl = svc
-                .backlinks(org_id, n.id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|b| b.title)
-                .collect();
-            let revs = svc
-                .list_revisions(org_id, n.id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| NoteRevisionVm {
-                    id: r.id,
-                    summary: r.summary.unwrap_or_else(|| "历史版本".into()),
-                    created_label: r
-                        .created_at
-                        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
-                        .unwrap_or_default(),
-                    body: r.body,
-                })
-                .collect();
-            (out_items, bl, revs)
+            None
         };
-        let n_format = n.format_enum();
-        let pname = n
-            .project_id
-            .and_then(|pid| proj_names.get(&pid).map(|x| x.0.clone()));
-        note_vms.push(NoteVm {
-            id: n.id,
-            title: n.title,
-            visibility: n.visibility,
-            body: n.body,
-            project_id: n.project_id,
-            project_name: pname,
-            task_id: n.task_id,
-            parent_note_id: n.parent_note_id,
-            format: n_format,
-            is_folder,
-            pinned: n.pinned,
-            archived: n.archived,
-            auto_extract_tasks: n.auto_extract_tasks,
-            tags: serde_json::from_value(n.tags).unwrap_or_default(),
-            updated_label: n
-                .updated_at
-                .map(|d| d.format("%m-%d %H:%M").to_string())
-                .unwrap_or_else(|| "刚刚".into()),
-            outline: out_items,
-            backlinks: bl,
-            revisions: std::sync::Arc::new(revs),
-        });
-    }
+
+        let mut titles = std::collections::HashMap::with_capacity(db_notes.len());
+        let mut vms = Vec::with_capacity(db_notes.len());
+        for n in db_notes {
+            let is_folder = n.format == "folder";
+            if !is_folder {
+                titles.insert(n.id, (n.title.clone(), n.task_id));
+            }
+            let (body, body_loaded, revs) = if is_folder {
+                (String::new(), true, Vec::new())
+            } else if let Some((pid, ref pbody, ref prevs)) = preloaded
+                && pid == n.id
+            {
+                (pbody.clone(), true, prevs.clone())
+            } else {
+                (String::new(), false, Vec::new())
+            };
+            let n_format = n.format_enum();
+            let pname = n
+                .project_id
+                .and_then(|pid| proj_names.get(&pid).map(|x| x.0.clone()));
+            vms.push(NoteVm {
+                id: n.id,
+                title: n.title,
+                visibility: n.visibility,
+                body,
+                body_loaded,
+                project_id: n.project_id,
+                project_name: pname,
+                task_id: n.task_id,
+                parent_note_id: n.parent_note_id,
+                format: n_format,
+                is_folder,
+                pinned: n.pinned,
+                archived: n.archived,
+                auto_extract_tasks: n.auto_extract_tasks,
+                tags: serde_json::from_value(n.tags).unwrap_or_default(),
+                updated_label: n
+                    .updated_at
+                    .map(|d| d.format("%m-%d %H:%M").to_string())
+                    .unwrap_or_else(|| "刚刚".into()),
+                outline: Vec::new(),
+                backlinks: Vec::new(),
+                revisions: std::sync::Arc::new(revs),
+            });
+        }
+        (vms, false, Some(titles))
+    } else {
+        (Vec::new(), true, None)
+    };
 
     // 关联笔记标题回填至 TaskVm（合并 notes.task_id 与 D13 note_entity_refs），并按优先级降序 + 创建时间降序排列。
     let active_task_refs = note_entity_refs::Entity::find()
@@ -3248,21 +4621,20 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
         .filter(note_entity_refs::Column::DeletedAt.is_null())
         .all(db)
         .await?;
-    let mut note_title_by_id: BTreeMap<Id, String> = BTreeMap::new();
     let mut linked_by_task: BTreeMap<Id, Vec<String>> = BTreeMap::new();
-    for nv in &note_vms {
-        if !nv.is_folder {
-            note_title_by_id.insert(nv.id, nv.title.clone());
-            if let Some(tid) = nv.task_id {
-                let entry = linked_by_task.entry(tid).or_default();
-                if !entry.contains(&nv.title) {
-                    entry.push(nv.title.clone());
-                }
+    let title_map = refreshed_note_titles
+        .as_ref()
+        .unwrap_or(&st.cached_note_titles);
+    for (ntitle, task_id_opt) in title_map.values() {
+        if let Some(tid) = task_id_opt {
+            let entry = linked_by_task.entry(*tid).or_default();
+            if !entry.contains(ntitle) {
+                entry.push(ntitle.clone());
             }
         }
     }
     for r in active_task_refs {
-        if let Some(ntitle) = note_title_by_id.get(&r.note_id) {
+        if let Some((ntitle, _)) = title_map.get(&r.note_id) {
             let entry = linked_by_task.entry(r.entity_id).or_default();
             if !entry.contains(ntitle) {
                 entry.push(ntitle.clone());
@@ -3280,25 +4652,47 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
             .then_with(|| task_created_at.get(&b.id).cmp(&task_created_at.get(&a.id)))
     });
 
-    let req = load_schedule_request(backend, org_id).await?;
-    let bars: Vec<GanttBarVm> = req
-        .tasks
+    // 复用已加载的 db_tasks / member_names / db_members 构建 ScheduleVm（避免重复查询 organizations/members/users/tasks/fixed_events）
+    let sched_deps = task_dependencies::Entity::find()
+        .filter(task_dependencies::Column::OrganizationId.eq(org_id))
+        .filter(task_dependencies::Column::DeletedAt.is_null())
+        .all(db)
+        .await?;
+    let mut sched_dep_map: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    for d in sched_deps {
+        sched_dep_map
+            .entry(d.successor_id)
+            .or_default()
+            .push(d.predecessor_id);
+    }
+    let sched_from = Utc::now().date_naive();
+    let task_title_map: BTreeMap<Id, &str> =
+        db_tasks.iter().map(|t| (t.id, t.name.as_str())).collect();
+    let bars: Vec<GanttBarVm> = db_tasks
         .iter()
         .enumerate()
         .map(|(idx, t)| {
-            let dur = (t.remaining_minutes().max(30) as f32 / 480.0).max(0.4);
+            let est = t.estimate_minutes.unwrap_or(60);
+            let spent = (t.spent_time / 60) as i32;
+            let rem = (est - spent).max(0);
+            let dur = (rem.max(30) as f32 / 480.0).max(0.4);
             let prev_start = st
                 .last_preview
                 .as_ref()
-                .and_then(|p| p.changes.iter().find(|c| c.task_id == t.task_id))
+                .and_then(|p| p.changes.iter().find(|c| c.task_id == t.id))
                 .and_then(|c| c.new_start)
-                .map(|dt| (dt.date() - req.schedule_from).num_days().max(0) as f32);
+                .map(|dt| (dt.date() - sched_from).num_days().max(0) as f32);
+            let progress_pct = if est <= 0 {
+                0
+            } else {
+                ((spent as f64 / est as f64) * 100.0).round().clamp(0.0, 100.0) as u8
+            };
             GanttBarVm {
-                task_id: t.task_id,
-                title: t.title.clone(),
+                task_id: t.id,
+                title: t.name.clone(),
                 assignee: t
-                    .assignee
-                    .and_then(|aid| req.member(&aid).map(|m| m.name.clone()))
+                    .assignee_id
+                    .and_then(|aid| member_names.get(&aid).cloned())
                     .unwrap_or_else(|| "未指派".into()),
                 start_day: (idx as f32 * 0.6).min(8.0),
                 duration_days: dur,
@@ -3306,10 +4700,10 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
                 critical: st
                     .last_preview
                     .as_ref()
-                    .is_some_and(|p| p.critical_path.contains(&t.task_id)),
+                    .is_some_and(|p| p.critical_path.contains(&t.id)),
                 pinned: t.schedule_pinned,
-                progress_pct: t.percent_complete(),
-                deps: t.deps.iter().map(|d| d.predecessor_id).collect(),
+                progress_pct,
+                deps: sched_dep_map.remove(&t.id).unwrap_or_default(),
             }
         })
         .collect();
@@ -3334,9 +4728,9 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
             p.changes
                 .iter()
                 .map(|c| {
-                    let title = req
-                        .task(&c.task_id)
-                        .map(|t| t.title.clone())
+                    let title = task_title_map
+                        .get(&c.task_id)
+                        .map(|s| (*s).to_string())
                         .unwrap_or_else(|| c.task_id.simple().to_string());
                     let old_span = match (c.old_start, c.old_end) {
                         (Some(s), Some(e)) => format!("{}–{}", s.format("%m/%d %H:%M"), e.format("%H:%M")),
@@ -3363,19 +4757,27 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
             p.unscheduled
                 .iter()
                 .map(|(id, why)| {
-                    let t = req
-                        .task(id)
-                        .map(|x| x.title.clone())
+                    let t = task_title_map
+                        .get(id)
+                        .map(|s| (*s).to_string())
                         .unwrap_or_else(|| id.simple().to_string());
                     (t, why.clone())
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let member_loads = req
-        .members
+    let member_loads = db_members
         .iter()
-        .map(|m| (m.name.clone(), 0, m.daily_capacity_minutes))
+        .map(|m| {
+            (
+                member_names
+                    .get(&m.id)
+                    .cloned()
+                    .unwrap_or_else(|| "成员".into()),
+                0,
+                daily_cap,
+            )
+        })
         .collect();
 
     let open_conflicts = sync_conflicts::Entity::find()
@@ -3430,6 +4832,9 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
         });
     }
 
+    let local_inv = kejian_sync::compute_sync_inventory(db, org_id, Some(user_id), true)
+        .await
+        .unwrap_or_default();
     let sstate = sync_state::Entity::find_by_id(org_id).one(db).await?;
     let sync_status = match sstate {
         Some(s) => SyncStatusVm {
@@ -3443,6 +4848,14 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
             last_pulled_seq: s.last_pulled_seq,
             last_pushed_seq: s.last_pushed_seq,
             last_error: s.last_error,
+            local_total: local_inv.total,
+            local_synced: local_inv.synced,
+            local_pending: local_inv.pending_push,
+            local_notes: local_inv.notes,
+            local_tasks: local_inv.tasks,
+            local_projects: local_inv.projects,
+            local_time_entries: local_inv.time_entries,
+            local_other: local_inv.other,
         },
         None => SyncStatusVm {
             connected: false,
@@ -3452,6 +4865,14 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
             last_pulled_seq: 0,
             last_pushed_seq: 0,
             last_error: None,
+            local_total: local_inv.total,
+            local_synced: local_inv.synced,
+            local_pending: local_inv.pending_push,
+            local_notes: local_inv.notes,
+            local_tasks: local_inv.tasks,
+            local_projects: local_inv.projects,
+            local_time_entries: local_inv.time_entries,
+            local_other: local_inv.other,
         },
     };
 
@@ -3604,6 +5025,10 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
     let (gamification_vm, habit_vms, reward_vms) =
         Box::pin(load_gamification_vms(backend, org_id, user_id)).await?;
 
+    if let Some(titles) = refreshed_note_titles {
+        st.cached_note_titles = titles;
+    }
+
     bus.send(AppMsg::SnapshotLoaded(Box::new(WorkspaceSnapshot {
         orgs,
         active_org_id: org_id,
@@ -3614,8 +5039,9 @@ async fn reload_and_send(st: &WorkerState, bus: &UiBus) -> KejianResult<()> {
         running_timers,
         tasks: task_vms,
         notes: note_vms,
+        notes_unchanged,
         schedule: ScheduleVm {
-            horizon_days: req.horizon_days as usize,
+            horizon_days: 14,
             bars,
             diagnostics,
             preview_changes,
@@ -3803,7 +5229,7 @@ async fn handle_gamification_cmd(
         }
         _ => return Ok(()),
     }
-    Box::pin(reload_and_send(st, bus)).await
+    Box::pin(reload_and_send_scoped(st, bus, ReloadScope::NonNotes)).await
 }
 
 async fn load_gamification_vms(
@@ -3938,4 +5364,22 @@ async fn load_gamification_vms(
         seals,
     };
     Ok((gamification_vm, habit_vms, reward_vms))
+}
+
+#[cfg(test)]
+mod catch_unwind_tests {
+    use super::{CatchUnwindFuture, panic_payload_message};
+
+    #[tokio::test]
+    async fn catch_unwind_future_recovers_from_async_panic() {
+        let res = CatchUnwindFuture(Box::pin(async {
+            panic!("boom-from-worker");
+        }))
+        .await;
+        let payload = res.expect_err("panic must be caught as Err");
+        assert_eq!(panic_payload_message(payload), "boom-from-worker");
+
+        let ok = CatchUnwindFuture(Box::pin(async { 42 })).await;
+        assert_eq!(ok.expect("normal completion"), 42);
+    }
 }

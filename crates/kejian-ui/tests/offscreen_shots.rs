@@ -134,6 +134,40 @@ fn render_all_8_views_light_and_dark_plus_modals() {
             );
         }
     }
+
+    // 2b. 选择远端同步空间弹窗（明/暗，校验宽文本与角色徽章无溢出）
+    for (dark, mode) in [(false, "light"), (true, "dark")] {
+        let mut app = KejianApp::for_demo(Tab::SyncConflicts, dark);
+        app.pending_sync_bind_choice = Some(kejian_ui::state::SyncBindChoiceVm {
+            remote_url: "http://198.51.100.10:8788".into(),
+            token: "demo-token".into(),
+            remote_user_name: "demo_user".into(),
+            local_org_id: uuid::Uuid::new_v4(),
+            local_org_name: "研发".into(),
+            local_item_count: 14267,
+            remote_orgs: vec![kejian_ui::state::RemoteOrgChoiceVm {
+                id: uuid::Uuid::new_v4(),
+                name: "默认空间".into(),
+                role: "owner".into(),
+            }],
+            sync_after_bind: true,
+        });
+        app.show_sync_bind_choice_modal = true;
+        let mut target = Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(build_theme(dark, app.settings.accent_seed, false));
+        ctx.frame(&mut target, &mut app);
+        std::thread::sleep(Duration::from_millis(350));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        let out = out_dir.join(format!("modal_sync_bind_choice_{mode}.png"));
+        let colors = write_snapshot_png(target.snapshot(), &out);
+        assert!(out.is_file() && out.metadata().unwrap().len() > 1024);
+        assert!(
+            colors > 20,
+            "modal_sync_bind_choice ({mode}) unique colors too low: {colors}"
+        );
+    }
 }
 
 #[test]
@@ -987,5 +1021,209 @@ fn notes_scroll_stability_across_equation_modal_and_overlays() {
             "switching notes must reset scroll to 0, got {}",
             app.last_notes_scroll_y
         );
+    }
+}
+
+#[test]
+fn offscreen_renders_chrome_single_row_note_tabs_light_and_dark() {
+    use kejian_ui::state::NoteVm;
+
+    let out_dir = shots_output_dir();
+    let sample_titles = [
+        "20260101090001-doc0001",
+        "产品想法",
+        "20260102101500-doc0002",
+        "草稿",
+        "20260103113000-doc0003",
+        "账单",
+        "作者",
+        "短期突击计划：系统架构师备考笔记",
+        "学习速记丨一个月系统梳理分布式架构与高可用设计核心要点（实践整理版）",
+        "[指南3.0] 零基础也能学会的网络分流配置：图形界面一键设置规则与代理链 - 教程",
+    ];
+
+    for dark in [false, true] {
+        let mut app = KejianApp::for_demo(Tab::Notes, dark);
+        app.open_note_tabs.clear();
+        let mut last_id = None;
+        for (i, &title) in sample_titles.iter().enumerate() {
+            let id = uuid::Uuid::from_u128(0xCAFE_1000 + i as u128);
+            app.snap.notes.push(NoteVm {
+                id,
+                title: title.into(),
+                visibility: "private".into(),
+                body: format!("# {title}\n\n演示正文 {i}"),
+                body_loaded: true,
+                project_id: None,
+                project_name: None,
+                task_id: None,
+                parent_note_id: None,
+                format: kejian_core::NoteFormat::Markdown,
+                is_folder: false,
+                pinned: i == 9,
+                archived: false,
+                auto_extract_tasks: false,
+                tags: vec![],
+                updated_label: "刚刚".into(),
+                outline: vec![],
+                backlinks: vec![],
+                revisions: std::sync::Arc::new(vec![]),
+            });
+            app.open_note_tabs.push(id);
+            last_id = Some(id);
+        }
+        app.bump_notes_rev();
+        if let Some(id) = last_id {
+            app.select_note(id);
+        }
+
+        let mut target = Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(build_theme(dark, app.settings.accent_seed, false));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let snap = target.snapshot();
+        let name = if dark {
+            "chrome_note_tabs_dark.png"
+        } else {
+            "chrome_note_tabs_light.png"
+        };
+        let colors = write_snapshot_png(snap, &out_dir.join(name));
+        assert!(colors > 20, "{name} expected >20 colors, got {colors}");
+    }
+}
+
+#[test]
+fn offscreen_workbench_overlap_and_linked_tasks_light_and_dark() {
+    use chrono::Datelike;
+    let out_dir = shots_output_dir();
+    let today = chrono::Local::now().date_naive();
+    let t_sync_id = uuid::Uuid::from_u128(0x9001);
+    let t_opt_id = uuid::Uuid::from_u128(0x9002);
+    let e_sync_id = uuid::Uuid::from_u128(0x9101);
+    let e_opt_id = uuid::Uuid::from_u128(0x9102);
+
+    for dark in [false, true] {
+        let mut app = KejianApp::for_demo(Tab::Tasks, dark);
+        app.timeline_anchor_date = today;
+        app.timeline_canvas.view_start_min = 450.0; // 07:30
+        app.timeline_canvas.view_span_min = 690.0; // -> 19:00
+        app.settings.workbench_right_w = 400.0;
+        app.snap.tasks = vec![
+            kejian_ui::state::TaskVm {
+                id: t_opt_id,
+                title: "优化关联+刻简".into(),
+                project_id: None,
+                project_name: "收件箱".into(),
+                status: kejian_core::TaskStatus::Doing,
+                priority: 500,
+                estimate_minutes: 30,
+                spent_minutes: 0,
+                due_label: Some(today.format("%Y-%m-%d").to_string()),
+                scheduled_label: None,
+                schedule_pinned: false,
+                overdue: false,
+                today: true,
+                tags: vec![],
+                deps: vec![],
+                linked_notes: vec![],
+                recurrence_rule: None,
+                recurrence_label: None,
+                difficulty: "normal".into(),
+            },
+            kejian_ui::state::TaskVm {
+                id: t_sync_id,
+                title: "同步问题".into(),
+                project_id: None,
+                project_name: "收件箱".into(),
+                status: kejian_core::TaskStatus::Todo,
+                priority: 500,
+                estimate_minutes: 270,
+                spent_minutes: 270,
+                due_label: Some(today.format("%Y-%m-%d").to_string()),
+                scheduled_label: None,
+                schedule_pinned: false,
+                overdue: false,
+                today: true,
+                tags: vec![],
+                deps: vec![],
+                linked_notes: vec![],
+                recurrence_rule: None,
+                recurrence_label: None,
+                difficulty: "normal".into(),
+            },
+        ];
+        app.snap.timeline_blocks = vec![
+            kejian_ui::state::TimelineBlock {
+                id: e_sync_id,
+                title: "同步问题".into(),
+                project: "未归属".into(),
+                project_id: None,
+                task_id: Some(t_sync_id),
+                tags: vec![],
+                kind: kejian_ui::state::BlockKind::Actual,
+                date: today,
+                day_idx: today.weekday().num_days_from_monday() as usize,
+                start_min: 8 * 60 + 15,
+                end_min: 12 * 60 + 45,
+                lane: 0,
+                lane_count: 2,
+                color: 0x0D9488,
+                color_override: None,
+                running: false,
+                pinned: false,
+            },
+            kejian_ui::state::TimelineBlock {
+                id: e_opt_id,
+                title: "优化关联+刻简".into(),
+                project: "未归属".into(),
+                project_id: None,
+                task_id: Some(t_opt_id),
+                tags: vec![],
+                kind: kejian_ui::state::BlockKind::Actual,
+                date: today,
+                day_idx: today.weekday().num_days_from_monday() as usize,
+                start_min: 12 * 60 + 25,
+                end_min: 12 * 60 + 35,
+                lane: 1,
+                lane_count: 2,
+                color: 0x3B63D6,
+                color_override: None,
+                running: true,
+                pinned: false,
+            },
+        ];
+        app.snap.running_timers = vec![kejian_ui::state::RunningTimerVm {
+            id: e_opt_id,
+            title: "优化关联+刻简".into(),
+            project: "未归属".into(),
+            elapsed_secs: 600,
+            started_at: chrono::Utc::now() - chrono::Duration::seconds(600),
+            started_hhmm: "12:25".into(),
+            color: 0x3B63D6,
+        }];
+        kejian_ui::timeline_canvas::assign_day_lanes_all_kinds(&mut app.snap.timeline_blocks);
+
+        let mut target = Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(build_theme(dark, app.settings.accent_seed, false));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let name = if dark {
+            "workbench_overlap_linked_dark.png"
+        } else {
+            "workbench_overlap_linked_light.png"
+        };
+        let colors = write_snapshot_png(target.snapshot(), &out_dir.join(name));
+        assert!(colors > 20, "{name} expected >20 colors, got {colors}");
+
+        if !dark {
+            app.open_create_time_record_modal(today, 14 * 60, 15 * 60, false);
+            ctx.frame(&mut target, &mut app);
+            std::thread::sleep(Duration::from_millis(250));
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            let mname = "modal_time_record_link_light.png";
+            let mc = write_snapshot_png(target.snapshot(), &out_dir.join(mname));
+            assert!(mc > 20, "{mname} expected >20 colors, got {mc}");
+        }
     }
 }

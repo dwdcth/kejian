@@ -641,7 +641,8 @@ async fn persist_docs(
     }
 
     let tx = db.begin().await?;
-    let mut touched_ids = Vec::new();
+    let mut touched: Vec<(Id, &str, &str)> = Vec::new();
+    let mut any_changed = false;
     let mut seen_ids = std::collections::HashSet::new();
     for doc in &docs {
         let note_id = doc.imported.meta.id.unwrap_or_else(Uuid::new_v4);
@@ -670,6 +671,7 @@ async fn persist_docs(
                 m.id
             }
             Some(m) => {
+                any_changed = true;
                 let body_changed = m.body != doc.imported.body;
                 let updated =
                     NotesService::upsert_imported_note_tx(&tx, &doc.imported, org, author).await?;
@@ -687,6 +689,7 @@ async fn persist_docs(
                 note_id
             }
             None => {
+                any_changed = true;
                 let created =
                     NotesService::upsert_imported_note_tx(&tx, &doc.imported, org, author).await?;
                 if created.format != want_fmt {
@@ -711,13 +714,17 @@ async fn persist_docs(
                 summary,
             )
             .await?;
-            touched_ids.push(saved_id);
+            touched.push((
+                saved_id,
+                doc.imported.title.as_str(),
+                doc.imported.body.as_str(),
+            ));
         }
     }
 
     // Refresh [[wiki-links]] inside the same transaction so partial failure rolls back cleanly.
-    for id in touched_ids {
-        let _ = NotesService::refresh_note_links_tx(&tx, org, id).await?;
+    if any_changed && !touched.is_empty() {
+        let _ = NotesService::refresh_note_links_batch_tx(&tx, org, &touched).await?;
     }
     tx.commit().await?;
 

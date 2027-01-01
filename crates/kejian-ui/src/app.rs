@@ -45,11 +45,25 @@ pub enum NoteRenameSource {
 /// 笔记界面按修订号/指纹缓存的派生视图数据，避免 60fps 帧循环重复扫描文档与计算 LCS diff。
 #[derive(Default)]
 pub struct NoteUiCache {
+    pub index_rev: u64,
+    pub note_by_id: HashMap<kejian_core::Id, usize>,
+    pub non_folder_count: usize,
+    pub tree_key: (u64, u64, String, u64),
+    pub tree_rows: std::sync::Arc<Vec<crate::state::NoteTreeRow>>,
+    pub tags_rev: u64,
+    pub all_tags: std::sync::Arc<Vec<(String, usize)>>,
+    pub tag_notes_key: (u64, Option<String>, String, u64),
+    pub tag_note_indices: std::sync::Arc<Vec<usize>>,
+    pub search_meta_rev: u64,
+    pub search_meta: std::sync::Arc<Vec<crate::state::NoteSearchMeta>>,
+    pub move_targets_key: (u64, Option<kejian_core::Id>, Option<kejian_core::Id>),
+    pub move_targets: std::sync::Arc<Vec<(String, String)>>,
     pub stats_key: (Option<kejian_core::Id>, u64),
     pub stats: kejian_notes::rich_editor::DocStats,
     pub outline_key: (Option<kejian_core::Id>, u64),
     pub outline: Vec<(kejian_notes::fdl_core::model::BlockId, u8, String)>,
-    pub wl_fingerprint: u64,
+    pub wl_rev: u64,
+    pub wl_candidates: std::sync::Arc<Vec<(kejian_core::Id, String, String)>>,
     pub backlinks_key: (Option<kejian_core::Id>, u64),
     pub backlinks: Vec<(kejian_core::Id, String, String)>,
     pub mentions: Vec<(kejian_core::Id, String, String)>,
@@ -60,12 +74,27 @@ pub struct NoteUiCache {
 impl NoteUiCache {
     /// 清空全部派生视图缓存并归还 Vec/HashMap 容量。
     pub fn clear(&mut self) {
+        self.index_rev = 0;
+        self.note_by_id.clear();
+        self.note_by_id.shrink_to_fit();
+        self.non_folder_count = 0;
+        self.tree_key = (0, 0, String::new(), 0);
+        self.tree_rows = std::sync::Arc::new(Vec::new());
+        self.tags_rev = 0;
+        self.all_tags = std::sync::Arc::new(Vec::new());
+        self.tag_notes_key = (0, None, String::new(), 0);
+        self.tag_note_indices = std::sync::Arc::new(Vec::new());
+        self.search_meta_rev = 0;
+        self.search_meta = std::sync::Arc::new(Vec::new());
+        self.move_targets_key = (0, None, None);
+        self.move_targets = std::sync::Arc::new(Vec::new());
         self.stats_key = (None, 0);
         self.stats = kejian_notes::rich_editor::DocStats::default();
         self.outline_key = (None, 0);
         self.outline.clear();
         self.outline.shrink_to_fit();
-        self.wl_fingerprint = 0;
+        self.wl_rev = 0;
+        self.wl_candidates = std::sync::Arc::new(Vec::new());
         self.backlinks_key = (None, 0);
         self.backlinks.clear();
         self.backlinks.shrink_to_fit();
@@ -75,20 +104,6 @@ impl NoteUiCache {
         self.rev_diffs.clear();
         self.rev_diffs.shrink_to_fit();
     }
-}
-
-pub fn notes_fingerprint(notes: &[NoteVm]) -> u64 {
-    let mut h = DefaultHasher::new();
-    notes.len().hash(&mut h);
-    for n in notes {
-        n.id.hash(&mut h);
-        n.is_folder.hash(&mut h);
-        n.title.hash(&mut h);
-        n.tags.hash(&mut h);
-        n.body.len().hash(&mut h);
-        n.updated_label.hash(&mut h);
-    }
-    h.finish()
 }
 
 pub struct KejianApp {
@@ -104,7 +119,7 @@ pub struct KejianApp {
     tray_tried: bool,
     pub hotkeys: Option<HotkeyManager>,
     notifier: Option<Notifier>,
-    headless_demo: bool,
+    pub(crate) headless_demo: bool,
 
     // ── 窗口驻留状态机 ──
     pub should_quit: bool,
@@ -173,6 +188,7 @@ pub struct KejianApp {
     known_note_folder_ids: HashSet<kejian_core::Id>,
     pub selected_folder_id: Option<kejian_core::Id>,
     pub open_note_tabs: Vec<kejian_core::Id>,
+    pub note_tabs_visible_cap: usize,
     pub note_find_open: bool,
     pub note_find_query: String,
     pub note_find_idx: usize,
@@ -207,6 +223,19 @@ pub struct KejianApp {
     pub show_page_style_picker: bool,
     pub note_find_focus_req: bool,
     pub note_ui_cache: NoteUiCache,
+    pub notes_rev: u64,
+    pub tasks_rev: u64,
+    pub expanded_folders_rev: u64,
+    pub snap_tags_rev: u64,
+    pub loading_note_id: Option<kejian_core::Id>,
+    pub note_search_hits_query: String,
+    pub note_search_hits: HashSet<kejian_core::Id>,
+    pub note_search_hits_rev: u64,
+    pub note_search_seq: u64,
+    pub note_search_last_text: String,
+    pub note_search_debounce_at: Option<std::time::Instant>,
+    pub cached_known_tags_rev: u64,
+    pub cached_known_tags: std::sync::Arc<Vec<String>>,
     pub note_tree_inline_op: Option<crate::state::NoteTreeInlineOp>,
     pub note_tree_inline_draft: String,
     pub note_tree_inline_focus_req: bool,
@@ -226,6 +255,7 @@ pub struct KejianApp {
     pub import_kind_key: String,
     pub import_dry_run: bool,
     pub last_import_summary: Option<kejian_import::ImportSummary>,
+    pub import_warnings_expanded: bool,
     pending_export_kind: Option<ExportKind>,
     pub provider_name_draft: String,
     pub provider_url_draft: String,
@@ -235,9 +265,13 @@ pub struct KejianApp {
     pub api_token_name_draft: String,
     pub api_token_scope_write: bool,
     pub last_issued_api_token: Option<(String, String, String)>,
+    pub sync_progress: crate::state::SyncProgressVm,
+    pub(crate) sync_status_probed_org: Option<kejian_core::Id>,
 
     // ── 一次性弹窗触发器与 Toast 队列 ──
     pub show_conflict_modal: bool,
+    pub show_sync_bind_choice_modal: bool,
+    pub pending_sync_bind_choice: Option<crate::state::SyncBindChoiceVm>,
     pub show_ai_confirm_modal: bool,
     pub show_ai_goal_planner_modal: bool,
     pub ai_goal_planner: crate::state::AiGoalPlannerState,
@@ -257,6 +291,7 @@ pub struct KejianApp {
     pub close_right_sheet_req: bool,
     last_layout_tier: crate::state::LayoutTier,
     last_show_left_inline: bool,
+    pub(crate) last_show_right_inline: bool,
     pending_layout_persist: bool,
     remote_url_autofilled: bool,
     pub import_running: bool,
@@ -268,6 +303,9 @@ pub struct KejianApp {
     pub quick_note_draft: String,
     pub palette_query: String,
     pub palette_selected_idx: usize,
+    pub palette_cache_key: (u64, u64, String),
+    pub palette_cache: std::sync::Arc<Vec<crate::views::modals::PaletteEntry>>,
+    cached_theme: Option<((bool, u32, bool), cpui::Theme)>,
     pending_toasts: Vec<(ToastTone, String)>,
 }
 
@@ -296,6 +334,16 @@ impl KejianApp {
             .filter(|n| n.is_folder)
             .map(|n| n.id)
             .collect();
+        let initial_expanded: HashSet<kejian_core::Id> =
+            if headless_demo && !snap.active_org_id.is_nil() {
+                settings
+                    .expanded_folders_for_org(snap.active_org_id)
+                    .into_iter()
+                    .filter(|id| initial_folders.contains(id))
+                    .collect()
+            } else {
+                HashSet::new()
+            };
         let (
             first_note_id,
             first_note_title,
@@ -327,15 +375,20 @@ impl KejianApp {
             &first_note_title,
             first_note_format,
         );
-        let note_canvas = crate::rich_canvas::NoteCanvasState::new_from_note(
+        let mut note_canvas = crate::rich_canvas::NoteCanvasState::new_from_note(
             first_note_id,
             &first_note_title,
             &first_note_body,
             first_note_format,
         );
+        note_canvas.set_allow_remote_images(
+            settings.remote_image_mode != crate::config::RemoteImageMode::Disabled,
+        );
         let first_task_id = snap.tasks.first().map(|t| t.id);
         let first_conflict_id = snap.conflicts.first().map(|c| c.id);
         let selected_report_idx = (!snap.report_rows.is_empty()).then_some(0);
+        let mut initial_sync_progress = crate::state::SyncProgressVm::default();
+        initial_sync_progress.sync_from_status(&snap.sync_status);
 
         Self {
             tx_msg,
@@ -411,10 +464,11 @@ impl KejianApp {
             note_autosave_status: None,
             note_editor_mode: crate::state::NoteEditorMode::Wysiwyg,
             note_canvas,
-            expanded_note_folders: initial_folders.clone(),
+            expanded_note_folders: initial_expanded,
             known_note_folder_ids: initial_folders,
             selected_folder_id: first_folder_id,
             open_note_tabs: first_note_id.into_iter().collect(),
+            note_tabs_visible_cap: 6,
             note_find_open: false,
             note_find_query: String::new(),
             note_find_idx: 0,
@@ -449,6 +503,19 @@ impl KejianApp {
             show_page_style_picker: false,
             note_find_focus_req: false,
             note_ui_cache: NoteUiCache::default(),
+            notes_rev: 1,
+            tasks_rev: 1,
+            expanded_folders_rev: 1,
+            snap_tags_rev: 1,
+            loading_note_id: None,
+            note_search_hits_query: String::new(),
+            note_search_hits: HashSet::new(),
+            note_search_hits_rev: 0,
+            note_search_seq: 0,
+            note_search_last_text: String::new(),
+            note_search_debounce_at: None,
+            cached_known_tags_rev: 0,
+            cached_known_tags: std::sync::Arc::new(Vec::new()),
             note_tree_inline_op: None,
             note_tree_inline_draft: String::new(),
             note_tree_inline_focus_req: false,
@@ -464,9 +531,10 @@ impl KejianApp {
             selected_conflict_id: first_conflict_id,
             selected_report_idx,
 
-            import_kind_key: "pagico3".into(),
+            import_kind_key: kejian_import::ImportKind::all()[0].key.to_string(),
             import_dry_run: true,
             last_import_summary: None,
+            import_warnings_expanded: false,
             pending_export_kind: None,
             provider_name_draft: String::new(),
             provider_url_draft: String::new(),
@@ -476,8 +544,12 @@ impl KejianApp {
             api_token_name_draft: String::new(),
             api_token_scope_write: true,
             last_issued_api_token: None,
+            sync_progress: initial_sync_progress,
+            sync_status_probed_org: None,
 
             show_conflict_modal: false,
+            show_sync_bind_choice_modal: false,
+            pending_sync_bind_choice: None,
             show_ai_confirm_modal: false,
             show_ai_goal_planner_modal: false,
             ai_goal_planner: crate::state::AiGoalPlannerState::default(),
@@ -497,6 +569,7 @@ impl KejianApp {
             close_right_sheet_req: false,
             last_layout_tier: crate::state::LayoutTier::Standard,
             last_show_left_inline: true,
+            last_show_right_inline: true,
             pending_layout_persist: false,
             remote_url_autofilled: !remote_url_initially_set,
             import_running: false,
@@ -508,6 +581,9 @@ impl KejianApp {
             quick_note_draft: String::new(),
             palette_query: String::new(),
             palette_selected_idx: 0,
+            palette_cache_key: (0, 0, String::new()),
+            palette_cache: std::sync::Arc::new(Vec::new()),
+            cached_theme: None,
             pending_toasts: Vec::new(),
         }
     }
@@ -619,14 +695,109 @@ impl KejianApp {
     /// 关窗时无条件释放可重建的纯业务 UI 派生缓存及快照内历史修订正文，下次唤窗自动重建。
     pub fn clear_ui_caches(&mut self) {
         self.note_ui_cache.clear();
+        self.cached_theme = None;
+        self.palette_cache_key = (0, 0, String::new());
+        self.palette_cache = std::sync::Arc::new(Vec::new());
+        self.cached_known_tags_rev = 0;
+        self.cached_known_tags = std::sync::Arc::new(Vec::new());
         self.eq_preview_cache = None;
         self.last_issued_api_token = None;
         self.note_canvas.release_render_caches();
         self.timeline_canvas.release_render_caches();
+        let active_id = self.selected_note_id;
         for n in &mut self.snap.notes {
             if !n.revisions.is_empty() {
                 n.revisions = std::sync::Arc::new(Vec::new());
                 self.revisions_evicted_on_close = true;
+            }
+            if !n.is_folder && Some(n.id) != active_id && n.body_loaded && self.worker_tx.is_some()
+            {
+                n.body.clear();
+                n.body.shrink_to_fit();
+                n.body_loaded = false;
+            }
+        }
+        self.bump_notes_rev();
+    }
+
+    pub fn bump_notes_rev(&mut self) {
+        self.notes_rev = self.notes_rev.wrapping_add(1).max(1);
+        self.snap_tags_rev = self.snap_tags_rev.wrapping_add(1).max(1);
+    }
+
+    pub fn bump_tasks_rev(&mut self) {
+        self.tasks_rev = self.tasks_rev.wrapping_add(1).max(1);
+    }
+
+    pub fn bump_expanded_rev(&mut self) {
+        self.expanded_folders_rev = self.expanded_folders_rev.wrapping_add(1).max(1);
+    }
+
+    pub fn ensure_note_index(&mut self) {
+        if self.note_ui_cache.index_rev == self.notes_rev {
+            return;
+        }
+        self.note_ui_cache.note_by_id.clear();
+        self.note_ui_cache.note_by_id.reserve(self.snap.notes.len());
+        let mut non_folder = 0usize;
+        for (idx, n) in self.snap.notes.iter().enumerate() {
+            self.note_ui_cache.note_by_id.insert(n.id, idx);
+            if !n.is_folder {
+                non_folder += 1;
+            }
+        }
+        self.note_ui_cache.non_folder_count = non_folder;
+        self.note_ui_cache.index_rev = self.notes_rev;
+    }
+
+    pub fn ensure_note_search_meta(
+        &mut self,
+    ) -> std::sync::Arc<Vec<crate::state::NoteSearchMeta>> {
+        if self.note_ui_cache.search_meta_rev != self.notes_rev {
+            let built: Vec<crate::state::NoteSearchMeta> = self
+                .snap
+                .notes
+                .iter()
+                .map(crate::state::NoteSearchMeta::from_note)
+                .collect();
+            self.note_ui_cache.search_meta = std::sync::Arc::new(built);
+            self.note_ui_cache.search_meta_rev = self.notes_rev;
+        }
+        std::sync::Arc::clone(&self.note_ui_cache.search_meta)
+    }
+
+    pub fn known_tags(&mut self) -> std::sync::Arc<Vec<String>> {
+        if self.cached_known_tags_rev != self.snap_tags_rev {
+            self.cached_known_tags = std::sync::Arc::new(
+                crate::views::short_syntax_ui::collect_known_tags_from_snap(&self.snap),
+            );
+            self.cached_known_tags_rev = self.snap_tags_rev;
+        }
+        std::sync::Arc::clone(&self.cached_known_tags)
+    }
+
+    fn evict_distant_note_bodies(&mut self) {
+        let loaded_count = self
+            .snap
+            .notes
+            .iter()
+            .filter(|n| !n.is_folder && n.body_loaded)
+            .count();
+        if loaded_count <= 16 {
+            return;
+        }
+        let sel = self.selected_note_id;
+        let tabs: HashSet<kejian_core::Id> = self.open_note_tabs.iter().copied().collect();
+        for n in &mut self.snap.notes {
+            if !n.is_folder
+                && n.body_loaded
+                && Some(n.id) != sel
+                && !tabs.contains(&n.id)
+            {
+                n.body.clear();
+                n.body.shrink_to_fit();
+                n.body_loaded = false;
+                n.revisions = std::sync::Arc::new(Vec::new());
             }
         }
     }
@@ -693,6 +864,45 @@ impl KejianApp {
         self.pending_toasts.push((tone, text.into()));
     }
 
+    pub fn set_remote_image_mode(&mut self, mode: crate::config::RemoteImageMode) {
+        if self.settings.remote_image_mode == mode {
+            return;
+        }
+        self.settings.remote_image_mode = mode;
+        self.save_settings_file_only();
+        self.note_canvas
+            .set_allow_remote_images(mode != crate::config::RemoteImageMode::Disabled);
+        self.note_canvas.clear_remote_image_cache();
+        let msg = match mode {
+            crate::config::RemoteImageMode::PersistToLibrary => {
+                "外链图片策略已切换为：直接入库（将自动转存为本地链接）"
+            }
+            crate::config::RemoteImageMode::CacheOnly => {
+                "外链图片策略已切换为：仅放缓存（不修改笔记正文）"
+            }
+            crate::config::RemoteImageMode::Disabled => {
+                "外链图片策略已切换为：不加载（纯离线模式）"
+            }
+        };
+        self.push_toast(ToastTone::Info, msg);
+    }
+
+    pub fn clear_remote_image_cache(&mut self) {
+        self.note_canvas.clear_remote_image_cache();
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::ClearRemoteImageCache);
+        } else {
+            let (removed, freed) = crate::remote_image::clear_remote_image_cache(
+                &crate::remote_image::default_cache_dir(),
+            );
+            let kb = (freed as f64 / 1024.0).round() as u64;
+            self.push_toast(
+                ToastTone::Success,
+                format!("已清理 {removed} 个外链图片缓存文件（约 {kb} KB）"),
+            );
+        }
+    }
+
     pub fn persist_settings(&mut self) {
         if self.headless_demo {
             return;
@@ -709,7 +919,34 @@ impl KejianApp {
         });
     }
 
-    fn send_cmd(&mut self, cmd: WorkerCmd) {
+    /// 仅保存桌面配置到磁盘，不重置后台自动同步定时器（用于高频 UI 偏好如文件夹展开态）。
+    fn save_settings_file_only(&mut self) {
+        if self.headless_demo || self.config_corrupted {
+            return;
+        }
+        let path = UiSettings::default_path();
+        if let Err(e) = self.settings.save_to(&path) {
+            self.push_toast(ToastTone::Danger, e);
+        }
+    }
+
+    fn sync_and_persist_expanded_folders(&mut self) {
+        self.bump_expanded_rev();
+        let org_id = self.loaded_org_id.unwrap_or(self.snap.active_org_id);
+        if !org_id.is_nil()
+            && self
+                .settings
+                .set_expanded_folders_for_org(org_id, &self.expanded_note_folders)
+        {
+            self.save_settings_file_only();
+        }
+    }
+
+    pub(crate) fn has_worker(&self) -> bool {
+        self.worker_tx.is_some()
+    }
+
+    pub(crate) fn send_cmd(&mut self, cmd: WorkerCmd) {
         if let Some(ref tx) = self.worker_tx {
             let _ = tx.send(cmd);
         }
@@ -900,6 +1137,16 @@ impl KejianApp {
                 let e_loc = range.end.with_timezone(&chrono::Local);
                 let start_min = (s_loc.hour() * 60 + s_loc.minute()) as i32;
                 let end_min = (e_loc.hour() * 60 + e_loc.minute()) as i32;
+                let dur_est = estimate_minutes.unwrap_or((end_min - start_min).max(15));
+                let linked_tid = self.resolve_or_create_demo_task(
+                    &desc,
+                    resolved_proj_id,
+                    s_loc.date_naive(),
+                    Some(dur_est),
+                    false,
+                    priority,
+                    recurrence_rule.clone(),
+                );
                 let tags = crate::timeline_canvas::extract_inline_tags(&desc);
                 let color = crate::state::resolve_block_color(
                     &self.snap.timeline_color_prefs,
@@ -913,7 +1160,7 @@ impl KejianApp {
                     title: desc.clone(),
                     project: project_name,
                     project_id: resolved_proj_id,
-                    task_id: None,
+                    task_id: linked_tid,
                     tags,
                     kind: crate::state::BlockKind::Actual,
                     date: s_loc.date_naive(),
@@ -930,7 +1177,14 @@ impl KejianApp {
                 });
                 crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
                 self.recalc_demo_today_totals();
-                self.push_toast(ToastTone::Success, format!("演示模式已记录工时：{desc}"));
+                self.push_toast(
+                    ToastTone::Success,
+                    if linked_tid.is_some() {
+                        format!("演示模式已创建任务并记录工时：{desc}")
+                    } else {
+                        format!("演示模式已记录工时：{desc}")
+                    },
+                );
             } else {
                 let id = uuid::Uuid::new_v4();
                 let est = estimate_minutes.unwrap_or(30);
@@ -943,6 +1197,7 @@ impl KejianApp {
                         title: note_title.clone(),
                         visibility: "private".into(),
                         body,
+                        body_loaded: true,
                         project_id: resolved_proj_id,
                         project_name: resolved_proj_id.map(|_| project_name.clone()),
                         task_id: Some(id),
@@ -1056,6 +1311,15 @@ impl KejianApp {
                 let e_local = range.end.with_timezone(&chrono::Local);
                 let start_min = (s_local.hour() * 60 + s_local.minute()) as i32;
                 let end_min = (e_local.hour() * 60 + e_local.minute()) as i32;
+                let linked_tid = self.resolve_or_create_demo_task(
+                    &desc,
+                    proj_id,
+                    s_local.date_naive(),
+                    Some((end_min - start_min).max(15)),
+                    false,
+                    parsed.priority,
+                    parsed.recurrence_rule.clone(),
+                );
                 let tags = crate::timeline_canvas::extract_inline_tags(&desc);
                 let color = crate::state::resolve_block_color(
                     &self.snap.timeline_color_prefs,
@@ -1069,7 +1333,7 @@ impl KejianApp {
                     title: desc.clone(),
                     project: project_name,
                     project_id: proj_id,
-                    task_id: None,
+                    task_id: linked_tid,
                     tags,
                     kind: crate::state::BlockKind::Actual,
                     date: s_local.date_naive(),
@@ -1088,7 +1352,14 @@ impl KejianApp {
                 let dur_secs = (range.end - range.start).num_seconds().max(0);
                 self.snap.today_cumulative_secs += dur_secs;
                 self.snap.today_wall_clock_secs += dur_secs;
-                self.push_toast(ToastTone::Success, format!("演示模式已记录工时：{desc}"));
+                self.push_toast(
+                    ToastTone::Success,
+                    if linked_tid.is_some() {
+                        format!("演示模式已创建任务并记录工时：{desc}")
+                    } else {
+                        format!("演示模式已记录工时：{desc}")
+                    },
+                );
             } else {
                 let title = if parsed.directive.title.trim().is_empty() {
                     text.clone()
@@ -1228,6 +1499,7 @@ impl KejianApp {
                     title: clean_title.to_string(),
                     visibility: "org".into(),
                     body: body.clone(),
+                    body_loaded: true,
                     project_id: None,
                     project_name: None,
                     task_id: None,
@@ -1244,7 +1516,7 @@ impl KejianApp {
                     revisions: std::sync::Arc::new(vec![]),
                 },
             );
-            self.note_ui_cache.wl_fingerprint = 0;
+            self.bump_notes_rev();
             self.select_note(id);
             self.push_toast(ToastTone::Success, format!("已保存为新笔记：{clean_title}"));
         }
@@ -1327,6 +1599,7 @@ impl KejianApp {
                 title: clean.to_string(),
                 visibility: "private".into(),
                 body,
+                body_loaded: true,
                 project_id,
                 project_name: pname,
                 task_id: Some(task_id),
@@ -1342,6 +1615,7 @@ impl KejianApp {
                 backlinks: vec![],
                 revisions: std::sync::Arc::new(vec![]),
             });
+            self.bump_notes_rev();
             if let Some(tk) = self.snap.tasks.iter_mut().find(|t| t.id == task_id)
                 && !tk.linked_notes.iter().any(|x| x == clean)
             {
@@ -1876,6 +2150,97 @@ impl KejianApp {
         }
     }
 
+    pub fn running_elapsed_secs(&self, rt: &crate::state::RunningTimerVm) -> i64 {
+        if self.headless_demo {
+            rt.elapsed_secs
+        } else {
+            (chrono::Utc::now() - rt.started_at).num_seconds().max(0)
+        }
+    }
+
+    fn is_generic_timer_title(title: &str) -> bool {
+        let trimmed = title.trim();
+        trimmed.is_empty() || matches!(trimmed, "专注计时" | "时间记录" | "快速记录工时")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_or_create_demo_task(
+        &mut self,
+        title: &str,
+        project_id: Option<kejian_core::Id>,
+        date: chrono::NaiveDate,
+        est_mins: Option<i32>,
+        is_running: bool,
+        priority: Option<i32>,
+        recurrence_rule: Option<String>,
+    ) -> Option<kejian_core::Id> {
+        if Self::is_generic_timer_title(title) {
+            return None;
+        }
+        let trimmed = title.trim();
+        let local_today = chrono::Local::now().date_naive();
+        if let Some(tk) = self.snap.tasks.iter_mut().find(|t| {
+            !matches!(
+                t.status,
+                kejian_core::TaskStatus::Done | kejian_core::TaskStatus::Dropped
+            ) && t.title.trim().eq_ignore_ascii_case(trimmed)
+                && (project_id.is_none() || t.project_id == project_id)
+        }) {
+            if is_running && tk.status == kejian_core::TaskStatus::Todo {
+                tk.status = kejian_core::TaskStatus::Doing;
+            }
+            if tk.due_label.is_none() && tk.scheduled_label.is_none() {
+                tk.due_label = Some(date.format("%Y-%m-%d").to_string());
+                tk.today = date <= local_today;
+                tk.overdue = date < local_today;
+            }
+            return Some(tk.id);
+        }
+        let id = uuid::Uuid::new_v4();
+        let pname = project_id
+            .and_then(|pid| {
+                self.snap
+                    .projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.name.clone())
+            })
+            .unwrap_or_else(|| "收件箱".into());
+        let rec_label =
+            kejian_core::recurrence::format_recurrence_label(recurrence_rule.as_deref());
+        let status = if is_running {
+            kejian_core::TaskStatus::Doing
+        } else {
+            kejian_core::TaskStatus::Todo
+        };
+        self.snap.tasks.insert(
+            0,
+            TaskVm {
+                id,
+                title: trimmed.to_string(),
+                project_id,
+                project_name: pname,
+                status,
+                priority: priority.unwrap_or(500),
+                estimate_minutes: est_mins.unwrap_or(30).clamp(5, 1440),
+                spent_minutes: 0,
+                due_label: Some(date.format("%Y-%m-%d").to_string()),
+                scheduled_label: None,
+                schedule_pinned: false,
+                overdue: date < local_today,
+                today: date <= local_today,
+                tags: crate::timeline_canvas::extract_inline_tags(trimmed),
+                deps: vec![],
+                linked_notes: vec![],
+                recurrence_rule,
+                recurrence_label: rec_label,
+                difficulty: "normal".into(),
+            },
+        );
+        self.selected_task_id = Some(id);
+        Some(id)
+    }
+
     pub fn start_quick_timer(&mut self, title: &str) {
         let ctx = crate::views::short_syntax_ui::local_parse_context();
         let parsed = kejian_core::short_syntax::parse_rich(title, &ctx);
@@ -1893,6 +2258,7 @@ impl KejianApp {
         } else {
             None
         };
+        let create_linked = !Self::is_generic_timer_title(&clean);
 
         if self.worker_tx.is_some() {
             if let Some(range) = parsed.directive.time {
@@ -1904,6 +2270,7 @@ impl KejianApp {
                     end: Some(range.end),
                     color_override: None,
                     project_name_hint,
+                    create_linked_task: create_linked,
                 });
             } else if let Some(start_utc) = parsed.scheduled_at
                 && !parsed.is_now
@@ -1916,6 +2283,7 @@ impl KejianApp {
                     end: None,
                     color_override: None,
                     project_name_hint,
+                    create_linked_task: create_linked,
                 });
             } else {
                 self.send_cmd(WorkerCmd::StartTimer {
@@ -1923,6 +2291,7 @@ impl KejianApp {
                     project_id: matched_proj_id,
                     task_id: None,
                     project_name_hint,
+                    create_linked_task: create_linked,
                 });
             }
         } else {
@@ -1954,12 +2323,25 @@ impl KejianApp {
                 let e_loc = range.end.with_timezone(&chrono::Local);
                 let sm = (s_loc.hour() * 60 + s_loc.minute()) as i32;
                 let em = (e_loc.hour() * 60 + e_loc.minute()) as i32;
+                let linked_tid = create_linked
+                    .then(|| {
+                        self.resolve_or_create_demo_task(
+                            &clean,
+                            proj_id,
+                            s_loc.date_naive(),
+                            Some((em - sm).max(15)),
+                            false,
+                            None,
+                            None,
+                        )
+                    })
+                    .flatten();
                 self.snap.timeline_blocks.push(crate::state::TimelineBlock {
                     id: uuid::Uuid::new_v4(),
                     title: clean.clone(),
                     project: pname,
                     project_id: proj_id,
-                    task_id: None,
+                    task_id: linked_tid,
                     tags,
                     kind: crate::state::BlockKind::Actual,
                     date: s_loc.date_naive(),
@@ -1982,16 +2364,29 @@ impl KejianApp {
                     .filter(|_| !parsed.is_now)
                     .map(|u| u.with_timezone(&chrono::Local))
                     .unwrap_or_else(chrono::Local::now);
+                let start_utc = local_start.with_timezone(&chrono::Utc);
                 let started_hhmm = local_start.format("%H:%M").to_string();
                 let smin = (local_start.hour() * 60 + local_start.minute()) as i32;
+                let linked_tid = create_linked
+                    .then(|| {
+                        self.resolve_or_create_demo_task(
+                            &clean,
+                            proj_id,
+                            local_start.date_naive(),
+                            None,
+                            true,
+                            None,
+                            None,
+                        )
+                    })
+                    .flatten();
                 let tid = uuid::Uuid::new_v4();
                 self.snap.running_timers.push(crate::state::RunningTimerVm {
                     id: tid,
                     title: clean.clone(),
                     project: pname.clone(),
-                    elapsed_secs: (chrono::Utc::now() - local_start.with_timezone(&chrono::Utc))
-                        .num_seconds()
-                        .max(0),
+                    elapsed_secs: (chrono::Utc::now() - start_utc).num_seconds().max(0),
+                    started_at: start_utc,
                     started_hhmm,
                     color: resolved_color,
                 });
@@ -2000,7 +2395,7 @@ impl KejianApp {
                     title: clean.clone(),
                     project: pname,
                     project_id: proj_id,
-                    task_id: None,
+                    task_id: linked_tid,
                     tags,
                     kind: crate::state::BlockKind::Actual,
                     date: local_start.date_naive(),
@@ -2060,6 +2455,7 @@ impl KejianApp {
             },
             description: prefill_desc,
             project_id_str: String::new(),
+            task_link_choice: crate::state::TASK_LINK_CREATE.to_string(),
             date_str: d_str.clone(),
             end_date_str: d_str,
             start_hhmm: crate::timeline_canvas::format_hhmm(s),
@@ -2099,6 +2495,7 @@ impl KejianApp {
             },
             description: blk.title,
             project_id_str: blk.project_id.map(|id| id.to_string()).unwrap_or_default(),
+            task_link_choice: blk.task_id.map(|id| id.to_string()).unwrap_or_default(),
             date_str: d_str.clone(),
             end_date_str: d_str,
             start_hhmm: crate::timeline_canvas::format_hhmm(blk.start_min),
@@ -2228,6 +2625,12 @@ impl KejianApp {
             });
         let parsed_tags = crate::timeline_canvas::extract_inline_tags(&title);
 
+        let (explicit_task_id, create_linked_task) = match m.task_link_choice.trim() {
+            crate::state::TASK_LINK_CREATE => (None, true),
+            "" => (None, false),
+            raw => (uuid::Uuid::parse_str(raw).ok(), false),
+        };
+
         if let Some(editing_id) = m.editing_id {
             let masked_override = m.color_override.map(|c| c & 0x00FF_FFFF);
             let resolved_color = crate::state::resolve_block_color(
@@ -2237,6 +2640,19 @@ impl KejianApp {
                 &parsed_tags,
                 pcolor_opt,
             );
+            let resolved_task_opt = if self.worker_tx.is_none() && create_linked_task {
+                self.resolve_or_create_demo_task(
+                    &title,
+                    matched_proj_id,
+                    date,
+                    (!is_running).then_some((display_end_min - start_min).max(5)),
+                    is_running,
+                    None,
+                    None,
+                )
+            } else {
+                explicit_task_id
+            };
             let was_running = self
                 .snap
                 .timeline_blocks
@@ -2252,6 +2668,7 @@ impl KejianApp {
                 use chrono::Datelike;
                 b.title = title.clone();
                 b.project_id = matched_proj_id;
+                b.task_id = resolved_task_opt;
                 b.project = pname.clone();
                 b.color = resolved_color;
                 b.color_override = masked_override;
@@ -2272,6 +2689,7 @@ impl KejianApp {
             {
                 rt.title = title.clone();
                 rt.project = pname.clone();
+                rt.started_at = start_utc;
                 rt.color = resolved_color;
             }
             crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
@@ -2286,10 +2704,12 @@ impl KejianApp {
                     entry_id: editing_id,
                     title: Some(title),
                     project_id: Some(matched_proj_id),
+                    task_id: (!create_linked_task).then_some(explicit_task_id),
                     start: Some(start_utc),
                     end: end_patch,
                     color_override: Some(masked_override),
                     project_name_hint,
+                    create_linked_task,
                 });
             } else {
                 self.push_toast(ToastTone::Success, "已更新时间记录");
@@ -2298,15 +2718,29 @@ impl KejianApp {
             self.send_cmd(WorkerCmd::CreateTimeEntry {
                 title,
                 project_id: matched_proj_id,
-                task_id: None,
+                task_id: explicit_task_id,
                 start: start_utc,
                 end: end_utc_opt,
                 color_override: m.color_override.map(|c| c & 0x00FF_FFFF),
                 project_name_hint,
+                create_linked_task,
             });
         } else {
             use chrono::Datelike;
             let nid = uuid::Uuid::new_v4();
+            let linked_tid = if create_linked_task {
+                self.resolve_or_create_demo_task(
+                    &title,
+                    matched_proj_id,
+                    date,
+                    (!is_running).then_some((display_end_min - start_min).max(5)),
+                    is_running,
+                    None,
+                    None,
+                )
+            } else {
+                explicit_task_id
+            };
             let masked_override = m.color_override.map(|c| c & 0x00FF_FFFF);
             let resolved_color = crate::state::resolve_block_color(
                 &self.snap.timeline_color_prefs,
@@ -2320,7 +2754,7 @@ impl KejianApp {
                 title: title.clone(),
                 project: pname.clone(),
                 project_id: matched_proj_id,
-                task_id: None,
+                task_id: linked_tid,
                 tags: parsed_tags,
                 kind: crate::state::BlockKind::Actual,
                 date,
@@ -2340,6 +2774,7 @@ impl KejianApp {
                     title: title.clone(),
                     project: pname,
                     elapsed_secs: (chrono::Utc::now() - start_utc).num_seconds().max(0),
+                    started_at: start_utc,
                     started_hhmm: crate::timeline_canvas::format_hhmm(start_min),
                     color: resolved_color,
                 });
@@ -2347,7 +2782,14 @@ impl KejianApp {
             crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
             self.recalc_demo_today_totals();
             self.timeline_canvas.selected_block_id = Some(nid);
-            self.push_toast(ToastTone::Success, format!("已记录工时：{title}"));
+            self.push_toast(
+                ToastTone::Success,
+                if explicit_task_id.is_none() && linked_tid.is_some() {
+                    format!("已记录工时并同步待办：{title}")
+                } else {
+                    format!("已记录工时：{title}")
+                },
+            );
         }
         true
     }
@@ -2361,17 +2803,23 @@ impl KejianApp {
     ) {
         let s = start_min.clamp(0, 1439);
         let e = end_min.clamp((s + 1).min(1440), 1440);
-        let running = self
+        let Some((kind, task_id_opt, running)) = self
             .snap
             .timeline_blocks
             .iter()
             .find(|b| b.id == block_id)
-            .is_some_and(|b| b.running);
+            .map(|b| (b.kind, b.task_id, b.running))
+        else {
+            return;
+        };
+        if kind == crate::state::BlockKind::Fixed {
+            return;
+        }
         if let Some(blk) = self
             .snap
             .timeline_blocks
             .iter_mut()
-            .find(|b| b.id == block_id && b.kind == crate::state::BlockKind::Actual)
+            .find(|b| b.id == block_id)
         {
             use chrono::Datelike;
             blk.date = date;
@@ -2383,17 +2831,47 @@ impl KejianApp {
         }
         crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
         self.recalc_demo_today_totals();
-        if self.worker_tx.is_some() {
+        if kind == crate::state::BlockKind::Planned {
+            let tid = task_id_opt.unwrap_or(block_id);
+            if let Some(tk) = self.snap.tasks.iter_mut().find(|t| t.id == tid) {
+                tk.scheduled_label = Some(format!(
+                    "{} {}–{}",
+                    date.format("%m/%d"),
+                    crate::timeline_canvas::format_hhmm(s),
+                    crate::timeline_canvas::format_hhmm(e)
+                ));
+                tk.schedule_pinned = true;
+            }
+            if self.worker_tx.is_some() {
+                self.send_cmd(WorkerCmd::ScheduleTask {
+                    task_id: tid,
+                    start: local_min_to_utc(date, s),
+                    end: local_min_to_utc(date, e),
+                    pin: true,
+                });
+            } else {
+                self.push_toast(
+                    ToastTone::Info,
+                    format!(
+                        "已调整计划时段为 {}–{}",
+                        crate::timeline_canvas::format_hhmm(s),
+                        crate::timeline_canvas::format_hhmm(e)
+                    ),
+                );
+            }
+        } else if self.worker_tx.is_some() {
             let start_utc = local_min_to_utc(date, s);
             let end_patch = (!running).then(|| Some(local_min_to_utc(date, e)));
             self.send_cmd(WorkerCmd::UpdateTimeEntry {
                 entry_id: block_id,
                 title: None,
                 project_id: None,
+                task_id: None,
                 start: Some(start_utc),
                 end: end_patch,
                 color_override: None,
                 project_name_hint: None,
+                create_linked_task: false,
             });
         } else {
             self.push_toast(
@@ -2421,6 +2899,7 @@ impl KejianApp {
         } else {
             title.trim()
         };
+        let create_linked = !Self::is_generic_timer_title(clean);
         if self.worker_tx.is_some() {
             self.send_cmd(WorkerCmd::CreateTimeEntry {
                 title: clean.to_string(),
@@ -2430,10 +2909,18 @@ impl KejianApp {
                 end: None,
                 color_override: None,
                 project_name_hint: None,
+                create_linked_task: create_linked,
             });
         } else {
             use chrono::Datelike;
             let nid = uuid::Uuid::new_v4();
+            let linked_tid = create_linked
+                .then(|| {
+                    self.resolve_or_create_demo_task(
+                        clean, project_id, date, None, true, None, None,
+                    )
+                })
+                .flatten();
             let (pname, pcolor_opt) = project_id
                 .and_then(|pid| {
                     self.snap
@@ -2456,6 +2943,7 @@ impl KejianApp {
                 title: clean.to_string(),
                 project: pname.clone(),
                 elapsed_secs: (chrono::Utc::now() - start_utc).num_seconds().max(0),
+                started_at: start_utc,
                 started_hhmm: crate::timeline_canvas::format_hhmm(s),
                 color: resolved_color,
             });
@@ -2464,7 +2952,7 @@ impl KejianApp {
                 title: clean.to_string(),
                 project: pname,
                 project_id,
-                task_id: None,
+                task_id: linked_tid,
                 tags,
                 kind: crate::state::BlockKind::Actual,
                 date,
@@ -2500,11 +2988,13 @@ impl KejianApp {
             return;
         };
         if self.worker_tx.is_some() {
+            let create_linked = blk.task_id.is_none() && !Self::is_generic_timer_title(&blk.title);
             self.send_cmd(WorkerCmd::StartTimer {
                 title: blk.title,
                 project_id: blk.project_id,
                 task_id: blk.task_id,
                 project_name_hint: None,
+                create_linked_task: create_linked,
             });
         } else {
             self.start_quick_timer(&blk.title);
@@ -2627,6 +3117,7 @@ impl KejianApp {
                 end: Some(local_min_to_utc(blk.date, ne)),
                 color_override: ov_color,
                 project_name_hint: None,
+                create_linked_task: false,
             });
         } else {
             let mut copy = blk;
@@ -2735,10 +3226,12 @@ impl KejianApp {
                 entry_id,
                 title: None,
                 project_id: None,
+                task_id: None,
                 start: None,
                 end: None,
                 color_override: Some(masked),
                 project_name_hint: None,
+                create_linked_task: false,
             });
         } else {
             self.push_toast(ToastTone::Info, "时间块独立配色已更新（演示模式）");
@@ -2828,14 +3321,72 @@ impl KejianApp {
     }
 
     pub fn start_task_timer(&mut self, tk: &TaskVm) {
+        if let Some(t) = self.snap.tasks.iter_mut().find(|x| x.id == tk.id)
+            && t.status == kejian_core::TaskStatus::Todo
+        {
+            t.status = kejian_core::TaskStatus::Doing;
+        }
         self.send_cmd(WorkerCmd::StartTimer {
             title: tk.title.clone(),
             project_id: tk.project_id,
             task_id: Some(tk.id),
             project_name_hint: None,
+            create_linked_task: false,
         });
         if self.worker_tx.is_none() {
             self.start_quick_timer(&tk.title);
+        }
+    }
+
+    pub fn promote_time_entry_to_task(&mut self, entry_id: kejian_core::Id) {
+        let Some(blk) = self
+            .snap
+            .timeline_blocks
+            .iter()
+            .find(|b| b.id == entry_id && b.kind == crate::state::BlockKind::Actual)
+            .cloned()
+        else {
+            return;
+        };
+        if blk.task_id.is_some() {
+            self.push_toast(ToastTone::Info, "该时间记录已关联待办");
+            return;
+        }
+        if Self::is_generic_timer_title(&blk.title) {
+            self.push_toast(ToastTone::Warning, "通用标题无法自动转待办，请先编辑记录描述");
+            return;
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::PromoteTimeEntryToTask { entry_id });
+        } else if let Some(tid) = self.resolve_or_create_demo_task(
+            &blk.title,
+            blk.project_id,
+            blk.date,
+            (!blk.running).then_some((blk.end_min - blk.start_min).max(5)),
+            blk.running,
+            None,
+            None,
+        ) {
+            if let Some(b) = self.snap.timeline_blocks.iter_mut().find(|b| b.id == entry_id) {
+                b.task_id = Some(tid);
+            }
+            self.push_toast(ToastTone::Success, "已添加到待办清单并关联工时");
+        }
+    }
+
+    pub fn unschedule_task(&mut self, task_id: kejian_core::Id) {
+        self.snap
+            .timeline_blocks
+            .retain(|b| !(b.kind == crate::state::BlockKind::Planned && b.task_id == Some(task_id)));
+        if let Some(tk) = self.snap.tasks.iter_mut().find(|t| t.id == task_id) {
+            tk.scheduled_label = None;
+            tk.schedule_pinned = false;
+        }
+        crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::UnscheduleTask { task_id });
+        } else {
+            self.push_toast(ToastTone::Info, "已取消排入时间轴");
         }
     }
 
@@ -2854,6 +3405,7 @@ impl KejianApp {
             project_id: note.project_id,
             task_id: note.task_id,
             project_name_hint: None,
+            create_linked_task: false,
         });
         if self.worker_tx.is_none() {
             self.start_quick_timer(&title);
@@ -2889,34 +3441,64 @@ impl KejianApp {
         self.push_toast(ToastTone::Info, "已停止全部运行中计时器");
     }
 
+    pub(crate) fn record_open_note_tab(&mut self, note_id: kejian_core::Id) {
+        let cap = self.note_tabs_visible_cap.max(1);
+        if let Some(pos) = self.open_note_tabs.iter().position(|&id| id == note_id) {
+            // 仅当目标落在当前单行可见窗口之外时提升到最近端，避免点击可见页签位置跳动
+            if pos < self.open_note_tabs.len().saturating_sub(cap) {
+                self.open_note_tabs.remove(pos);
+                self.open_note_tabs.push(note_id);
+            }
+        } else {
+            self.open_note_tabs.push(note_id);
+        }
+        while self.open_note_tabs.len() > crate::state::MAX_OPEN_NOTE_TABS {
+            let active = self.selected_note_id;
+            if let Some(evict_pos) = self
+                .open_note_tabs
+                .iter()
+                .position(|&id| id != note_id && Some(id) != active)
+            {
+                self.open_note_tabs.remove(evict_pos);
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn select_note(&mut self, note_id: kejian_core::Id) {
-        let is_target_folder = self
-            .snap
-            .notes
-            .iter()
-            .find(|x| x.id == note_id)
-            .is_some_and(|x| x.is_folder);
+        self.ensure_note_index();
+        let found = self
+            .note_ui_cache
+            .note_by_id
+            .get(&note_id)
+            .and_then(|&idx| self.snap.notes.get(idx))
+            .map(|x| {
+                (
+                    x.is_folder,
+                    x.parent_note_id,
+                    x.title.clone(),
+                    x.body_loaded,
+                    x.format,
+                    if x.body_loaded && !x.is_folder {
+                        x.body.clone()
+                    } else {
+                        String::new()
+                    },
+                )
+            });
+        let is_target_folder = found.as_ref().is_some_and(|x| x.0);
         if !is_target_folder && self.selected_note_id != Some(note_id) {
             self.flush_dirty_note_if_needed();
         }
-        if let Some(n) = self.snap.notes.iter().find(|x| x.id == note_id) {
-            if n.is_folder {
-                self.selected_folder_id = Some(note_id);
-                if self.expanded_note_folders.contains(&note_id) {
-                    self.expanded_note_folders.remove(&note_id);
-                } else {
-                    self.expanded_note_folders.insert(note_id);
-                }
+        if let Some((is_folder, parent_note_id, title, body_loaded, format, body)) = found {
+            if is_folder {
+                self.toggle_note_folder(note_id);
                 return;
             }
-            let title = n.title.clone();
-            let body = n.body.clone();
-            let format = n.format;
-            self.selected_folder_id = n.parent_note_id;
+            self.selected_folder_id = parent_note_id;
             self.selected_note_id = Some(note_id);
-            if !self.open_note_tabs.contains(&note_id) {
-                self.open_note_tabs.push(note_id);
-            }
+            self.record_open_note_tab(note_id);
             self.selected_revision_id = None;
             self.note_find_idx = 0;
             if !self.navigating_history {
@@ -2929,11 +3511,39 @@ impl KejianApp {
                 }
                 self.note_nav_idx = self.note_nav_history.len().saturating_sub(1);
             }
-            self.note_body_draft = kejian_notes::engine::doc_to_markdown(&body, &title, format);
-            self.source_split_dirty = false;
-            self.note_canvas
-                .sync_from_note(Some(note_id), &title, &body, format);
+            if !body_loaded && self.worker_tx.is_some() {
+                self.loading_note_id = Some(note_id);
+                self.note_body_draft.clear();
+                self.source_split_dirty = false;
+                self.note_canvas.dirty = false;
+                self.note_canvas.sync_from_note(
+                    Some(note_id),
+                    &title,
+                    "正在加载笔记内容…",
+                    kejian_core::NoteFormat::Markdown,
+                );
+                self.note_canvas.dirty = false;
+                self.send_cmd(WorkerCmd::LoadNoteDetail { note_id });
+            } else {
+                self.loading_note_id = None;
+                if self.note_editor_mode == crate::state::NoteEditorMode::SourceSplit {
+                    self.note_body_draft =
+                        kejian_notes::engine::doc_to_markdown(&body, &title, format);
+                } else {
+                    self.note_body_draft.clear();
+                }
+                self.source_split_dirty = false;
+                self.note_canvas
+                    .sync_from_note(Some(note_id), &title, &body, format);
+                self.note_canvas.dirty = false;
+                if self.worker_tx.is_some()
+                    && self.note_ui_cache.backlinks_key != (Some(note_id), self.notes_rev)
+                {
+                    self.send_cmd(WorkerCmd::LoadNoteDetail { note_id });
+                }
+            }
         } else {
+            self.loading_note_id = None;
             self.selected_note_id = Some(note_id);
             self.source_split_dirty = false;
             self.note_canvas.sync_from_note(
@@ -2957,23 +3567,46 @@ impl KejianApp {
     }
 
     pub fn can_nav_back(&self) -> bool {
+        let idx_fresh = self.note_ui_cache.index_rev == self.notes_rev;
         (0..self.note_nav_idx).rev().any(|i| {
             let id = self.note_nav_history[i];
-            self.snap.notes.iter().any(|n| n.id == id && !n.is_folder)
+            if idx_fresh {
+                self.note_ui_cache
+                    .note_by_id
+                    .get(&id)
+                    .and_then(|&pos| self.snap.notes.get(pos))
+                    .is_some_and(|n| !n.is_folder)
+            } else {
+                self.snap.notes.iter().any(|n| n.id == id && !n.is_folder)
+            }
         })
     }
 
     pub fn can_nav_forward(&self) -> bool {
+        let idx_fresh = self.note_ui_cache.index_rev == self.notes_rev;
         (self.note_nav_idx + 1..self.note_nav_history.len()).any(|i| {
             let id = self.note_nav_history[i];
-            self.snap.notes.iter().any(|n| n.id == id && !n.is_folder)
+            if idx_fresh {
+                self.note_ui_cache
+                    .note_by_id
+                    .get(&id)
+                    .and_then(|&pos| self.snap.notes.get(pos))
+                    .is_some_and(|n| !n.is_folder)
+            } else {
+                self.snap.notes.iter().any(|n| n.id == id && !n.is_folder)
+            }
         })
     }
 
     pub fn nav_back(&mut self) {
+        self.ensure_note_index();
         if let Some(i) = (0..self.note_nav_idx).rev().find(|&i| {
             let id = self.note_nav_history[i];
-            self.snap.notes.iter().any(|n| n.id == id && !n.is_folder)
+            self.note_ui_cache
+                .note_by_id
+                .get(&id)
+                .and_then(|&pos| self.snap.notes.get(pos))
+                .is_some_and(|n| !n.is_folder)
         }) {
             let target = self.note_nav_history[i];
             self.note_nav_idx = i;
@@ -2984,9 +3617,14 @@ impl KejianApp {
     }
 
     pub fn nav_forward(&mut self) {
+        self.ensure_note_index();
         if let Some(i) = (self.note_nav_idx + 1..self.note_nav_history.len()).find(|&i| {
             let id = self.note_nav_history[i];
-            self.snap.notes.iter().any(|n| n.id == id && !n.is_folder)
+            self.note_ui_cache
+                .note_by_id
+                .get(&id)
+                .and_then(|&pos| self.snap.notes.get(pos))
+                .is_some_and(|n| !n.is_folder)
         }) {
             let target = self.note_nav_history[i];
             self.note_nav_idx = i;
@@ -3071,6 +3709,7 @@ impl KejianApp {
                 title: "日记".into(),
                 visibility: "private".into(),
                 body: String::new(),
+                body_loaded: true,
                 project_id: None,
                 project_name: None,
                 task_id: None,
@@ -3088,6 +3727,8 @@ impl KejianApp {
             });
             self.known_note_folder_ids.insert(fid);
             self.expanded_note_folders.insert(fid);
+            self.sync_and_persist_expanded_folders();
+            self.bump_notes_rev();
             fid
         };
         let nid = uuid::Uuid::new_v4();
@@ -3098,6 +3739,7 @@ impl KejianApp {
             title: date_str.clone(),
             visibility: "private".into(),
             body,
+            body_loaded: true,
             project_id: None,
             project_name: None,
             task_id: None,
@@ -3113,8 +3755,102 @@ impl KejianApp {
             backlinks: vec![],
             revisions: std::sync::Arc::new(vec![]),
         });
+        self.bump_notes_rev();
         self.select_note(nid);
         self.push_toast(ToastTone::Success, format!("已打开今日日记：{date_str}"));
+    }
+
+    pub fn open_note_link(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.starts_with("/storage/local/") {
+            let Some(rel) = kejian_notes::image_store::storage_rel_from_url(trimmed) else {
+                self.push_toast(ToastTone::Danger, "附件链接路径不合法");
+                return;
+            };
+            let org_prefix = self.snap.active_org_id.to_string();
+            let valid_scope = rel.starts_with(&format!("{org_prefix}/attachments/"))
+                || rel.starts_with(&format!("{org_prefix}/notes/"));
+            if !valid_scope {
+                self.push_toast(ToastTone::Danger, "无权访问其他工作空间的附件");
+                return;
+            }
+            let path = match kejian_core::storage::Storage::default().resolve_local_file("local", rel)
+            {
+                Ok(p) => p,
+                Err(_) => {
+                    self.push_toast(ToastTone::Warning, "附件文件不存在，可能需要同步或重新导入");
+                    return;
+                }
+            };
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let safe_open = matches!(
+                ext.as_str(),
+                "pdf"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "webp"
+                    | "txt"
+                    | "md"
+                    | "csv"
+                    | "json"
+                    | "xml"
+                    | "doc"
+                    | "docx"
+                    | "xls"
+                    | "xlsx"
+                    | "ppt"
+                    | "pptx"
+                    | "odt"
+                    | "ods"
+                    | "odp"
+                    | "rtf"
+                    | "epub"
+                    | "mp3"
+                    | "wav"
+                    | "m4a"
+                    | "mp4"
+                    | "mov"
+                    | "webm"
+                    | "zip"
+                    | "7z"
+                    | "tar"
+                    | "gz"
+                    | "drawio"
+                    | "xmind"
+                    | "pos"
+                    | "html"
+                    | "htm"
+            );
+            let res = if safe_open {
+                spawn_os_open_path(&path, false)
+            } else {
+                let r = spawn_os_open_path(&path, true);
+                if r.is_ok() {
+                    self.push_toast(
+                        ToastTone::Info,
+                        "出于安全考虑未直接执行，已在文件管理器中定位该附件",
+                    );
+                }
+                r
+            };
+            if let Err(err) = res {
+                self.push_toast(ToastTone::Danger, format!("打开附件失败：{err}"));
+            }
+            return;
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            if let Err(err) = spawn_os_open_url(trimmed) {
+                self.push_toast(ToastTone::Danger, format!("打开链接失败：{err}"));
+            }
+            return;
+        }
+        self.push_toast(ToastTone::Warning, "不支持打开该链接类型");
     }
 
     pub fn open_or_create_wikilink(&mut self, title: &str) {
@@ -3150,6 +3886,7 @@ impl KejianApp {
                 title: clean.to_string(),
                 visibility: "org".into(),
                 body,
+                body_loaded: true,
                 project_id: None,
                 project_name: None,
                 task_id: None,
@@ -3165,6 +3902,7 @@ impl KejianApp {
                 backlinks: vec![],
                 revisions: std::sync::Arc::new(vec![]),
             });
+            self.bump_notes_rev();
             self.select_note(nid);
             self.push_toast(ToastTone::Success, format!("已新建并打开双链笔记：{clean}"));
         }
@@ -3187,6 +3925,7 @@ impl KejianApp {
             if let Some(ref v) = visibility {
                 n.visibility = v.clone();
             }
+            self.bump_notes_rev();
         }
         if self.worker_tx.is_some() {
             self.send_cmd(WorkerCmd::UpdateNoteMeta {
@@ -3235,6 +3974,8 @@ impl KejianApp {
                 },
             );
             n.updated_label = "刚刚".into();
+            n.body_loaded = true;
+            self.bump_notes_rev();
             self.note_body_draft = kejian_notes::engine::doc_to_markdown(&rev_body, &title, format);
             self.source_split_dirty = false;
             self.note_canvas.dirty = false;
@@ -3256,10 +3997,12 @@ impl KejianApp {
             return;
         }
         if let Some(n) = self.snap.notes.iter_mut().find(|x| x.id == source_note_id)
+            && n.body_loaded
             && let Some(updated) =
                 link_first_mention_for_format(&n.body, &n.title, n.format, target_title)
         {
             n.body = updated;
+            self.bump_notes_rev();
             self.push_toast(ToastTone::Success, format!("已转为双链：[[{target_title}]]"));
         }
     }
@@ -3271,6 +4014,7 @@ impl KejianApp {
         } else {
             self.expanded_note_folders.insert(folder_id);
         }
+        self.sync_and_persist_expanded_folders();
     }
 
     pub fn create_note_in_folder(&mut self, parent_note_id: Option<kejian_core::Id>) {
@@ -3279,6 +4023,7 @@ impl KejianApp {
         let title = format!("新笔记 {}", note_count + 1);
         if let Some(pid) = parent_note_id {
             self.expanded_note_folders.insert(pid);
+            self.sync_and_persist_expanded_folders();
         }
         if self.worker_tx.is_some() {
             self.send_cmd(WorkerCmd::CreateNote {
@@ -3298,6 +4043,7 @@ impl KejianApp {
                     title: title.clone(),
                     visibility: "org".into(),
                     body: body.clone(),
+                    body_loaded: true,
                     project_id: None,
                     project_name: None,
                     task_id: None,
@@ -3314,10 +4060,9 @@ impl KejianApp {
                     revisions: std::sync::Arc::new(vec![]),
                 },
             );
+            self.bump_notes_rev();
             self.selected_note_id = Some(id);
-            if !self.open_note_tabs.contains(&id) {
-                self.open_note_tabs.push(id);
-            }
+            self.record_open_note_tab(id);
             self.selected_folder_id = parent_note_id;
             self.note_body_draft = md;
             self.source_split_dirty = false;
@@ -3339,6 +4084,7 @@ impl KejianApp {
         }
         if let Some(pid) = parent_note_id {
             self.expanded_note_folders.insert(pid);
+            self.sync_and_persist_expanded_folders();
         }
         if self.worker_tx.is_some() {
             self.send_cmd(WorkerCmd::CreateNote {
@@ -3354,6 +4100,7 @@ impl KejianApp {
                 title: title.to_string(),
                 visibility: "org".into(),
                 body: String::new(),
+                body_loaded: true,
                 project_id: None,
                 project_name: None,
                 task_id: None,
@@ -3371,6 +4118,8 @@ impl KejianApp {
             });
             self.known_note_folder_ids.insert(id);
             self.expanded_note_folders.insert(id);
+            self.sync_and_persist_expanded_folders();
+            self.bump_notes_rev();
             self.selected_folder_id = Some(id);
             self.push_toast(ToastTone::Success, format!("已创建文件夹：{title}"));
         }
@@ -3445,7 +4194,7 @@ impl KejianApp {
         cloned.updated_label = "刚刚".into();
         cloned.revisions = std::sync::Arc::new(Vec::new());
         self.snap.notes.insert(0, cloned);
-        self.note_ui_cache.wl_fingerprint = 0;
+        self.bump_notes_rev();
         self.select_note(new_id);
         self.push_toast(ToastTone::Success, format!("已复制笔记副本：{copy_title}"));
     }
@@ -3460,6 +4209,7 @@ impl KejianApp {
         } else {
             self.expanded_note_folders.clear();
         }
+        self.sync_and_persist_expanded_folders();
     }
 
     pub fn rename_note_or_folder(&mut self, note_id: kejian_core::Id, title: &str) {
@@ -3470,7 +4220,7 @@ impl KejianApp {
         if let Some(n) = self.snap.notes.iter_mut().find(|x| x.id == note_id) {
             n.title = title.to_string();
         }
-        self.note_ui_cache.wl_fingerprint = 0;
+        self.bump_notes_rev();
         if self.worker_tx.is_some() {
             self.send_cmd(WorkerCmd::RenameNote {
                 note_id,
@@ -3491,6 +4241,7 @@ impl KejianApp {
         }
         if let Some(pid) = parent_note_id {
             self.expanded_note_folders.insert(pid);
+            self.sync_and_persist_expanded_folders();
         }
         if self.worker_tx.is_some() {
             self.send_cmd(WorkerCmd::MoveNote {
@@ -3499,6 +4250,7 @@ impl KejianApp {
             });
         } else if let Some(n) = self.snap.notes.iter_mut().find(|x| x.id == note_id) {
             n.parent_note_id = parent_note_id;
+            self.bump_notes_rev();
             self.push_toast(ToastTone::Success, "已移动位置");
         }
     }
@@ -3522,6 +4274,8 @@ impl KejianApp {
             self.open_note_tabs.retain(|&id| id != note_id);
             self.expanded_note_folders.remove(&note_id);
             self.known_note_folder_ids.remove(&note_id);
+            self.sync_and_persist_expanded_folders();
+            self.bump_notes_rev();
             if self.selected_folder_id == Some(note_id) {
                 self.selected_folder_id = parent;
             }
@@ -3720,6 +4474,9 @@ impl KejianApp {
         let Some(note_id) = self.selected_note_id else {
             return;
         };
+        if self.loading_note_id == Some(note_id) {
+            return;
+        }
         let (title, auto_extract) = self
             .snap
             .notes
@@ -3757,9 +4514,11 @@ impl KejianApp {
         self.note_in_flight_save = Some((note_id, save_token));
         if let Some(n) = self.snap.notes.iter_mut().find(|n| n.id == note_id) {
             n.body = body.clone();
+            n.body_loaded = true;
             n.format = fmt;
             n.updated_label = "刚刚".into();
         }
+        self.bump_notes_rev();
         self.note_canvas
             .mark_synced_snapshot(Some(note_id), &title, &body, fmt);
         self.note_canvas.dirty = false;
@@ -3845,6 +4604,48 @@ impl KejianApp {
         }
     }
 
+    pub fn publish_local_org_and_bind(
+        &mut self,
+        remote_url: String,
+        token: String,
+        org_id: kejian_core::Id,
+        sync_after: bool,
+    ) {
+        self.settings.remote_url = remote_url.clone();
+        self.settings.remote_token = token.clone();
+        self.persist_settings();
+        self.send_cmd(WorkerCmd::PublishLocalOrgAndBind {
+            remote_url,
+            token,
+            org_id,
+            sync_after,
+        });
+        if self.worker_tx.is_none() {
+            self.push_toast(ToastTone::Info, "演示模式：无后台同步连接");
+        }
+    }
+
+    pub fn bind_existing_remote_org(
+        &mut self,
+        remote_url: String,
+        token: String,
+        target_org_id: kejian_core::Id,
+        sync_after: bool,
+    ) {
+        self.settings.remote_url = remote_url.clone();
+        self.settings.remote_token = token.clone();
+        self.persist_settings();
+        self.send_cmd(WorkerCmd::BindExistingRemoteOrg {
+            remote_url,
+            token,
+            target_org_id,
+            sync_after,
+        });
+        if self.worker_tx.is_none() {
+            self.push_toast(ToastTone::Info, "演示模式：无后台同步连接");
+        }
+    }
+
     pub fn sync_now(&mut self) {
         self.flush_dirty_note_if_needed();
         self.persist_settings();
@@ -3857,6 +4658,27 @@ impl KejianApp {
         if self.worker_tx.is_none() {
             self.push_toast(ToastTone::Info, "演示模式：无后台同步连接");
         }
+    }
+
+    pub fn probe_sync_status(&mut self, manual: bool) {
+        let org_id = self.snap.active_org_id;
+        if org_id.is_nil() {
+            return;
+        }
+        self.sync_status_probed_org = Some(org_id);
+        let url = self.settings.remote_url.trim().to_string();
+        let tok = self.settings.remote_token.trim().to_string();
+        if self.sync_progress.active {
+            return;
+        }
+        if !manual && (url.is_empty() || tok.is_empty()) {
+            return;
+        }
+        self.send_cmd(WorkerCmd::ProbeSyncStatus {
+            remote_url: url,
+            token: tok,
+            manual,
+        });
     }
 
     pub fn resolve_conflict(&mut self, conflict_id: kejian_core::Id, resolution: kejian_core::Resolution) {
@@ -4248,47 +5070,50 @@ impl KejianApp {
     }
 
     /// 渲染顶部紧凑 Header（D6：无左侧边栏；组织切换 + 8 Tab + Quick Capture + 运行中计时胶囊 + 冲突徽章 + 折叠右栏）。
-    /// 将任务行拖放/快捷排入时间轴指定日期与起始分钟（不自动改写任务原估时）。
+    /// 将任务行拖放/快捷排入时间轴指定日期与起始分钟（持久化为计划块，不写假实际工时，不重复生成）。
     pub fn schedule_task_on_timeline(
         &mut self,
         dragged: crate::state::DraggedTask,
         date: chrono::NaiveDate,
         start_min: i32,
     ) {
-        let dur = dragged.estimate_minutes.clamp(15, 180);
+        use chrono::Datelike;
+        let dur = if dragged.estimate_minutes > 0 {
+            dragged.estimate_minutes.clamp(15, 180)
+        } else {
+            30
+        };
         let ns = start_min.clamp(0, 1440 - dur);
         let ne = (ns + dur).min(1440);
-        if self.worker_tx.is_some() {
-            self.send_cmd(WorkerCmd::CreateTimeEntry {
-                title: dragged.title.clone(),
-                project_id: dragged.project_id,
-                task_id: Some(dragged.task_id),
-                start: local_min_to_utc(date, ns),
-                end: Some(local_min_to_utc(date, ne)),
-                color_override: None,
-                project_name_hint: None,
-            });
+        let pcol = dragged
+            .project_id
+            .and_then(|pid| {
+                self.snap
+                    .projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.color)
+            })
+            .unwrap_or(self.snap.timeline_color_prefs.planned_color);
+        if let Some(existing) = self.snap.timeline_blocks.iter_mut().find(|b| {
+            b.kind == crate::state::BlockKind::Planned && b.task_id == Some(dragged.task_id)
+        }) {
+            existing.date = date;
+            existing.day_idx = date.weekday().num_days_from_monday() as usize;
+            existing.start_min = ns;
+            existing.end_min = ne;
+            existing.pinned = true;
         } else {
-            let pcol = dragged
-                .project_id
-                .and_then(|pid| {
-                    self.snap
-                        .projects
-                        .iter()
-                        .find(|p| p.id == pid)
-                        .map(|p| p.color)
-                })
-                .unwrap_or(self.snap.timeline_color_prefs.planned_color);
             self.snap.timeline_blocks.push(crate::state::TimelineBlock {
-                id: uuid::Uuid::new_v4(),
+                id: dragged.task_id,
                 title: dragged.title.clone(),
                 project: dragged.project_name.clone(),
                 project_id: dragged.project_id,
                 task_id: Some(dragged.task_id),
-                tags: vec![],
+                tags: crate::timeline_canvas::extract_inline_tags(&dragged.title),
                 kind: crate::state::BlockKind::Planned,
                 date,
-                day_idx: 0,
+                day_idx: date.weekday().num_days_from_monday() as usize,
                 start_min: ns,
                 end_min: ne,
                 lane: 0,
@@ -4296,22 +5121,31 @@ impl KejianApp {
                 color: pcol,
                 color_override: None,
                 running: false,
-                pinned: false,
+                pinned: true,
             });
-            crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
-            self.recalc_demo_today_totals();
         }
+        crate::timeline_canvas::reassign_day_lanes(&mut self.snap.timeline_blocks);
         if let Some(tk) = self.snap.tasks.iter_mut().find(|t| t.id == dragged.task_id) {
             tk.scheduled_label = Some(format!(
-                "{} {}",
+                "{} {}–{}",
                 date.format("%m/%d"),
-                crate::timeline_canvas::format_hhmm(ns)
+                crate::timeline_canvas::format_hhmm(ns),
+                crate::timeline_canvas::format_hhmm(ne)
             ));
+            tk.schedule_pinned = true;
+        }
+        if self.worker_tx.is_some() {
+            self.send_cmd(WorkerCmd::ScheduleTask {
+                task_id: dragged.task_id,
+                start: local_min_to_utc(date, ns),
+                end: local_min_to_utc(date, ne),
+                pin: true,
+            });
         }
         self.push_toast(
             ToastTone::Success,
             format!(
-                "已排入 {} {}–{}：{}（不改写原估时）",
+                "已排入 {} {}–{}：{}（计划块，不改写实际工时）",
                 date.format("%m/%d"),
                 crate::timeline_canvas::format_hhmm(ns),
                 crate::timeline_canvas::format_hhmm(ne),
@@ -4411,6 +5245,7 @@ impl KejianApp {
             }
         }
         if appended {
+            self.bump_notes_rev();
             if let Some((nid, ntitle, nbody, nfmt)) = sync_info {
                 self.selected_note_id = Some(nid);
                 self.note_body_draft = kejian_notes::engine::doc_to_markdown(&nbody, &ntitle, nfmt);
@@ -4597,7 +5432,8 @@ impl KejianApp {
                     ui.row().gap(4).items_center().children(|ui| {
                         let running_n = self.snap.running_timers.len();
                         if running_n > 0 {
-                            let first_elapsed = self.snap.running_timers[0].elapsed_secs;
+                            let first_elapsed =
+                                self.running_elapsed_secs(&self.snap.running_timers[0]);
                             let timers_snapshot: Vec<(kejian_core::Id, String)> = self
                                 .snap
                                 .running_timers
@@ -4658,7 +5494,24 @@ impl KejianApp {
                         }
 
                         let conflict_n = self.snap.conflicts.len();
-                        let sync_resp = if conflict_n > 0 {
+                        let sync_resp = if self.sync_progress.active {
+                            let ratio = self
+                                .sync_progress
+                                .progress_ratio(self.snap.sync_status.connected)
+                                .clamp(0.0, 1.0);
+                            let pct = (ratio * 100.0).round() as u32;
+                            let tip = if self.sync_progress.phase_detail.trim().is_empty() {
+                                "正在同步中（点击查看进度）"
+                            } else {
+                                self.sync_progress.phase_detail.as_str()
+                            };
+                            ui.button(format!("同步 {pct}%"))
+                                .primary()
+                                .small()
+                                .icon(IconName::Sync)
+                                .tooltip(tip)
+                                .response()
+                        } else if conflict_n > 0 {
                             ui.button(format!("{conflict_n}"))
                                 .danger()
                                 .small()
@@ -4820,8 +5673,9 @@ impl KejianApp {
                 self.import_running = false;
                 self.push_toast(ToastTone::Danger, format!("本地数据库连接失败：{error}"));
             }
-            AppMsg::SnapshotLoaded(snap) => {
+            AppMsg::SnapshotLoaded(mut snap) => {
                 self.db_connect_error = None;
+                let org_switched_or_first = self.loaded_org_id != Some(snap.active_org_id);
                 let org_changed = self
                     .loaded_org_id
                     .is_some_and(|prev| prev != snap.active_org_id);
@@ -4830,11 +5684,16 @@ impl KejianApp {
                     self.selected_task_id = None;
                     self.selected_note_id = None;
                     self.selected_folder_id = None;
+                    self.loading_note_id = None;
                     self.open_note_tabs.clear();
                     self.note_nav_history.clear();
                     self.note_nav_idx = 0;
                     self.expanded_note_folders.clear();
                     self.known_note_folder_ids.clear();
+                    self.note_search_hits.clear();
+                    self.note_search_hits_query.clear();
+                    self.note_search_hits_rev = self.note_search_hits_rev.wrapping_add(1);
+                    self.note_search_debounce_at = None;
                     self.selected_revision_id = None;
                     self.selected_conflict_id = None;
                     self.selected_report_idx = None;
@@ -4845,6 +5704,8 @@ impl KejianApp {
                     self.note_find_query.clear();
                     self.note_find_idx = 0;
                     self.last_issued_api_token = None;
+                    self.sync_progress = crate::state::SyncProgressVm::default();
+                    self.sync_status_probed_org = None;
                     self.note_autosave_status = None;
                     self.note_in_flight_save = None;
                     self.pending_delete_timeline_block = None;
@@ -4888,7 +5749,42 @@ impl KejianApp {
                         })
                         .collect()
                 };
+                let keep_existing_notes = snap.notes_unchanged && !org_changed;
+                let preserved_active_note = if !org_changed && !keep_existing_notes {
+                    self.selected_note_id.and_then(|sid| {
+                        self.snap
+                            .notes
+                            .iter()
+                            .find(|n| n.id == sid && !n.is_folder && n.body_loaded)
+                            .map(|n| (n.id, n.body.clone(), n.format, std::sync::Arc::clone(&n.revisions)))
+                    })
+                } else {
+                    None
+                };
+                if keep_existing_notes {
+                    std::mem::swap(&mut snap.notes, &mut self.snap.notes);
+                }
                 self.snap = *snap;
+                self.bump_tasks_rev();
+                if keep_existing_notes {
+                    // 非笔记域增量快照：绝不递增 notes_rev，避免重建万篇笔记索引/目录树/双链候选
+                    self.snap_tags_rev = self.snap_tags_rev.wrapping_add(1).max(1);
+                } else {
+                    if let Some((pid, pbody, pfmt, prevs)) = preserved_active_note
+                        && let Some(n) = self
+                            .snap
+                            .notes
+                            .iter_mut()
+                            .find(|n| n.id == pid && !n.is_folder && !n.body_loaded)
+                    {
+                        n.body = pbody;
+                        n.format = pfmt;
+                        n.body_loaded = true;
+                        n.revisions = prevs;
+                    }
+                    self.bump_notes_rev();
+                    self.ensure_note_index();
+                }
                 for a in &mut self.snap.ai_pending {
                     if let Some(&checked) = prev_ai_checked.get(&a.id) {
                         a.checked = checked;
@@ -4914,86 +5810,163 @@ impl KejianApp {
                         &self.snap.sync_status.remote_url,
                     );
                 }
-                // 新出现的文件夹默认展开一次（保留用户手动折叠态）
-                for n in &self.snap.notes {
-                    if n.is_folder && self.known_note_folder_ids.insert(n.id) {
-                        self.expanded_note_folders.insert(n.id);
-                    }
+                if !self.sync_progress.active {
+                    self.sync_progress.sync_from_status(&self.snap.sync_status);
                 }
-                if self
-                    .selected_folder_id
-                    .is_some_and(|fid| !self.snap.notes.iter().any(|n| n.id == fid && n.is_folder))
-                {
-                    self.selected_folder_id = None;
-                }
-                self.open_note_tabs
-                    .retain(|id| self.snap.notes.iter().any(|n| n.id == *id && !n.is_folder));
-                if prev_note.is_none_or(|id| {
-                    !self.snap.notes.iter().any(|n| n.id == id && !n.is_folder)
-                }) {
-                    if let Some(first) = self.snap.notes.iter().find(|n| !n.is_folder) {
-                        self.selected_note_id = Some(first.id);
-                        if !self.open_note_tabs.contains(&first.id) {
-                            self.open_note_tabs.push(first.id);
+                if !keep_existing_notes {
+                    // 刷新已知文件夹集合，并按组织恢复/裁剪已保存的展开态（未记录文件夹默认保持折叠）
+                    self.known_note_folder_ids.clear();
+                    for n in &self.snap.notes {
+                        if n.is_folder {
+                            self.known_note_folder_ids.insert(n.id);
                         }
-                        self.note_body_draft = kejian_notes::engine::doc_to_markdown(
-                            &first.body,
-                            &first.title,
-                            first.format,
-                        );
-                        self.source_split_dirty = false;
-                        self.note_canvas.sync_from_note(
-                            Some(first.id),
-                            &first.title,
-                            &first.body,
-                            first.format,
-                        );
-                        self.reset_note_editing_overlays();
+                    }
+                    if org_switched_or_first {
+                        self.expanded_note_folders = self
+                            .settings
+                            .expanded_folders_for_org(self.snap.active_org_id)
+                            .into_iter()
+                            .filter(|id| self.known_note_folder_ids.contains(id))
+                            .collect();
+                        self.sync_and_persist_expanded_folders();
                     } else {
-                        self.selected_note_id = None;
-                        self.note_body_draft.clear();
-                        self.source_split_dirty = false;
-                        self.note_canvas.sync_from_note(
-                            None,
-                            "",
-                            "",
-                            kejian_core::NoteFormat::Markdown,
-                        );
-                        self.reset_note_editing_overlays();
+                        let before_exp = self.expanded_note_folders.len();
+                        self.expanded_note_folders
+                            .retain(|id| self.known_note_folder_ids.contains(id));
+                        if self.expanded_note_folders.len() != before_exp {
+                            self.sync_and_persist_expanded_folders();
+                        }
                     }
-                } else if let Some(sel_id) = self.selected_note_id
-                    && let Some(note) = self
-                        .snap
-                        .notes
-                        .iter()
-                        .find(|n| n.id == sel_id && !n.is_folder)
-                    && !self.is_active_note_dirty()
-                    && !self.note_in_flight_save.is_some_and(|(id, _)| id == sel_id)
-                    && (self.note_canvas.note_id != Some(sel_id)
-                        || !self.note_canvas.matches_loaded_snapshot(
-                            Some(sel_id),
-                            &note.title,
-                            &note.body,
-                            note.format,
-                        ))
-                {
-                    if self.note_editor_mode == crate::state::NoteEditorMode::Wysiwyg
-                        || self.note_canvas.note_id != Some(sel_id)
+                    if self.selected_folder_id.is_some_and(|fid| {
+                        !self
+                            .note_ui_cache
+                            .note_by_id
+                            .get(&fid)
+                            .and_then(|&idx| self.snap.notes.get(idx))
+                            .is_some_and(|n| n.is_folder)
+                    }) {
+                        self.selected_folder_id = None;
+                    }
+                    self.open_note_tabs.retain(|id| {
+                        self.note_ui_cache
+                            .note_by_id
+                            .get(id)
+                            .and_then(|&idx| self.snap.notes.get(idx))
+                            .is_some_and(|n| !n.is_folder)
+                    });
+                    if prev_note.is_none_or(|id| {
+                        !self
+                            .note_ui_cache
+                            .note_by_id
+                            .get(&id)
+                            .and_then(|&idx| self.snap.notes.get(idx))
+                            .is_some_and(|n| !n.is_folder)
+                    }) {
+                        if let Some(first) = self.snap.notes.iter().find(|n| !n.is_folder) {
+                            let first_id = first.id;
+                            let first_loaded = first.body_loaded;
+                            let first_title = first.title.clone();
+                            let first_body = first.body.clone();
+                            let first_fmt = first.format;
+                            self.selected_note_id = Some(first_id);
+                            self.record_open_note_tab(first_id);
+                            if !first_loaded && self.worker_tx.is_some() {
+                                self.loading_note_id = Some(first_id);
+                                self.note_body_draft.clear();
+                                self.source_split_dirty = false;
+                                self.note_canvas.dirty = false;
+                                self.note_canvas.sync_from_note(
+                                    Some(first_id),
+                                    &first_title,
+                                    "正在加载笔记内容…",
+                                    kejian_core::NoteFormat::Markdown,
+                                );
+                                self.note_canvas.dirty = false;
+                                self.send_cmd(WorkerCmd::LoadNoteDetail { note_id: first_id });
+                            } else {
+                                self.loading_note_id = None;
+                                self.note_body_draft = kejian_notes::engine::doc_to_markdown(
+                                    &first_body,
+                                    &first_title,
+                                    first_fmt,
+                                );
+                                self.source_split_dirty = false;
+                                self.note_canvas.sync_from_note(
+                                    Some(first_id),
+                                    &first_title,
+                                    &first_body,
+                                    first_fmt,
+                                );
+                                if self.worker_tx.is_some()
+                                    && self.note_ui_cache.backlinks_key
+                                        != (Some(first_id), self.notes_rev)
+                                {
+                                    self.send_cmd(WorkerCmd::LoadNoteDetail { note_id: first_id });
+                                }
+                            }
+                            self.reset_note_editing_overlays();
+                        } else {
+                            self.selected_note_id = None;
+                            self.note_body_draft.clear();
+                            self.source_split_dirty = false;
+                            self.note_canvas.sync_from_note(
+                                None,
+                                "",
+                                "",
+                                kejian_core::NoteFormat::Markdown,
+                            );
+                            self.reset_note_editing_overlays();
+                        }
+                    } else if let Some(sel_id) = self.selected_note_id
+                        && let Some((note_loaded, note_title, note_body, note_fmt)) = self
+                            .note_ui_cache
+                            .note_by_id
+                            .get(&sel_id)
+                            .and_then(|&idx| self.snap.notes.get(idx))
+                            .filter(|n| !n.is_folder)
+                            .map(|n| (n.body_loaded, n.title.clone(), n.body.clone(), n.format))
+                        && !self.is_active_note_dirty()
+                        && !self.note_in_flight_save.is_some_and(|(id, _)| id == sel_id)
                     {
-                        self.note_body_draft = kejian_notes::engine::doc_to_markdown(
-                            &note.body,
-                            &note.title,
-                            note.format,
-                        );
-                        self.source_split_dirty = false;
+                        if !note_loaded && self.worker_tx.is_some() {
+                            if self.loading_note_id != Some(sel_id) {
+                                self.loading_note_id = Some(sel_id);
+                                self.send_cmd(WorkerCmd::LoadNoteDetail { note_id: sel_id });
+                            }
+                        } else {
+                            if self.note_canvas.note_id != Some(sel_id)
+                                || !self.note_canvas.matches_loaded_snapshot(
+                                    Some(sel_id),
+                                    &note_title,
+                                    &note_body,
+                                    note_fmt,
+                                )
+                            {
+                                if self.note_editor_mode == crate::state::NoteEditorMode::Wysiwyg
+                                    || self.note_canvas.note_id != Some(sel_id)
+                                {
+                                    self.note_body_draft = kejian_notes::engine::doc_to_markdown(
+                                        &note_body,
+                                        &note_title,
+                                        note_fmt,
+                                    );
+                                    self.source_split_dirty = false;
+                                }
+                                self.note_canvas.sync_from_note(
+                                    Some(sel_id),
+                                    &note_title,
+                                    &note_body,
+                                    note_fmt,
+                                );
+                                self.reset_note_editing_overlays();
+                            }
+                            if self.worker_tx.is_some()
+                                && self.note_ui_cache.backlinks_key != (Some(sel_id), self.notes_rev)
+                            {
+                                self.send_cmd(WorkerCmd::LoadNoteDetail { note_id: sel_id });
+                            }
+                        }
                     }
-                    self.note_canvas.sync_from_note(
-                        Some(sel_id),
-                        &note.title,
-                        &note.body,
-                        note.format,
-                    );
-                    self.reset_note_editing_overlays();
                 }
                 if prev_task.is_none_or(|id| !self.snap.tasks.iter().any(|t| t.id == id)) {
                     self.selected_task_id = self.snap.tasks.first().map(|t| t.id);
@@ -5014,16 +5987,32 @@ impl KejianApp {
             AppMsg::Toast { tone, text } => self.push_toast(tone, text),
             AppMsg::ImportFinished(summary) => {
                 self.import_running = false;
+                if !summary.dry_run {
+                    self.note_canvas.clear_missing_image_cache();
+                }
+                let img_part = if summary.images_imported > 0 {
+                    format!(" 图片 +{}", summary.images_imported)
+                } else {
+                    String::new()
+                };
+                let att_part = if summary.attachments_imported > 0 {
+                    format!(" 附件 +{}", summary.attachments_imported)
+                } else {
+                    String::new()
+                };
                 let msg = format!(
-                    "导入 [{}] 完成：项目 +{} 任务 +{} 工时 +{} 笔记 +{} 跳过 {}",
+                    "导入 [{}] 完成：项目 +{} 任务 +{} 工时 +{} 笔记 +{}{}{} 跳过 {}",
                     summary.kind,
                     summary.projects_created,
                     summary.tasks_created,
                     summary.time_entries_created,
                     summary.notes_created,
+                    img_part,
+                    att_part,
                     summary.skipped_existing
                 );
                 self.last_import_summary = Some(summary);
+                self.import_warnings_expanded = false;
                 self.push_toast(ToastTone::Success, msg);
             }
             AppMsg::ExportFinished { path, summary } => {
@@ -5041,9 +6030,17 @@ impl KejianApp {
                     n.send("sync", "刻简 同步结果", &message);
                 }
             }
+            AppMsg::SyncProgress(p) => {
+                self.sync_progress = *p;
+            }
+            AppMsg::SyncBindChoiceRequired(choice) => {
+                self.pending_sync_bind_choice = Some(*choice);
+                self.show_sync_bind_choice_modal = true;
+            }
             AppMsg::RemoteBound { org_id } => {
                 self.snap.active_org_id = org_id;
                 self.settings.active_org_id = Some(org_id);
+                self.sync_status_probed_org = None;
                 self.persist_settings();
             }
             AppMsg::ConflictResolved(_id) => {
@@ -5071,17 +6068,23 @@ impl KejianApp {
                 let mut saved_fmt = kejian_core::NoteFormat::Docxml;
                 let mut title = String::new();
                 if self.selected_note_id != Some(note_id) || still_clean_same_note {
-                    if let Some(n) = self.snap.notes.iter_mut().find(|n| n.id == note_id) {
+                    self.ensure_note_index();
+                    if let Some(&idx) = self.note_ui_cache.note_by_id.get(&note_id)
+                        && let Some(n) = self.snap.notes.get_mut(idx)
+                    {
                         n.body = new_body.clone();
+                        n.body_loaded = true;
                         if is_xml {
                             n.format = kejian_core::NoteFormat::Docxml;
                         }
                         saved_fmt = n.format;
                         title = n.title.clone();
                     }
+                    self.bump_notes_rev();
                 }
                 if still_clean_same_note {
-                    let should_resync_canvas = created_count > 0
+                    let should_resync_canvas = is_authoritative
+                        || created_count > 0
                         || (!silent
                             && !self.note_canvas.matches_loaded_snapshot(
                                 Some(note_id),
@@ -5103,11 +6106,13 @@ impl KejianApp {
                             .mark_synced_snapshot(Some(note_id), &title, &new_body, saved_fmt);
                     }
                 }
-                let now_hm = chrono::Local::now().format("%H:%M:%S");
-                self.note_autosave_status = Some(format!(
-                    "{} {now_hm}",
-                    if silent { "已自动保存" } else { "已保存" }
-                ));
+                if !(is_authoritative && silent) {
+                    let now_hm = chrono::Local::now().format("%H:%M:%S");
+                    self.note_autosave_status = Some(format!(
+                        "{} {now_hm}",
+                        if silent { "已自动保存" } else { "已保存" }
+                    ));
+                }
                 if !silent {
                     self.push_toast(
                         ToastTone::Success,
@@ -5136,12 +6141,113 @@ impl KejianApp {
             AppMsg::NoteCreated { note_id, is_folder } => {
                 if is_folder {
                     self.expanded_note_folders.insert(note_id);
+                    self.sync_and_persist_expanded_folders();
                     self.selected_folder_id = Some(note_id);
                 } else {
                     self.selected_note_id = Some(note_id);
-                    if !self.open_note_tabs.contains(&note_id) {
-                        self.open_note_tabs.push(note_id);
+                    self.record_open_note_tab(note_id);
+                }
+            }
+            AppMsg::NoteHeaderPatched(patch) => {
+                self.ensure_note_index();
+                let mut tags_changed = false;
+                let mut found = false;
+                if let Some(&idx) = self.note_ui_cache.note_by_id.get(&patch.id)
+                    && let Some(n) = self.snap.notes.get_mut(idx)
+                {
+                    found = true;
+                    tags_changed = n.tags != patch.tags;
+                    n.title = patch.title;
+                    n.parent_note_id = patch.parent_note_id;
+                    n.pinned = patch.pinned;
+                    n.archived = patch.archived;
+                    n.visibility = patch.visibility;
+                    n.tags = patch.tags;
+                    n.auto_extract_tasks = patch.auto_extract_tasks;
+                    n.updated_label = patch.updated_label;
+                    if n.is_folder {
+                        self.known_note_folder_ids.insert(n.id);
                     }
+                }
+                if found {
+                    self.notes_rev = self.notes_rev.wrapping_add(1).max(1);
+                    if tags_changed {
+                        self.snap_tags_rev = self.snap_tags_rev.wrapping_add(1).max(1);
+                    }
+                }
+            }
+            AppMsg::NoteDetailLoaded {
+                note_id,
+                title,
+                body,
+                format,
+                revisions,
+                backlinks,
+                mentions,
+            } => {
+                if self.loading_note_id == Some(note_id) {
+                    self.loading_note_id = None;
+                }
+                self.ensure_note_index();
+                if let Some(&idx) = self.note_ui_cache.note_by_id.get(&note_id)
+                    && let Some(n) = self.snap.notes.get_mut(idx)
+                {
+                    let title_changed = n.title != title;
+                    n.title = title.clone();
+                    n.body = body.clone();
+                    n.format = format;
+                    n.body_loaded = true;
+                    n.revisions = std::sync::Arc::new(revisions);
+                    if title_changed {
+                        self.bump_notes_rev();
+                    }
+                }
+                self.evict_distant_note_bodies();
+                if self.selected_note_id == Some(note_id) {
+                    if backlinks.is_empty() && mentions.is_empty() {
+                        // 两段式首包：清空旧笔记遗留的反链，等待 NoteBacklinksLoaded 补发
+                        self.note_ui_cache.backlinks.clear();
+                        self.note_ui_cache.mentions.clear();
+                        self.note_ui_cache.backlinks_key = (None, 0);
+                    } else {
+                        self.note_ui_cache.backlinks = backlinks;
+                        self.note_ui_cache.mentions = mentions;
+                        self.note_ui_cache.backlinks_key = (Some(note_id), self.notes_rev);
+                    }
+                    if !self.is_active_note_dirty()
+                        && !self.note_in_flight_save.is_some_and(|(id, _)| id == note_id)
+                    {
+                        if self.note_editor_mode == crate::state::NoteEditorMode::SourceSplit {
+                            self.note_body_draft =
+                                kejian_notes::engine::doc_to_markdown(&body, &title, format);
+                        } else {
+                            self.note_body_draft.clear();
+                        }
+                        self.source_split_dirty = false;
+                        self.note_canvas.dirty = false;
+                        self.note_canvas
+                            .sync_from_note(Some(note_id), &title, &body, format);
+                        self.note_canvas.dirty = false;
+                        self.reset_note_editing_overlays();
+                    }
+                }
+            }
+            AppMsg::NoteBacklinksLoaded {
+                note_id,
+                backlinks,
+                mentions,
+            } => {
+                if self.selected_note_id == Some(note_id) {
+                    self.note_ui_cache.backlinks = backlinks;
+                    self.note_ui_cache.mentions = mentions;
+                    self.note_ui_cache.backlinks_key = (Some(note_id), self.notes_rev);
+                }
+            }
+            AppMsg::NoteSearchHits { seq, query, ids } => {
+                if seq == self.note_search_seq && query == self.note_search.trim() {
+                    self.note_search_hits_query = query;
+                    self.note_search_hits = ids.into_iter().collect();
+                    self.note_search_hits_rev = self.note_search_hits_rev.wrapping_add(1);
                 }
             }
             AppMsg::NoteImageSaved { url, caption } => {
@@ -5155,8 +6261,71 @@ impl KejianApp {
             AppMsg::DiagramRendered { key, result } => {
                 self.note_canvas.apply_diagram_render(key, result);
             }
-            AppMsg::NoteImageDecoded { url, decoded } => {
-                self.note_canvas.apply_decoded_image(url, decoded);
+            AppMsg::NoteImageDecoded {
+                note_id,
+                url,
+                persisted_local_url,
+                decoded,
+            } => {
+                if let Some(ref local_url) = persisted_local_url
+                    && let Some(ref raw) = decoded
+                {
+                    self.note_canvas
+                        .apply_decoded_image(local_url.clone(), Some(raw.clone()));
+                }
+                self.note_canvas.apply_decoded_image(url.clone(), decoded);
+
+                if let (Some(nid), Some(local_url)) = (note_id, persisted_local_url) {
+                    let mut note_title = String::new();
+                    self.ensure_note_index();
+                    if let Some(&idx) = self.note_ui_cache.note_by_id.get(&nid)
+                        && let Some(n) = self.snap.notes.get_mut(idx)
+                    {
+                        note_title = n.title.clone();
+                        if n.body_loaded
+                            && let Some(rewritten) = kejian_notes::rewrite_note_image_url(
+                                &n.body,
+                                n.format,
+                                &url,
+                                &local_url,
+                            )
+                        {
+                            n.body = rewritten;
+                        }
+                    }
+                    if self.selected_note_id == Some(nid) {
+                        let was_dirty = self.is_active_note_dirty();
+                        let _ = self.note_canvas.replace_image_url(&url, &local_url);
+                        if self.note_editor_mode == crate::state::NoteEditorMode::SourceSplit
+                            && !self.note_body_draft.is_empty()
+                            && let Some(rewritten_draft) = kejian_notes::rewrite_note_image_url(
+                                &self.note_body_draft,
+                                kejian_core::NoteFormat::Markdown,
+                                &url,
+                                &local_url,
+                            )
+                        {
+                            self.note_body_draft = rewritten_draft;
+                        }
+                        if !was_dirty {
+                            self.note_canvas.dirty = false;
+                            self.source_split_dirty = false;
+                            self.note_canvas
+                                .mark_synced_image_url_replaced(&note_title, &url, &local_url);
+                            self.send_cmd(WorkerCmd::RewriteNoteImageUrl {
+                                note_id: nid,
+                                from_url: url,
+                                to_url: local_url,
+                            });
+                        }
+                    } else {
+                        self.send_cmd(WorkerCmd::RewriteNoteImageUrl {
+                            note_id: nid,
+                            from_url: url,
+                            to_url: local_url,
+                        });
+                    }
+                }
             }
             AppMsg::AiReply { text } => {
                 self.ai_busy = false;
@@ -5192,7 +6361,7 @@ impl App for KejianApp {
         // Windows 运行期将 `.rsrc` 嵌入的多尺寸图标绑定到任务栏 ICON_BIG 与标题栏 ICON_SMALL
         crate::platform::apply_windows_window_icon(ui);
 
-        // 驱动图表源码编辑 300ms 防抖到期重绘
+        // 驱动图表源码编辑 300ms 防抖到期重绘 & 运行中计时器每秒平滑刷新
         if self.active_tab == Tab::Notes {
             if self.note_canvas.flush_mature_diagram_debounces() {
                 ui.request_repaint();
@@ -5200,14 +6369,21 @@ impl App for KejianApp {
                 ui.request_repaint_after(delay);
             }
         }
+        if !self.headless_demo && !self.snap.running_timers.is_empty() {
+            ui.request_repaint_after(std::time::Duration::from_secs(1));
+        }
 
-        // 每帧同步明暗主题与紧凑密度
-        let theme = build_theme(
+        // 按 (dark_mode, accent_seed, compact) 缓存主题，仅变化时重建与下发
+        let theme_key = (
             self.settings.dark_mode,
             self.settings.accent_seed,
             self.settings.compact,
         );
-        ui.set_theme(theme);
+        if self.cached_theme.as_ref().map(|(k, _)| *k) != Some(theme_key) {
+            let theme = build_theme(theme_key.0, theme_key.1, theme_key.2);
+            ui.set_theme(theme.clone());
+            self.cached_theme = Some((theme_key, theme));
+        }
         ui.set_toast_position(ToastPosition::BottomRight);
 
         // 记录有效窗口尺寸供关窗持久化
@@ -5283,6 +6459,7 @@ impl App for KejianApp {
         }
         self.last_layout_tier = layout.tier;
         self.last_show_left_inline = layout.show_left_inline;
+        self.last_show_right_inline = layout.show_right_inline;
 
         let mut left_w_mut = saved_left_w;
         let mut right_w_mut = saved_right_w;
@@ -5367,7 +6544,7 @@ impl App for KejianApp {
                                     Tab::Timeline => views::timeline::render_main(app, ui),
                                     Tab::Tasks => views::tasks::render_main(app, ui, layout),
                                     Tab::Schedule => views::schedule::render_main(app, ui),
-                                    Tab::Notes => views::notes::render_main(app, ui),
+                                    Tab::Notes => views::notes::render_main(app, ui, layout),
                                     Tab::Reports => {
                                         views::reports::render_main(app, ui, layout.kpi_cols)
                                     }
@@ -5742,16 +6919,27 @@ impl App for KejianApp {
             }
             let img_reqs = self.note_canvas.take_pending_image_requests();
             if !img_reqs.is_empty() {
+                let remote_mode = self.settings.remote_image_mode;
+                let active_note = self.selected_note_id;
                 for url in img_reqs {
                     let sent = self.worker_tx.as_ref().is_some_and(|tx| {
-                        tx.send(WorkerCmd::DecodeNoteImage { url: url.clone() })
-                            .is_ok()
+                        tx.send(WorkerCmd::DecodeNoteImage {
+                            note_id: active_note,
+                            url: url.clone(),
+                            remote_mode,
+                        })
+                        .is_ok()
                     });
-                    if !sent {
+                    if !sent && !crate::remote_image::is_remote_image_url(&url) {
                         let decoded = crate::rich_canvas::decode_storage_image_raw(&url);
                         self.note_canvas.apply_decoded_image(url, decoded);
                     }
                 }
+            }
+            if self.note_canvas.take_height_sync_needed()
+                && let Some(ref bus) = self.bus
+            {
+                bus.wake();
             }
         } else if tag == crate::timeline_canvas::TIMELINE_CANVAS_TAG {
             self.timeline_canvas
@@ -6112,6 +7300,88 @@ pub fn link_first_mention(body: &str, target_title: &str) -> Option<String> {
     changed.then(|| out.join("\n"))
 }
 
+fn spawn_os_open_path(path: &std::path::Path, reveal_only: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if reveal_only {
+            cmd.arg("-R");
+        }
+        cmd.arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let target = if reveal_only {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new("explorer");
+        if reveal_only {
+            cmd.arg(format!("/select,{}", path.display()));
+        } else {
+            cmd.arg(path);
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (path, reveal_only);
+        Err("当前系统暂不支持打开本地附件".into())
+    }
+}
+
+fn spawn_os_open_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("explorer")
+            .arg(url)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = url;
+        Err("当前系统暂不支持打开外部链接".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{NoteRenameSource, KejianApp};
@@ -6184,8 +7454,13 @@ mod tests {
         let n1 = note_ids[0];
         let n2 = note_ids[1];
 
-        // 1. 切换笔记时自动静默冲刷脏笔记
+        // 1. 切换笔记时自动静默冲刷脏笔记（SaveNote 必须严格先于 LoadNoteDetail）
         app.select_note(n1);
+        assert!(matches!(
+            rx.try_recv().expect("select_note loads n1 detail"),
+            crate::bus::WorkerCmd::LoadNoteDetail { note_id } if note_id == n1
+        ));
+        assert!(rx.try_recv().is_err(), "no extra command after selecting n1");
         app.note_canvas.dirty = true;
         app.select_note(n2);
         let flushed_token = match rx.try_recv().expect("select_note must flush dirty note") {
@@ -6202,6 +7477,10 @@ mod tests {
             _ => panic!("expected SaveNote command"),
         };
         assert!(flushed_token > 0);
+        assert!(matches!(
+            rx.try_recv().expect("select_note loads n2 detail after flush"),
+            crate::bus::WorkerCmd::LoadNoteDetail { note_id } if note_id == n2
+        ));
 
         // 2. 过期 save_token 的 NoteSaved 不得覆盖当前编辑，也不得清掉 dirty 标记
         app.note_canvas.dirty = true;
@@ -6255,7 +7534,7 @@ mod tests {
         assert!(app.note_canvas.dirty);
         assert_eq!(app.note_in_flight_save, None);
 
-        // 5. 关闭当前标签时触发冲刷
+        // 5. 关闭当前标签时触发冲刷（先 SaveNote，再切回 n1 的 LoadNoteDetail）
         app.close_note_tab(n2);
         match rx.try_recv().expect("close_note_tab must flush dirty note") {
             crate::bus::WorkerCmd::SaveNote { note_id, silent, .. } => {
@@ -6264,6 +7543,10 @@ mod tests {
             }
             _ => panic!("expected SaveNote command on close_note_tab"),
         }
+        assert!(matches!(
+            rx.try_recv().expect("close_note_tab loads fallback note detail"),
+            crate::bus::WorkerCmd::LoadNoteDetail { note_id } if note_id == n1
+        ));
 
         // 6. 切换组织时触发冲刷（先 SaveNote 后 SwitchOrg）
         let fake_org = uuid::Uuid::new_v4();
@@ -6418,7 +7701,7 @@ mod tests {
     fn close_to_tray_clears_ui_caches_and_defers_trim_heap() {
         let mut app = super::KejianApp::for_demo(crate::state::Tab::Notes, false);
         app.settings.close_to_tray = true;
-        app.note_ui_cache.wl_fingerprint = 42;
+        app.note_ui_cache.wl_rev = 42;
         app.note_ui_cache
             .outline
             .push((kejian_notes::fdl_core::model::BlockId(1), 1, "标题".into()));
@@ -6431,7 +7714,7 @@ mod tests {
         assert!(!app.should_quit);
         assert!(app.trim_heap_pending);
         assert!(app.last_issued_api_token.is_none());
-        assert_eq!(app.note_ui_cache.wl_fingerprint, 0);
+        assert_eq!(app.note_ui_cache.wl_rev, 0);
         assert!(app.note_ui_cache.outline.is_empty());
         assert_eq!(app.note_canvas.cached_image_count(), 0);
         assert!(!app.note_canvas.has_layout_cache());
@@ -6526,6 +7809,7 @@ mod tests {
         assert!(app.snap.notes.is_empty());
         assert_eq!(app.loaded_org_id, None);
         assert!(app.db_connect_error.is_none());
+        assert_eq!(app.import_kind_key, "siyuan");
 
         app.headless_demo = true;
         let mut target = cpui::Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
@@ -6994,5 +8278,585 @@ mod tests {
 
         let _ = worker_tx.send(crate::bus::WorkerCmd::Shutdown);
         handle.join().expect("join worker");
+    }
+
+    #[test]
+    fn folders_default_collapsed_lazy_load_guard_and_offscreen_15k_notes() {
+        use crate::state::NoteVm;
+
+        let mut app = KejianApp::for_demo(crate::state::Tab::Notes, false);
+        assert!(
+            app.expanded_note_folders.is_empty(),
+            "folders must be collapsed by default on startup"
+        );
+
+        // SnapshotLoaded 新增文件夹也不得自动展开
+        let mut next_snap = crate::state::WorkspaceSnapshot::demo();
+        let new_folder_id = uuid::Uuid::from_u128(0x7777_0001);
+        next_snap.notes.push(NoteVm {
+            id: new_folder_id,
+            title: "新导入根目录".into(),
+            visibility: "private".into(),
+            body: String::new(),
+            body_loaded: true,
+            project_id: None,
+            project_name: None,
+            task_id: None,
+            parent_note_id: None,
+            format: kejian_core::NoteFormat::Folder,
+            is_folder: true,
+            pinned: false,
+            archived: false,
+            auto_extract_tasks: false,
+            tags: vec![],
+            updated_label: String::new(),
+            outline: vec![],
+            backlinks: vec![],
+            revisions: std::sync::Arc::new(vec![]),
+        });
+        app.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(Box::new(next_snap)));
+        assert!(
+            app.expanded_note_folders.is_empty(),
+            "SnapshotLoaded must keep folders collapsed by default"
+        );
+
+        // 懒加载保护：loading_note_id 匹配期间保存/冲刷必须被拦截，不发出 SaveNote
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.worker_tx = Some(tx);
+        let unloaded_id = uuid::Uuid::from_u128(0x7777_0002);
+        app.snap.notes.push(NoteVm {
+            id: unloaded_id,
+            title: "待懒加载笔记".into(),
+            visibility: "private".into(),
+            body: String::new(),
+            body_loaded: false,
+            project_id: None,
+            project_name: None,
+            task_id: None,
+            parent_note_id: Some(new_folder_id),
+            format: kejian_core::NoteFormat::Docxml,
+            is_folder: false,
+            pinned: false,
+            archived: false,
+            auto_extract_tasks: true,
+            tags: vec![],
+            updated_label: String::new(),
+            outline: vec![],
+            backlinks: vec![],
+            revisions: std::sync::Arc::new(vec![]),
+        });
+        app.bump_notes_rev();
+        app.select_note(unloaded_id);
+        assert_eq!(app.loading_note_id, Some(unloaded_id));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::bus::WorkerCmd::LoadNoteDetail { note_id }) if note_id == unloaded_id
+        ));
+        app.note_canvas.dirty = true;
+        app.save_active_note();
+        app.flush_dirty_note_if_needed();
+        assert!(
+            rx.try_recv().is_err(),
+            "must not emit SaveNote while loading_note_id is active"
+        );
+        app.note_canvas.dirty = false;
+
+        // NoteDetailLoaded 填充正文、修订与反链，并触发超 16 篇远端正文回收
+        for i in 0..20usize {
+            app.snap.notes.push(NoteVm {
+                id: uuid::Uuid::from_u128(0x8888_0000 + i as u128),
+                title: format!("已加载{i}"),
+                visibility: "private".into(),
+                body: format!("# 正文 {i}"),
+                body_loaded: true,
+                project_id: None,
+                project_name: None,
+                task_id: None,
+                parent_note_id: Some(new_folder_id),
+                format: kejian_core::NoteFormat::Markdown,
+                is_folder: false,
+                pinned: false,
+                archived: false,
+                auto_extract_tasks: false,
+                tags: vec![],
+                updated_label: String::new(),
+                outline: vec![],
+                backlinks: vec![],
+                revisions: std::sync::Arc::new(vec![]),
+            });
+        }
+        app.handle_app_msg(crate::bus::AppMsg::NoteDetailLoaded {
+            note_id: unloaded_id,
+            title: "待懒加载笔记".into(),
+            body: "# 真实正文".into(),
+            format: kejian_core::NoteFormat::Markdown,
+            revisions: vec![],
+            backlinks: vec![(new_folder_id, "引用源".into(), "摘要".into())],
+            mentions: vec![],
+        });
+        assert_eq!(app.loading_note_id, None);
+        assert_eq!(app.note_ui_cache.backlinks.len(), 1);
+        let loaded_after = app
+            .snap
+            .notes
+            .iter()
+            .filter(|n| !n.is_folder && n.body_loaded)
+            .count();
+        assert!(loaded_after <= 16, "distant note bodies must be evicted: {loaded_after}");
+
+        // 15,000 篇笔记下 Offscreen 渲染折叠态与展开态均流畅无 panic
+        let mut big = KejianApp::for_demo(crate::state::Tab::Notes, false);
+        let big_root = uuid::Uuid::from_u128(0x9999_0000);
+        big.snap.notes.push(NoteVm {
+            id: big_root,
+            title: "格物".into(),
+            visibility: "private".into(),
+            body: String::new(),
+            body_loaded: true,
+            project_id: None,
+            project_name: None,
+            task_id: None,
+            parent_note_id: None,
+            format: kejian_core::NoteFormat::Folder,
+            is_folder: true,
+            pinned: false,
+            archived: false,
+            auto_extract_tasks: false,
+            tags: vec![],
+            updated_label: String::new(),
+            outline: vec![],
+            backlinks: vec![],
+            revisions: std::sync::Arc::new(vec![]),
+        });
+        for i in 0..15_000usize {
+            big.snap.notes.push(NoteVm {
+                id: uuid::Uuid::from_u128(0x9999_0001 + i as u128),
+                title: format!("万卷笔记 {i}"),
+                visibility: "private".into(),
+                body: String::new(),
+                body_loaded: false,
+                project_id: None,
+                project_name: None,
+                task_id: None,
+                parent_note_id: Some(big_root),
+                format: kejian_core::NoteFormat::Docxml,
+                is_folder: false,
+                pinned: false,
+                archived: false,
+                auto_extract_tasks: false,
+                tags: vec![],
+                updated_label: String::new(),
+                outline: vec![],
+                backlinks: vec![],
+                revisions: std::sync::Arc::new(vec![]),
+            });
+        }
+        big.bump_notes_rev();
+        let mut target = cpui::Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new(crate::theme::build_theme(false, big.settings.accent_seed, false));
+        ctx.frame(&mut target, &mut big);
+        big.toggle_note_folder(big_root);
+        ctx.frame(&mut target, &mut big);
+    }
+
+    #[test]
+    fn expanded_folders_persist_across_restart_and_org_switch() {
+        use crate::state::NoteVm;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("desktop.toml");
+
+        let mk_folder = |id: uuid::Uuid, title: &str| NoteVm {
+            id,
+            title: title.into(),
+            visibility: "private".into(),
+            body: String::new(),
+            body_loaded: true,
+            project_id: None,
+            project_name: None,
+            task_id: None,
+            parent_note_id: None,
+            format: kejian_core::NoteFormat::Folder,
+            is_folder: true,
+            pinned: false,
+            archived: false,
+            auto_extract_tasks: false,
+            tags: vec![],
+            updated_label: String::new(),
+            outline: vec![],
+            backlinks: vec![],
+            revisions: std::sync::Arc::new(vec![]),
+        };
+        let mk_snap = |org_id: uuid::Uuid, folders: Vec<(uuid::Uuid, &str)>| {
+            let mut s = crate::state::WorkspaceSnapshot::empty();
+            s.active_org_id = org_id;
+            for (id, title) in folders {
+                s.notes.push(mk_folder(id, title));
+            }
+            s
+        };
+
+        let org_a = uuid::Uuid::from_u128(0xAAAA_1001);
+        let org_b = uuid::Uuid::from_u128(0xBBBB_1001);
+        let fa1 = uuid::Uuid::from_u128(0x00A1_0001);
+        let fa2 = uuid::Uuid::from_u128(0x00A1_0002);
+        let fa3 = uuid::Uuid::from_u128(0x00A1_0003);
+        let fb1 = uuid::Uuid::from_u128(0x00B1_0001);
+        let fb2 = uuid::Uuid::from_u128(0x00B1_0002);
+
+        let mut app = KejianApp::new(UiSettings::default(), None);
+        app.headless_demo = true;
+
+        // 1. org_a 首次加载：默认全部折叠
+        app.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(Box::new(mk_snap(
+            org_a,
+            vec![(fa1, "甲一"), (fa2, "甲二")],
+        ))));
+        assert!(app.expanded_note_folders.is_empty());
+
+        // 2. 展开 -> 记忆；再收起 -> 清空；再展开 fa1
+        app.toggle_note_folder(fa1);
+        assert!(app.expanded_note_folders.contains(&fa1));
+        assert!(app.settings.expanded_folders_for_org(org_a).contains(&fa1));
+        app.toggle_note_folder(fa1);
+        assert!(app.expanded_note_folders.is_empty());
+        assert!(!app.settings.expanded_note_folders.contains_key(&org_a.to_string()));
+        app.toggle_note_folder(fa1);
+
+        // 3. 切到 org_b：默认折叠，展开 fb2，且不影响 org_a 的记忆
+        app.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(Box::new(mk_snap(
+            org_b,
+            vec![(fb1, "乙一"), (fb2, "乙二")],
+        ))));
+        assert!(app.expanded_note_folders.is_empty());
+        app.toggle_note_folder(fb2);
+        assert!(app.settings.expanded_folders_for_org(org_a).contains(&fa1));
+        assert!(app.settings.expanded_folders_for_org(org_b).contains(&fb2));
+
+        // 4. 模拟重启：写入临时 desktop.toml 并重新加载，新增 fa3 应默认折叠
+        app.settings.save_to(&cfg_path).expect("save temp settings");
+        let reloaded = UiSettings::load_from(&cfg_path);
+        let mut restarted = KejianApp::new(reloaded, None);
+        restarted.headless_demo = true;
+        assert!(restarted.expanded_note_folders.is_empty());
+
+        restarted.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(Box::new(mk_snap(
+            org_a,
+            vec![(fa1, "甲一"), (fa2, "甲二"), (fa3, "新导入目录")],
+        ))));
+        assert_eq!(restarted.expanded_note_folders.len(), 1);
+        assert!(restarted.expanded_note_folders.contains(&fa1));
+        assert!(!restarted.expanded_note_folders.contains(&fa2));
+        assert!(!restarted.expanded_note_folders.contains(&fa3));
+
+        // 5. 切到 org_b：恢复 fb2
+        restarted.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(Box::new(mk_snap(
+            org_b,
+            vec![(fb1, "乙一"), (fb2, "乙二")],
+        ))));
+        assert_eq!(restarted.expanded_note_folders.len(), 1);
+        assert!(restarted.expanded_note_folders.contains(&fb2));
+
+        // 6. 同组织刷新删除 fb2：自动裁剪内存集合与配置记录
+        restarted.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(Box::new(mk_snap(
+            org_b,
+            vec![(fb1, "乙一")],
+        ))));
+        assert!(restarted.expanded_note_folders.is_empty());
+        assert!(restarted.settings.expanded_folders_for_org(org_b).is_empty());
+        assert!(restarted.settings.expanded_folders_for_org(org_a).contains(&fa1));
+    }
+
+    #[test]
+    fn open_note_tabs_caps_recent_promotes_hidden_and_renders_single_row_offscreen() {
+        use crate::state::{NoteVm, MAX_OPEN_NOTE_TABS};
+
+        let mut app = KejianApp::for_demo(crate::state::Tab::Notes, false);
+        app.note_tabs_visible_cap = 4;
+        app.open_note_tabs.clear();
+        let ids: Vec<uuid::Uuid> = (0..24usize)
+            .map(|i| uuid::Uuid::from_u128(0xABCD_0000 + i as u128))
+            .collect();
+        for (i, &id) in ids.iter().enumerate() {
+            app.snap.notes.push(NoteVm {
+                id,
+                title: format!(
+                    "[教程3.0] 草履虫也能学会的 Clash 配置：UI界面一键配置精确分流、链式代理 #{i}"
+                ),
+                visibility: "private".into(),
+                body: format!("# 正文 {i}"),
+                body_loaded: true,
+                project_id: None,
+                project_name: None,
+                task_id: None,
+                parent_note_id: None,
+                format: kejian_core::NoteFormat::Markdown,
+                is_folder: false,
+                pinned: false,
+                archived: false,
+                auto_extract_tasks: false,
+                tags: vec![],
+                updated_label: "刚刚".into(),
+                outline: vec![],
+                backlinks: vec![],
+                revisions: std::sync::Arc::new(vec![]),
+            });
+        }
+        app.bump_notes_rev();
+
+        for &id in &ids {
+            app.select_note(id);
+        }
+        assert_eq!(app.open_note_tabs.len(), MAX_OPEN_NOTE_TABS);
+        assert_eq!(app.open_note_tabs.first().copied(), Some(ids[8]));
+        assert_eq!(app.open_note_tabs.last().copied(), Some(ids[23]));
+
+        // 点击可见窗口内页签不打乱顺序
+        let order_before = app.open_note_tabs.clone();
+        app.select_note(ids[21]);
+        assert_eq!(app.open_note_tabs, order_before);
+
+        // 点击隐藏区较早页签会提升至末尾
+        app.select_note(ids[9]);
+        assert_eq!(app.open_note_tabs.last().copied(), Some(ids[9]));
+        assert_eq!(app.open_note_tabs.len(), MAX_OPEN_NOTE_TABS);
+
+        // Offscreen 单行渲染无 panic 且可见容量落在 1..=8
+        let mut target = cpui::Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new(crate::theme::build_theme(false, app.settings.accent_seed, false));
+        ctx.frame(&mut target, &mut app);
+        assert!((1..=8).contains(&app.note_tabs_visible_cap));
+    }
+
+    #[test]
+    fn non_notes_snapshot_patch_two_phase_load_and_palette_cache_work() {
+        use crate::state::NoteVm;
+
+        let mut app = KejianApp::for_demo(crate::state::Tab::Notes, false);
+        let note_id = app.selected_note_id.expect("initial note");
+        let rev_before = app.notes_rev;
+        let orig_note_count = app.snap.notes.len();
+
+        // 1. notes_unchanged=true 快照保留已有笔记且不递增 notes_rev
+        let mut non_notes_snap = crate::state::WorkspaceSnapshot::demo();
+        non_notes_snap.notes.clear();
+        non_notes_snap.notes_unchanged = true;
+        app.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(Box::new(non_notes_snap)));
+        assert_eq!(app.notes_rev, rev_before);
+        assert_eq!(app.snap.notes.len(), orig_note_count);
+
+        // 2. NoteHeaderPatched 原地更新单篇元数据
+        app.handle_app_msg(crate::bus::AppMsg::NoteHeaderPatched(Box::new(
+            crate::bus::NoteHeaderPatch {
+                id: note_id,
+                title: "已原地重命名".into(),
+                parent_note_id: None,
+                pinned: true,
+                archived: false,
+                visibility: "org".into(),
+                tags: vec!["性能优化".into()],
+                auto_extract_tasks: false,
+                updated_label: "刚刚".into(),
+            },
+        )));
+        assert!(app.notes_rev > rev_before);
+        app.ensure_note_index();
+        let patched = &app.snap.notes[app.note_ui_cache.note_by_id[&note_id]];
+        assert_eq!(patched.title, "已原地重命名");
+        assert!(patched.pinned);
+        assert_eq!(patched.tags, vec!["性能优化"]);
+
+        // 3. 两段式 NoteDetailLoaded + NoteBacklinksLoaded
+        //    标题未变时绝不递增 notes_rev（防万篇全库索引/目录树/双链候选风暴），且 Wysiwyg 模式不急切生成 draft
+        let rev_before_detail = app.notes_rev;
+        app.note_editor_mode = crate::state::NoteEditorMode::Wysiwyg;
+        app.note_body_draft = "stale-draft".into();
+        app.handle_app_msg(crate::bus::AppMsg::NoteDetailLoaded {
+            note_id,
+            title: "已原地重命名".into(),
+            body: "# 极速首帧".into(),
+            format: kejian_core::NoteFormat::Markdown,
+            revisions: vec![],
+            backlinks: vec![],
+            mentions: vec![],
+        });
+        assert_eq!(
+            app.notes_rev, rev_before_detail,
+            "unchanged title in NoteDetailLoaded must not bump notes_rev"
+        );
+        assert!(
+            app.note_body_draft.is_empty(),
+            "Wysiwyg NoteDetailLoaded must not eagerly populate note_body_draft"
+        );
+        assert!(app.note_ui_cache.backlinks.is_empty());
+        assert_eq!(app.note_ui_cache.backlinks_key, (None, 0));
+        app.handle_app_msg(crate::bus::AppMsg::NoteBacklinksLoaded {
+            note_id,
+            backlinks: vec![(uuid::Uuid::from_u128(0x1111), "来源笔记".into(), "摘要".into())],
+            mentions: vec![],
+        });
+        assert_eq!(app.note_ui_cache.backlinks.len(), 1);
+        assert_eq!(
+            app.note_ui_cache.backlinks_key,
+            (Some(note_id), app.notes_rev)
+        );
+        // 标题确实变化时必须递增 notes_rev
+        app.handle_app_msg(crate::bus::AppMsg::NoteDetailLoaded {
+            note_id,
+            title: "详情回填新标题".into(),
+            body: "# 极速首帧".into(),
+            format: kejian_core::NoteFormat::Markdown,
+            revisions: vec![],
+            backlinks: vec![],
+            mentions: vec![],
+        });
+        assert!(
+            app.notes_rev > rev_before_detail,
+            "changed title in NoteDetailLoaded must bump notes_rev"
+        );
+        // evict_distant_note_bodies 不得递增 notes_rev
+        let rev_before_evict = app.notes_rev;
+        for i in 0..20usize {
+            app.snap.notes.push(NoteVm {
+                id: uuid::Uuid::from_u128(0x7700 + i as u128),
+                title: format!("远端已加载-{i}"),
+                visibility: "private".into(),
+                body: "正文".into(),
+                body_loaded: true,
+                project_id: None,
+                project_name: None,
+                task_id: None,
+                parent_note_id: None,
+                format: kejian_core::NoteFormat::Markdown,
+                is_folder: false,
+                pinned: false,
+                archived: false,
+                auto_extract_tasks: false,
+                tags: vec![],
+                updated_label: String::new(),
+                outline: vec![],
+                backlinks: vec![],
+                revisions: std::sync::Arc::new(vec![]),
+            });
+        }
+        app.evict_distant_note_bodies();
+        assert_eq!(
+            app.notes_rev, rev_before_evict,
+            "evict_distant_note_bodies must not bump notes_rev"
+        );
+
+        // 4. O(1) can_nav_back / can_nav_forward
+        let second_id = app
+            .snap
+            .notes
+            .iter()
+            .find(|n| !n.is_folder && n.id != note_id)
+            .map(|n| n.id)
+            .expect("second note");
+        app.select_note(second_id);
+        app.ensure_note_index();
+        assert!(app.can_nav_back());
+        assert!(!app.can_nav_forward());
+        app.nav_back();
+        assert_eq!(app.selected_note_id, Some(note_id));
+        assert!(app.can_nav_forward());
+
+        // 5. 15,000 篇笔记下零克隆命令面板过滤准确且快速
+        for i in 0..15_000usize {
+            app.snap.notes.push(NoteVm {
+                id: uuid::Uuid::from_u128(0xEEEE_0000 + i as u128),
+                title: if i == 14_999 {
+                    "万卷检索目标".into()
+                } else {
+                    format!("普通笔记 {i}")
+                },
+                visibility: "private".into(),
+                body: String::new(),
+                body_loaded: false,
+                project_id: None,
+                project_name: None,
+                task_id: None,
+                parent_note_id: None,
+                format: kejian_core::NoteFormat::Markdown,
+                is_folder: false,
+                pinned: false,
+                archived: false,
+                auto_extract_tasks: false,
+                tags: vec!["归档".into()],
+                updated_label: String::new(),
+                outline: vec![],
+                backlinks: vec![],
+                revisions: std::sync::Arc::new(vec![]),
+            });
+        }
+        app.bump_notes_rev();
+        let hits = crate::views::modals::build_palette_entries_from_snap(
+            "万卷检索目标",
+            &app.snap.notes,
+            &app.snap.tasks,
+        );
+        assert!(hits.iter().any(|e| e.label == "万卷检索目标"));
+        let empty = crate::views::modals::build_palette_entries_from_snap(
+            "",
+            &app.snap.notes,
+            &app.snap.tasks,
+        );
+        assert!(empty.len() <= 22);
+    }
+
+    #[test]
+    fn notes_tags_sidebar_search_includes_db_body_hits_and_pinyin() {
+        let mut app = KejianApp::for_demo(crate::state::Tab::Notes, false);
+        app.notes_sidebar_mode = crate::state::NotesSidebarMode::Tags;
+        let target_idx = app
+            .snap
+            .notes
+            .iter()
+            .position(|n| !n.is_folder)
+            .expect("at least one note");
+        let target_id = app.snap.notes[target_idx].id;
+        app.snap.notes[target_idx].title = "读书笔记".into();
+        app.snap.notes[target_idx].body = "隐藏内容".into();
+        app.snap.notes[target_idx].body_loaded = false;
+        app.bump_notes_rev();
+
+        // 1. 搜索仅存在于正文的关键词，初始未收到 DB 命中时列表不包含该笔记
+        app.note_search = "仅正文词".into();
+        app.note_search_seq = 1;
+        let mut target = cpui::Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new(crate::theme::build_theme(false, app.settings.accent_seed, false));
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            !app.note_ui_cache
+                .tag_note_indices
+                .iter()
+                .any(|&i| app.snap.notes[i].id == target_id)
+        );
+
+        // 2. 收到异步 DB 正文命中后，tag_notes_key 随 note_search_hits_rev 失效并立刻显示
+        app.handle_app_msg(crate::bus::AppMsg::NoteSearchHits {
+            seq: 1,
+            query: "仅正文词".into(),
+            ids: vec![target_id],
+        });
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.note_ui_cache
+                .tag_note_indices
+                .iter()
+                .any(|&i| app.snap.notes[i].id == target_id),
+            "tags sidebar must retain DB body hits"
+        );
+
+        // 3. 标签视图下同样支持拼音检索标题
+        app.note_search = "dsbj".into();
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.note_ui_cache
+                .tag_note_indices
+                .iter()
+                .any(|&i| app.snap.notes[i].id == target_id),
+            "tags sidebar must support pinyin search"
+        );
     }
 }

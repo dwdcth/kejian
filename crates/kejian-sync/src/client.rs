@@ -25,8 +25,8 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use kejian_core::{
-    ChangeRecord, ConflictPayload, Id, PullResponse, PushOutcome, PushRequest, Resolution,
-    KejianError, KejianResult, SyncOp,
+    ChangeRecord, ConflictPayload, Id, PullResponse, PushOutcome, PushRequest, RemoteSyncStatus,
+    Resolution, KejianError, KejianResult, SyncOp,
 };
 
 use crate::change_log;
@@ -233,6 +233,54 @@ impl<'a> HttpSyncClient<'a> {
             return Err(map_http_error(resp.status, &resp.body));
         }
         Ok(serde_json::from_slice::<RemoteMe>(&resp.body)?)
+    }
+
+    /// 在远端账号下幂等创建保留本地 UUID 的组织（`POST /api/v1/organizations`）。
+    pub async fn create_remote_organization(
+        &self,
+        id: Id,
+        name: &str,
+        currency: Option<&str>,
+    ) -> KejianResult<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": id,
+            "name": name,
+            "currency": currency,
+        }))?;
+        let http_req = HttpRequest {
+            method: "POST",
+            url: format!("{}/api/v1/organizations", self.base_url),
+            headers: self.headers("application/json"),
+            body,
+        };
+        let resp = (self.transport)(http_req).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(map_http_error(resp.status, &resp.body));
+        }
+        Ok(())
+    }
+
+    /// 获取指定组织的远端同步统计与待拉取变更数（`GET /api/v1/sync/status?org_id=...&since_seq=...`）。
+    pub async fn fetch_sync_status(
+        &self,
+        org_id: Id,
+        since_seq: i64,
+    ) -> KejianResult<RemoteSyncStatus> {
+        let http_req = HttpRequest {
+            method: "GET",
+            url: format!(
+                "{}/api/v1/sync/status?org_id={org_id}&since_seq={}",
+                self.base_url,
+                since_seq.max(0)
+            ),
+            headers: self.headers("application/json"),
+            body: Vec::new(),
+        };
+        let resp = (self.transport)(http_req).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(map_http_error(resp.status, &resp.body));
+        }
+        Ok(serde_json::from_slice::<RemoteSyncStatus>(&resp.body)?)
     }
 
     /// 拉取指定组织在远端尚未裁决的冲突列表（`GET /api/v1/sync/conflicts?org_id=...&status=open`）。
@@ -588,6 +636,7 @@ pub async fn apply_pulled_with_applier(
     applier: Option<&dyn EntityApplier>,
     skip_business_entities: &HashSet<Id>,
 ) -> KejianResult<()> {
+    let txn = db.begin().await?;
     for rec in &resp.changes {
         if rec.organization_id != organization_id {
             return Err(KejianError::BadRequest(format!(
@@ -601,7 +650,6 @@ pub async fn apply_pulled_with_applier(
         if skip_business_entities.contains(&rec.entity_id) {
             continue;
         }
-        let txn = db.begin().await?;
         entities::upsert_snapshot(
             &txn,
             organization_id,
@@ -644,8 +692,8 @@ pub async fn apply_pulled_with_applier(
             )
             .await?;
         }
-        txn.commit().await?;
     }
+    txn.commit().await?;
     change_log::upsert_sync_state(
         db,
         organization_id,

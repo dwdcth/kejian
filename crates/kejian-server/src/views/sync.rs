@@ -9,9 +9,24 @@ use crate::views::ShellCtx;
 
 pub struct SyncData {
     pub state: Option<sync_state::Model>,
+    pub status: kejian_core::RemoteSyncStatus,
     pub conflicts: Vec<sync_conflicts::Model>,
     pub selected_diff: Option<ConflictDiffUi>,
     pub selected_raw: Option<sync_conflicts::Model>,
+}
+
+fn format_inventory_breakdown(
+    notes: u64,
+    tasks: u64,
+    projects: u64,
+    time_entries: u64,
+    other: u64,
+) -> String {
+    let mut s = format!("笔记{notes}·任务{tasks}·项目{projects}·工时{time_entries}");
+    if other > 0 {
+        s.push_str(&format!("·其它{other}"));
+    }
+    s
 }
 
 pub fn render(ctx: &ShellCtx, data: &SyncData) -> (Html, Html) {
@@ -22,13 +37,28 @@ pub fn render(ctx: &ShellCtx, data: &SyncData) -> (Html, Html) {
         .iter()
         .filter(|c| c.status == "open")
         .count();
+    let inv = &data.status.inventory;
+    let inv_sub = format_inventory_breakdown(
+        inv.notes,
+        inv.tasks,
+        inv.projects,
+        inv.time_entries,
+        inv.other,
+    );
+    let synced_sub = format!(
+        "待推送 {} · 待拉取 {}",
+        inv.pending_push, data.status.pending_pull_changes
+    );
+    let seq_sub = format!("拉取 {pulled} · 推送 {pushed}");
+    let device_short: String = ctx.device_id.chars().take(12).collect();
+    let device_sub = format!("设备 {device_short}");
 
     let status_kpis = format!(
         "<div class=\"kpi-row\" style=\"margin-bottom:10px\">{}{}{}{}</div>",
-        kpi_card("设备 ID", &ctx.device_id.chars().take(12).collect::<String>(), None).0,
-        kpi_card("已拉取游标", &pulled.to_string(), None).0,
-        kpi_card("已推送游标", &pushed.to_string(), None).0,
-        kpi_card("待裁决冲突", &open_count.to_string(), None).0,
+        kpi_card("远端总条数", &inv.total.to_string(), Some(&inv_sub)).0,
+        kpi_card("已同步条数", &inv.synced.to_string(), Some(&synced_sub)).0,
+        kpi_card("最新同步游标", &data.status.latest_seq.to_string(), Some(&seq_sub)).0,
+        kpi_card("待裁决冲突", &open_count.to_string(), Some(&device_sub)).0,
     );
 
     let err_banner = data

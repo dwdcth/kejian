@@ -5,6 +5,7 @@ use cpui::{Color, IconName, Style, Tone, Ui};
 use kejian_core::{Id, Resolution};
 
 use crate::app::KejianApp;
+use crate::state::{SyncPhase, SyncProgressVm};
 use crate::theme::{card_style, divider_h, empty_state, inner_card_style, stat_card};
 
 pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
@@ -16,6 +17,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
 
     let mut do_pair = false;
     let mut do_sync = false;
+    let mut do_probe_manual = false;
     let mut open_modal = false;
     let mut resolve_action: Option<(Id, Resolution)> = None;
 
@@ -26,6 +28,19 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
     }
 
     let st = app.snap.sync_status.clone();
+    let do_probe_auto = app.sync_status_probed_org != Some(app.snap.active_org_id)
+        && st.connected
+        && !app.settings.remote_url.trim().is_empty()
+        && !app.settings.remote_token.trim().is_empty()
+        && !app.sync_progress.active;
+    let prog = app.sync_progress.clone();
+    let sync_active = prog.active;
+    let ratio = prog.progress_ratio(st.connected).clamp(0.0, 1.0);
+    let pct_text = if (ratio * 100.0 - (ratio * 100.0).round()).abs() < 0.05 {
+        format!("{:.0}%", ratio * 100.0)
+    } else {
+        format!("{:.1}%", ratio * 100.0)
+    };
     let open_count = app.snap.conflicts.len();
 
     ui.column().w_fill().gap(12).children(|ui| {
@@ -85,12 +100,150 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
                 {
                     do_pair = true;
                 }
-                if ui.button("立即同步").primary().small().icon(IconName::Refresh).clicked() {
+                let sync_btn_label = if sync_active {
+                    format!("同步中 {pct_text}")
+                } else {
+                    "立即同步".to_string()
+                };
+                if ui
+                    .button(&sync_btn_label)
+                    .primary()
+                    .small()
+                    .icon(IconName::Refresh)
+                    .disabled(sync_active)
+                    .clicked()
+                    && !sync_active
+                {
                     do_sync = true;
                 }
             });
             if let Some(ref err) = st.last_error {
                 ui.alert(err).danger();
+            }
+        });
+
+        // 实时同步进度与双端数量统计卡
+        let (phase_label, phase_tone) = if sync_active {
+            (prog.phase.label_zh(), Tone::Accent)
+        } else if prog.phase == SyncPhase::Failed {
+            ("同步失败", Tone::Danger)
+        } else if !st.connected {
+            ("未绑定", Tone::Neutral)
+        } else if prog.local_pending == 0 && prog.remote_pending.unwrap_or(0) == 0 {
+            ("已对齐", Tone::Success)
+        } else {
+            ("待同步", Tone::Warning)
+        };
+        let remote_total_str = prog
+            .remote_total
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "--".into());
+        let remote_sub_str = match (
+            prog.remote_notes,
+            prog.remote_tasks,
+            prog.remote_projects,
+            prog.remote_time_entries,
+        ) {
+            (Some(n), Some(tk), Some(p), Some(te)) => {
+                format_inventory_breakdown(n, tk, p, te, prog.remote_other.unwrap_or(0))
+            }
+            _ => {
+                if st.connected {
+                    "点击右侧「刷新统计」探测远端".into()
+                } else {
+                    "当前空间未绑定远端".into()
+                }
+            }
+        };
+        let local_total_str = prog.local_total.to_string();
+        let local_sub_str = format_inventory_breakdown(
+            prog.local_notes,
+            prog.local_tasks,
+            prog.local_projects,
+            prog.local_time_entries,
+            prog.local_other,
+        );
+        let synced_str = format!("{} / {}", prog.local_synced, prog.local_total);
+        let pending_pull_str = prog
+            .remote_pending
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "--".into());
+        let synced_sub_str = format!("待推送 {} · 待拉取 {pending_pull_str}", prog.local_pending);
+        let speed_str = prog.format_speed();
+        let eta_sub_str = format!("预计剩余 {} · 已耗时 {}", prog.format_eta(), prog.format_elapsed());
+        let show_transfer_line = sync_active
+            || prog.pushed_total > 0
+            || prog.pulled_total > 0
+            || prog.media_up_total > 0
+            || prog.media_down_total > 0
+            || prog.bytes_transferred > 0;
+        let transfer_line = format!(
+            "推送 {}/{} · 拉取 {}/{} · 媒体 ↑{}/{} ↓{}/{} · 传输 {}",
+            prog.pushed_done,
+            prog.pushed_total,
+            prog.pulled_done,
+            prog.pulled_total,
+            prog.media_up_done,
+            prog.media_up_total,
+            prog.media_down_done,
+            prog.media_down_total,
+            SyncProgressVm::format_bytes(prog.bytes_transferred),
+        );
+
+        ui.container(card_style(&t).p(14).gap(10)).children(|ui| {
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Sync).size(15).text_color(accent);
+                        ui.text("同步进度与数据统计").text_size(14).font_semibold();
+                        ui.badge(phase_label).tone(phase_tone);
+                        if !prog.phase_detail.is_empty() {
+                            ui.text(&prog.phase_detail).text_sm().muted().truncate();
+                        }
+                    });
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.text(&pct_text).text_size(15).font_bold().mono();
+                        if ui
+                            .button("刷新统计")
+                            .outline()
+                            .small()
+                            .disabled(sync_active)
+                            .clicked()
+                            && !sync_active
+                        {
+                            do_probe_manual = true;
+                        }
+                    });
+                });
+
+            ui.progress(ratio);
+
+            if compact_kpi {
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        progress_metric_box(ui, "远端条数", &remote_total_str, &remote_sub_str);
+                        progress_metric_box(ui, "本地条数", &local_total_str, &local_sub_str);
+                    });
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        progress_metric_box(ui, "已同步条数", &synced_str, &synced_sub_str);
+                        progress_metric_box(ui, "同步速度 / 预计", &speed_str, &eta_sub_str);
+                    });
+                });
+            } else {
+                ui.row().w_fill().gap(8).children(|ui| {
+                    progress_metric_box(ui, "远端条数", &remote_total_str, &remote_sub_str);
+                    progress_metric_box(ui, "本地条数", &local_total_str, &local_sub_str);
+                    progress_metric_box(ui, "已同步条数", &synced_str, &synced_sub_str);
+                    progress_metric_box(ui, "同步速度 / 预计", &speed_str, &eta_sub_str);
+                });
+            }
+
+            if show_transfer_line {
+                ui.text(&transfer_line).text_sm().muted().mono();
             }
         });
 
@@ -233,6 +386,11 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
         }
     });
 
+    if do_probe_manual {
+        app.probe_sync_status(true);
+    } else if do_probe_auto {
+        app.probe_sync_status(false);
+    }
     if do_pair {
         app.pair_remote();
     }
@@ -245,6 +403,30 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
     if let Some((cid, res)) = resolve_action {
         app.resolve_conflict(cid, res);
     }
+}
+
+fn format_inventory_breakdown(
+    notes: u64,
+    tasks: u64,
+    projects: u64,
+    time_entries: u64,
+    other: u64,
+) -> String {
+    let mut s = format!("笔记{notes}·任务{tasks}·项目{projects}·工时{time_entries}");
+    if other > 0 {
+        s.push_str(&format!("·其它{other}"));
+    }
+    s
+}
+
+fn progress_metric_box(ui: &mut Ui<'_>, label: &str, value: &str, sub: &str) {
+    let t = ui.theme();
+    ui.container(inner_card_style(&t).w_fill().p(9).gap(3))
+        .children(|ui| {
+            ui.text(label).text_sm().muted();
+            ui.text(value).text_size(16).font_bold().mono();
+            ui.text(sub).text_sm().muted().truncate().tooltip(sub);
+        });
 }
 
 fn diff_box(ui: &mut Ui<'_>, label: &str, text: &str, bg: Color, border: Color) {

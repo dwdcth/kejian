@@ -72,6 +72,7 @@ impl ImportKind {
 
     pub const fn all() -> &'static [ImportDescriptor] {
         &[
+            ImportDescriptor { kind: Self::Siyuan, key: "siyuan", name: "思源笔记数据包", input_mode: "file_or_dir", description: "思源工作空间 / data 目录（含笔记本、多维数据库与本地图片）、.sy.zip 导出包或 av/*.json" },
             ImportDescriptor { kind: Self::Solidtime, key: "solidtime", name: "Solidtime 归档包 (ZIP)", input_mode: "file", description: "Solidtime 完整导出 ZIP（9 个实体 CSV + 元数据）" },
             ImportDescriptor { kind: Self::TogglTimeEntries, key: "toggl_time_entries", name: "Toggl 工时明细 (CSV)", input_mode: "file", description: "Toggl 工时明细 CSV" },
             ImportDescriptor { kind: Self::TogglDataImporter, key: "toggl_data_importer", name: "Toggl 完整数据 (ZIP)", input_mode: "file", description: "Toggl 完整导出 JSON ZIP（客户/项目/任务/标签/成员）" },
@@ -84,7 +85,6 @@ impl ImportKind {
             ImportDescriptor { kind: Self::GenericTimeEntries, key: "generic_time_entries", name: "通用工时明细 (CSV)", input_mode: "file", description: "通用工时 CSV" },
             ImportDescriptor { kind: Self::Pagico3, key: "pagico3", name: "Pagico3 数据库 (SQLite)", input_mode: "file", description: "Pagico3 v3 SQLite（只读打开，含项目/收件箱任务/工时/依赖）" },
             ImportDescriptor { kind: Self::QuietMd, key: "quiet_md", name: "Quiet.md 本地笔记库", input_mode: "dir", description: "Quiet.md 本地笔记目录库" },
-            ImportDescriptor { kind: Self::Siyuan, key: "siyuan", name: "思源笔记数据包", input_mode: "file_or_dir", description: "思源笔记 .sy 目录或导出 ZIP" },
         ]
     }
 }
@@ -95,6 +95,23 @@ pub struct ImportOptions {
     pub organization_id: Id,
     pub actor_user_id: Id,
     pub dry_run: bool,
+    pub storage: Option<kejian_core::storage::Storage>,
+}
+
+impl ImportOptions {
+    pub fn new(organization_id: Id, actor_user_id: Id, dry_run: bool) -> Self {
+        Self {
+            organization_id,
+            actor_user_id,
+            dry_run,
+            storage: None,
+        }
+    }
+
+    pub fn with_storage(mut self, storage: kejian_core::storage::Storage) -> Self {
+        self.storage = Some(storage);
+        self
+    }
 }
 
 /// 统一导入报告（兼容 solidtime 字段与新增扩展字段）。
@@ -111,6 +128,10 @@ pub struct ImportSummary {
     pub dependencies_created: i64,
     pub notes_created: i64,
     pub note_revisions_created: i64,
+    #[serde(default)]
+    pub images_imported: i64,
+    #[serde(default)]
+    pub attachments_imported: i64,
     pub skipped_existing: i64,
     pub warnings: Vec<String>,
 }

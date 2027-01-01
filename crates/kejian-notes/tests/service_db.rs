@@ -259,6 +259,192 @@ async fn wiki_links_refresh_and_backlinks() {
 }
 
 #[tokio::test]
+async fn refresh_note_links_tx_clears_stale_skips_self_and_resolves() {
+    use sea_orm::{ActiveModelTrait, TransactionTrait};
+    let (db, svc, org, alice, _bob) = setup().await;
+
+    let target = svc
+        .create_note(new_note(org, alice, "目标笔记", "正文"))
+        .await
+        .unwrap();
+    let src = svc
+        .create_note(new_note(org, alice, "来源笔记", "见 [[目标笔记]] [[来源笔记]] [[悬空A]]"))
+        .await
+        .unwrap();
+
+    // 自环被跳过，仅保留目标笔记（已解析）与悬空A（未解析）。
+    let links = note_links::Entity::find()
+        .filter(note_links::Column::SourceNoteId.eq(src.id))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 2);
+    assert!(links.iter().any(|l| l.target_note_id == Some(target.id)));
+    assert!(links
+        .iter()
+        .any(|l| l.target_title.as_deref() == Some("悬空A") && l.target_note_id.is_none()));
+    assert!(links
+        .iter()
+        .all(|l| l.target_title.as_deref() != Some("来源笔记")));
+
+    // 更新为无链接正文并直接调用 refresh_note_links_tx → 早退路径仍应清空旧链接。
+    let mut am: kejian_notes::entities::notes::ActiveModel = src.clone().into();
+    am.body = sea_orm::Set("纯文本不再包含链接".into());
+    am.update(&db).await.unwrap();
+
+    let tx = db.begin().await.unwrap();
+    assert_eq!(
+        NotesService::refresh_note_links_tx(&tx, org, src.id)
+            .await
+            .unwrap(),
+        0
+    );
+    tx.commit().await.unwrap();
+
+    let after = note_links::Entity::find()
+        .filter(note_links::Column::SourceNoteId.eq(src.id))
+        .all(&db)
+        .await
+        .unwrap();
+    assert!(after.is_empty(), "早退路径应清除旧 note_links");
+}
+
+#[tokio::test]
+async fn list_note_headers_search_ids_and_backlinks_mentions() {
+    let (_db, svc, org, alice, bob) = setup().await;
+    let target = svc
+        .create_note(new_note(org, alice, "核心架构", "本文描述核心架构"))
+        .await
+        .unwrap();
+    let linked = svc
+        .create_note(new_note(
+            org,
+            alice,
+            "周报",
+            "本周推进 [[核心架构]] 落地，详情见下",
+        ))
+        .await
+        .unwrap();
+    let mentioned = svc
+        .create_note(new_note(
+            org,
+            alice,
+            "会议记录",
+            "讨论了核心架构的并发模型，含特殊关键词 xyzzy_unique",
+        ))
+        .await
+        .unwrap();
+    let mut secret_in = new_note(org, alice, "私密草稿", "提到核心架构 xyzzy_unique");
+    secret_in.visibility = NoteVisibility::Private;
+    let _secret = svc.create_note(secret_in).await.unwrap();
+
+    // 1. list_note_headers 返回可见元数据且不含正文
+    let headers_alice = svc.list_note_headers(org, alice, false).await.unwrap();
+    assert_eq!(headers_alice.len(), 4);
+    assert!(headers_alice.iter().any(|h| h.id == target.id && h.title == "核心架构"));
+    let headers_bob = svc.list_note_headers(org, bob, false).await.unwrap();
+    assert_eq!(headers_bob.len(), 3, "bob 不应看到 alice 的私密草稿");
+
+    // 2. search_note_ids_by_body 命中标题/正文且遵守可见性
+    assert!(svc.search_note_ids_by_body(org, alice, "  ", 20).await.unwrap().is_empty());
+    let hits_alice = svc
+        .search_note_ids_by_body(org, alice, "xyzzy_unique", 20)
+        .await
+        .unwrap();
+    assert_eq!(hits_alice.len(), 2);
+    assert!(hits_alice.contains(&mentioned.id));
+    let hits_bob = svc
+        .search_note_ids_by_body(org, bob, "xyzzy_unique", 20)
+        .await
+        .unwrap();
+    assert_eq!(hits_bob, vec![mentioned.id]);
+
+    // 3. note_backlinks_and_mentions 分离已链接反链与未链接提及（排除私密对 bob 的泄露）
+    let (bl_a, mn_a) = svc
+        .note_backlinks_and_mentions(org, alice, target.id, &target.title, 20)
+        .await
+        .unwrap();
+    assert_eq!(bl_a.len(), 1);
+    assert_eq!(bl_a[0].0, linked.id);
+    assert!(mn_a.iter().any(|(id, _, _)| *id == mentioned.id));
+    assert!(mn_a.iter().all(|(id, _, _)| *id != linked.id));
+    let (bl_b, mn_b) = svc
+        .note_backlinks_and_mentions(org, bob, target.id, &target.title, 20)
+        .await
+        .unwrap();
+    assert_eq!(bl_b.len(), 1);
+    assert_eq!(mn_b.len(), 1);
+    assert_eq!(mn_b[0].0, mentioned.id);
+}
+
+#[tokio::test]
+async fn refresh_note_links_batch_tx_batches_resolves_and_clears() {
+    use sea_orm::TransactionTrait;
+    let (db, svc, org, alice, _bob) = setup().await;
+
+    let target = svc
+        .create_note(new_note(org, alice, "汇总页", "被引用"))
+        .await
+        .unwrap();
+    // 构造超过 64 条的 wiki 链接，覆盖 insert_many(64) 分片边界。
+    let many_links = (0..70)
+        .map(|i| format!("[[悬空项{i}]]"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let body_a = format!("引用 [[汇总页]] [[笔记A]] {many_links}");
+    let body_b = "引用 [[汇总页]] 与 [[笔记B]]".to_string();
+    let note_a = svc.create_note(new_note(org, alice, "笔记A", &body_a)).await.unwrap();
+    let note_b = svc.create_note(new_note(org, alice, "笔记B", &body_b)).await.unwrap();
+
+    let tx = db.begin().await.unwrap();
+    let entries = vec![
+        (note_a.id, note_a.title.as_str(), body_a.as_str()),
+        (note_b.id, note_b.title.as_str(), body_b.as_str()),
+    ];
+    let count = NotesService::refresh_note_links_batch_tx(&tx, org, &entries)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // note_a: 汇总页 + 70 悬空（跳过自环 笔记A）= 71；note_b: 汇总页（跳过自环 笔记B）= 1。
+    assert_eq!(count, 72);
+    let back = svc.backlinks(org, target.id).await.unwrap();
+    assert_eq!(back.len(), 2);
+
+    let a_links = note_links::Entity::find()
+        .filter(note_links::Column::SourceNoteId.eq(note_a.id))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(a_links.len(), 71);
+    assert!(a_links
+        .iter()
+        .any(|l| l.target_title.as_deref() == Some("汇总页") && l.target_note_id == Some(target.id)));
+    assert!(a_links
+        .iter()
+        .any(|l| l.target_title.as_deref() == Some("悬空项69") && l.target_note_id.is_none()));
+    assert!(a_links
+        .iter()
+        .all(|l| l.target_title.as_deref() != Some("笔记A")));
+
+    // 全部移除链接后批量刷新 → 全部旧记录被清空。
+    let tx2 = db.begin().await.unwrap();
+    let cleared = NotesService::refresh_note_links_batch_tx(
+        &tx2,
+        org,
+        &[
+            (note_a.id, note_a.title.as_str(), "无链接"),
+            (note_b.id, note_b.title.as_str(), "无链接"),
+        ],
+    )
+    .await
+    .unwrap();
+    tx2.commit().await.unwrap();
+    assert_eq!(cleared, 0);
+    assert!(svc.backlinks(org, target.id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn search_pinyin_keyword_tag_and_visibility() {
     let (_db, svc, org, alice, bob) = setup().await;
 
@@ -301,6 +487,35 @@ async fn search_pinyin_keyword_tag_and_visibility() {
     let all = svc.search_notes(org, alice, "读书", 10).await.unwrap();
     let lim = svc.search_notes(org, alice, "读书", 1).await.unwrap();
     assert!(all.len() >= 1 && lim.len() <= 1);
+
+    // 标签 + 关键词 必须取交集（不能是并集）
+    let mut only_tag_note = new_note(org, alice, "普通清单", "买菜做饭");
+    only_tag_note.tags = vec!["效率".into()];
+    let only_tag = svc.create_note(only_tag_note).await.unwrap();
+    let both_hits = svc.search_notes(org, alice, "#效率 番茄", 10).await.unwrap();
+    assert!(both_hits.iter().any(|h| h.id == book.id));
+    assert!(
+        both_hits.iter().all(|h| h.id != only_tag.id),
+        "tag + keyword must be AND, not OR: {both_hits:?}"
+    );
+
+    // 标签 + 拼音 必须取交集
+    let tag_py_hits = svc.search_notes(org, alice, "#效率 dushu", 10).await.unwrap();
+    assert!(tag_py_hits.iter().any(|h| h.id == book.id));
+    assert!(tag_py_hits.iter().all(|h| h.id != only_tag.id));
+
+    // 多词拼音 + 中拼混搜
+    let multi_py = svc.search_notes(org, alice, "dushu biji", 10).await.unwrap();
+    assert!(multi_py.iter().any(|h| h.id == book.id));
+    let mixed_py = svc.search_notes(org, alice, "dushu 番茄", 10).await.unwrap();
+    assert!(mixed_py.iter().any(|h| h.id == book.id));
+
+    // 正文拼音有界补足（仅出现在正文，不在标题；注：茄在 pinyin 库首读为 jia，此处用时间验证）
+    let body_py = svc.search_notes(org, alice, "shijian", 10).await.unwrap();
+    assert!(
+        body_py.iter().any(|h| h.id == book.id && h.pinyin),
+        "body-only pinyin should match: {body_py:?}"
+    );
 }
 
 #[tokio::test]
@@ -788,4 +1003,248 @@ async fn note_delete_restore_and_disable_auto_extract_manage_entity_refs() {
         .unwrap();
     let refs_off = NotesService::load_ref_rows(&db, org).await.unwrap();
     assert_eq!(refs_off.iter().filter(|r| r.active && r.note_id == note.id).count(), 0);
+}
+
+#[tokio::test]
+async fn fts5_trigram_search_short_fallback_and_mentions_work() {
+    let (_db, svc, org, alice, bob) = setup().await;
+    let target = svc
+        .create_note(new_note(org, alice, "刻简架构", "核心主题文档"))
+        .await
+        .unwrap();
+    let short_target = svc
+        .create_note(new_note(org, alice, "账单", "季度账单汇总"))
+        .await
+        .unwrap();
+    let clash = svc
+        .create_note(new_note(
+            org,
+            alice,
+            "[教程3.0] 草履虫Clash",
+            "这里讨论了 刻简架构 与 账单 的自动化流程",
+        ))
+        .await
+        .unwrap();
+    let linked = svc
+        .create_note(new_note(
+            org,
+            alice,
+            "已链接来源",
+            "参考 [[刻简架构]] 以及 刻简架构",
+        ))
+        .await
+        .unwrap();
+    let _priv_bob = svc
+        .create_note(NewNote {
+            visibility: NoteVisibility::Private,
+            ..new_note(org, bob, "私密草履虫", "刻简架构 私密内容")
+        })
+        .await
+        .unwrap();
+
+    // >=3 字 中文与特殊符号通过 FTS5 trigram 命中，且严格隔离他人私密笔记
+    let hits_zh = svc
+        .search_note_ids_by_body(org, alice, "草履虫", 20)
+        .await
+        .unwrap();
+    assert_eq!(hits_zh, vec![clash.id]);
+    let hits_sym = svc
+        .search_note_ids_by_body(org, alice, "[教程3.0]", 20)
+        .await
+        .unwrap();
+    assert_eq!(hits_sym, vec![clash.id]);
+
+    // 1-2 字短词走 LIKE 回退仍精准命中
+    let hits_short = svc
+        .search_note_ids_by_body(org, alice, "账单", 20)
+        .await
+        .unwrap();
+    assert!(hits_short.contains(&short_target.id));
+    assert!(hits_short.contains(&clash.id));
+
+    // 3+ 字与 2 字未链接提及命中，且排除已有双链来源与他人私密笔记
+    let (bl, mn) = svc
+        .note_backlinks_and_mentions(org, alice, target.id, &target.title, 20)
+        .await
+        .unwrap();
+    assert_eq!(bl.len(), 1);
+    assert_eq!(bl[0].0, linked.id);
+    assert_eq!(mn.len(), 1);
+    assert_eq!(mn[0].0, clash.id);
+
+    let (_bl2, mn2) = svc
+        .note_backlinks_and_mentions(org, alice, short_target.id, &short_target.title, 20)
+        .await
+        .unwrap();
+    assert_eq!(mn2.len(), 1);
+    assert_eq!(mn2[0].0, clash.id);
+
+    // 更新标题 + 软删后 FTS5 触发器同步生效
+    let _ = svc
+        .update_meta(
+            org,
+            clash.id,
+            Some("网络分流终极手册".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let hits_new = svc
+        .search_note_ids_by_body(org, alice, "终极手册", 20)
+        .await
+        .unwrap();
+    assert_eq!(hits_new, vec![clash.id]);
+    svc.soft_delete_note(org, clash.id).await.unwrap();
+    let hits_del = svc
+        .search_note_ids_by_body(org, alice, "终极手册", 20)
+        .await
+        .unwrap();
+    assert!(hits_del.is_empty());
+}
+
+#[tokio::test]
+async fn search_note_ids_supports_multi_word_and_like_escape_bm25_and_tags() {
+    let (_db, svc, org, alice, _bob) = setup().await;
+
+    let mut tagged = new_note(org, alice, "网络配置", "草履虫 分流规则 详细说明");
+    tagged.tags = vec!["网络".into()];
+    let n_tagged = svc.create_note(tagged).await.unwrap();
+
+    let n_body_only = svc
+        .create_note(new_note(org, alice, "日常记录", "今天研究了草履虫 分流以及系统架构"))
+        .await
+        .unwrap();
+    let n_title_boost = svc
+        .create_note(new_note(org, alice, "草履虫分流指南", "普通说明文字"))
+        .await
+        .unwrap();
+    let n_cross = svc
+        .create_note(new_note(org, alice, "系统概览", "后台核心架构演进"))
+        .await
+        .unwrap();
+    let n_pct = svc
+        .create_note(new_note(org, alice, "折扣活动", "全场 50% 优惠"))
+        .await
+        .unwrap();
+    let _n_500 = svc
+        .create_note(new_note(org, alice, "数字测试", "一共 500 条数据"))
+        .await
+        .unwrap();
+    let n_under = svc
+        .create_note(new_note(org, alice, "命名规范", "变量使用 a_b 下划线"))
+        .await
+        .unwrap();
+    let _n_axb = svc
+        .create_note(new_note(org, alice, "数学笔记", "乘积 axb 形式"))
+        .await
+        .unwrap();
+
+    // 多词 AND：>=3 字 + 2 字（不相邻、跨标题/正文）
+    let mix = svc
+        .search_note_ids_by_body(org, alice, "草履虫 分流", 20)
+        .await
+        .unwrap();
+    assert!(mix.contains(&n_tagged.id));
+    assert!(mix.contains(&n_body_only.id));
+    assert!(mix.contains(&n_title_boost.id));
+    // bm25 标题权重更高：标题含「草履虫」「分流」的应排在纯正文命中的前面
+    let pos_title = mix.iter().position(|id| *id == n_title_boost.id).unwrap();
+    let pos_body = mix.iter().position(|id| *id == n_body_only.id).unwrap();
+    assert!(
+        pos_title < pos_body,
+        "title match should rank ahead of body-only match: {mix:?}"
+    );
+
+    // 两个 >=3 字多词 AND
+    let two_long = svc
+        .search_note_ids_by_body(org, alice, "草履虫 分流规则", 20)
+        .await
+        .unwrap();
+    assert_eq!(two_long, vec![n_tagged.id]);
+
+    // 两个 2 字短词 + 全角空格跨标题与正文 AND
+    let two_short = svc
+        .search_note_ids_by_body(org, alice, "系统\u{3000}架构", 20)
+        .await
+        .unwrap();
+    assert!(two_short.contains(&n_cross.id));
+    assert!(two_short.contains(&n_body_only.id));
+    assert!(!two_short.contains(&n_title_boost.id));
+
+    // LIKE 通配符字面转义：% 与 _ 不会误命中 500 / axb
+    let pct_hits = svc
+        .search_note_ids_by_body(org, alice, "50%", 20)
+        .await
+        .unwrap();
+    assert_eq!(pct_hits, vec![n_pct.id]);
+    let under_hits = svc
+        .search_note_ids_by_body(org, alice, "a_b", 20)
+        .await
+        .unwrap();
+    assert_eq!(under_hits, vec![n_under.id]);
+
+    // #tag 关键词 联合过滤
+    let tag_hits = svc
+        .search_note_ids_by_body(org, alice, "#网络 草履虫", 20)
+        .await
+        .unwrap();
+    assert_eq!(tag_hits, vec![n_tagged.id]);
+}
+
+#[tokio::test]
+async fn rewrite_image_url_in_note_coalesces_revisions_and_bumps_sync_version() {
+    let (_db, svc, org, alice, _bob) = setup().await;
+    let url1 = "https://cdn.example.com/img/1.png";
+    let url2 = "https://cdn.example.com/img/2.png";
+    let loc1 = "/storage/local/org/notes/remote-aaaaaaaaaaaaaaaaaaaaaaaa.png";
+    let loc2 = "/storage/local/org/notes/remote-bbbbbbbbbbbbbbbbbbbbbbbb.png";
+
+    let body = format!(
+        "图一\n![]({url1})\n\n图二\n![]({url2})\n\n[外链保留]({url1})\n\n```\n![]({url1})\n```\n"
+    );
+    let note = svc
+        .create_note(new_note(org, alice, "外链图片落库测试", &body))
+        .await
+        .unwrap();
+    let v0 = note.sync_version;
+
+    // 首次改写插入一条「外链图片本地入库」修订
+    let out1 = svc
+        .rewrite_image_url_in_note(org, note.id, url1, loc1, alice, Some("dev-mac"))
+        .await
+        .unwrap()
+        .expect("url1 should rewrite");
+    assert!(out1.contains(&format!("![]({loc1})")));
+    assert!(out1.contains(&format!("[外链保留]({url1})")));
+    assert!(out1.contains(&format!("```\n![]({url1})\n```")));
+
+    // 300 秒内第二次改写应合并到同一条修订快照，同时递增 sync_version
+    let out2 = svc
+        .rewrite_image_url_in_note(org, note.id, url2, loc2, alice, Some("dev-mac"))
+        .await
+        .unwrap()
+        .expect("url2 should rewrite");
+    assert!(out2.contains(&format!("![]({loc1})")));
+    assert!(out2.contains(&format!("![]({loc2})")));
+
+    // 再次改写同一 URL 无变化应返回 None
+    assert_eq!(
+        svc.rewrite_image_url_in_note(org, note.id, url1, loc1, alice, Some("dev-mac"))
+            .await
+            .unwrap(),
+        None
+    );
+
+    let reloaded = svc.get_note(org, note.id).await.unwrap();
+    assert_eq!(reloaded.sync_version, v0 + 2);
+    assert_eq!(reloaded.sync_seq, 0);
+    let revs = svc.list_revisions(org, note.id).await.unwrap();
+    let ingest_revs = revs
+        .iter()
+        .filter(|r| r.summary.as_deref() == Some("外链图片本地入库"))
+        .count();
+    assert_eq!(ingest_revs, 1, "consecutive ingests must coalesce into 1 revision");
 }

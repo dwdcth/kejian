@@ -53,7 +53,15 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
         format_zh_date_badge(app.timeline_anchor_date)
     };
 
-    let blocks_snap = app.snap.timeline_blocks.clone();
+    let mut blocks_snap = app.snap.timeline_blocks.clone();
+    if !app.headless_demo {
+        for b in &mut blocks_snap {
+            if b.kind == BlockKind::Actual && b.running && b.date == today {
+                b.end_min = b.end_min.max(now_min_actual.clamp(b.start_min + 5, 1440));
+            }
+        }
+    }
+    crate::timeline_canvas::assign_day_lanes_all_kinds(&mut blocks_snap);
     let color_prefs_snap = app.snap.timeline_color_prefs.clone();
     let (overview_total_secs, overview_items) =
         aggregate_overview_items_with_prefs(&blocks_snap, &visible_dates, &color_prefs_snap);
@@ -63,7 +71,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let mut open_gap_create = false;
     let ctx = crate::views::short_syntax_ui::local_parse_context();
     let projects_snap = app.snap.projects.clone();
-    let known_tags = crate::views::short_syntax_ui::collect_known_tags_from_snap(&app.snap);
+    let known_tags = app.known_tags();
     let focus_tl_inp = std::mem::take(&mut app.timeline_timer_focus_req);
     let mut open_colors_modal: Option<(TimelineColorTab, Option<String>)> = None;
     let mut clear_tag_color: Option<String> = None;
@@ -334,6 +342,16 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                 now_min_actual,
                                 allow_kb,
                             );
+                            let rev_after = app.timeline_canvas.paint_revision(
+                                &blocks_snap,
+                                &visible_dates,
+                                now_min_actual,
+                                app.settings.dark_mode,
+                                app.settings.accent_seed,
+                            );
+                            if rev_after != rev {
+                                ui.request_repaint();
+                            }
                             render_canvas_context_menu(
                                 ui,
                                 &resp,
@@ -674,6 +692,16 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         now_min_actual,
                         allow_kb,
                     );
+                    let rev_after = app.timeline_canvas.paint_revision(
+                        &blocks_snap,
+                        &visible_dates,
+                        now_min_actual,
+                        app.settings.dark_mode,
+                        app.settings.accent_seed,
+                    );
+                    if rev_after != rev {
+                        ui.request_repaint();
+                    }
                     render_canvas_context_menu(
                         ui,
                         &resp,
@@ -786,7 +814,16 @@ pub fn render_workbench_pane(app: &mut KejianApp, ui: &mut Ui<'_>, layout: Adapt
     } else {
         vec![app.timeline_anchor_date]
     };
-    let blocks_snap = app.snap.timeline_blocks.clone();
+    let mut blocks_snap = app.snap.timeline_blocks.clone();
+    if !app.headless_demo {
+        for b in &mut blocks_snap {
+            if b.kind == BlockKind::Actual && b.running && b.date == today {
+                b.end_min = b.end_min.max(now_min_actual.clamp(b.start_min + 5, 1440));
+            }
+        }
+    }
+    crate::timeline_canvas::assign_day_lanes_all_kinds(&mut blocks_snap);
+    let mut wb_rev_before = 0u64;
 
     let mut shift_delta = 0i64;
     let mut jump_today = false;
@@ -943,6 +980,7 @@ pub fn render_workbench_pane(app: &mut KejianApp, ui: &mut Ui<'_>, layout: Adapt
             app.settings.dark_mode,
             app.settings.accent_seed,
         );
+        wb_rev_before = rev;
         let resp = ui
             .custom_area(TIMELINE_CANVAS_TAG, Sizing::FILL, Sizing::FILL)
             .focusable()
@@ -1005,6 +1043,7 @@ pub fn render_workbench_pane(app: &mut KejianApp, ui: &mut Ui<'_>, layout: Adapt
         ui.container(Style::column().w_fill().p(10).gap(6).bg(t.muted.alpha(0.55)))
             .children(|ui| {
                 if let Some(ref rt) = running_first {
+                    let elapsed = app.running_elapsed_secs(rt);
                     ui.row()
                         .w_fill()
                         .gap(6)
@@ -1012,8 +1051,12 @@ pub fn render_workbench_pane(app: &mut KejianApp, ui: &mut Ui<'_>, layout: Adapt
                         .justify_between()
                         .children(|ui| {
                             ui.badge("计时中").danger();
-                            ui.text(&rt.title).text_sm().font_semibold().w(Sizing::FILL).truncate();
-                            ui.text(fmt_hms(rt.elapsed_secs)).text_sm().font_bold().mono();
+                            ui.text(&rt.title)
+                                .text_sm()
+                                .font_semibold()
+                                .w(Sizing::FILL)
+                                .truncate();
+                            ui.text(fmt_hms(elapsed)).text_sm().font_bold().mono();
                         });
                     ui.row().w_fill().gap(6).children(|ui| {
                         if ui
@@ -1075,7 +1118,10 @@ pub fn render_workbench_pane(app: &mut KejianApp, ui: &mut Ui<'_>, layout: Adapt
                 } else {
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
                         ui.icon(IconName::Check).size(14).text_color(success);
-                        ui.text("当前待办已清空，享受专注或休息吧").text_sm().muted();
+                        ui.text("当前待办已清空，享受专注或休息吧")
+                            .text_sm()
+                            .muted()
+                            .truncate();
                     });
                 }
                 if running_first.is_none()
@@ -1107,6 +1153,16 @@ pub fn render_workbench_pane(app: &mut KejianApp, ui: &mut Ui<'_>, layout: Adapt
     });
 
     app.timeline_canvas.drop_preview = hover_preview;
+    let wb_rev_after = app.timeline_canvas.paint_revision(
+        &blocks_snap,
+        &visible_dates,
+        now_min_actual,
+        app.settings.dark_mode,
+        app.settings.accent_seed,
+    );
+    if wb_rev_after != wb_rev_before {
+        ui.request_repaint();
+    }
     app.context_menu_open_this_frame |= ctx_menu_active;
     let _ = (accent, warning);
 
@@ -1257,6 +1313,8 @@ fn dispatch_canvas_and_ctx_actions(
             TimelineCtxAction::EditTagColor(tg) => {
                 app.open_timeline_colors_modal(TimelineColorTab::Tags, Some(tg));
             }
+            TimelineCtxAction::PromoteToTask(id) => app.promote_time_entry_to_task(id),
+            TimelineCtxAction::UnscheduleTask(tid) => app.unschedule_task(tid),
             TimelineCtxAction::JumpTask(tid) => app.jump_to_task(tid),
             TimelineCtxAction::CreateGap { date, min } => {
                 let now_opt = (date == today).then_some(now_min_actual);
@@ -1314,6 +1372,13 @@ fn render_canvas_context_menu(
                                 *ctx_menu_action =
                                     Some(TimelineCtxAction::EditTagColor(first_tag.clone()));
                             }
+                            if let Some(tid) = blk.task_id {
+                                if ui.menu_item("跳转到关联待办").clicked() {
+                                    *ctx_menu_action = Some(TimelineCtxAction::JumpTask(tid));
+                                }
+                            } else if ui.menu_item("添加到待办清单").clicked() {
+                                *ctx_menu_action = Some(TimelineCtxAction::PromoteToTask(bid));
+                            }
                             ui.menu_separator();
                             if ui.menu_item("以此继续计时 ▶").clicked() {
                                 *ctx_menu_action = Some(TimelineCtxAction::Resume(bid));
@@ -1350,6 +1415,11 @@ fn render_canvas_context_menu(
                             }
                             if ui.menu_item("按此计划开始计时 ▶").clicked() {
                                 *ctx_menu_action = Some(TimelineCtxAction::Resume(bid));
+                            }
+                            if let Some(tid) = blk.task_id
+                                && ui.menu_item("取消排入时间轴").clicked()
+                            {
+                                *ctx_menu_action = Some(TimelineCtxAction::UnscheduleTask(tid));
                             }
                         }
                         BlockKind::Fixed => {
@@ -1400,6 +1470,8 @@ enum TimelineCtxAction {
     Delete(kejian_core::Id),
     ClearEntryColor(kejian_core::Id),
     EditTagColor(String),
+    PromoteToTask(kejian_core::Id),
+    UnscheduleTask(kejian_core::Id),
     JumpTask(kejian_core::Id),
     CreateGap { date: chrono::NaiveDate, min: i32 },
     StartBackdated { date: chrono::NaiveDate, min: i32 },
@@ -1516,7 +1588,7 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
                                     ui.text(format!(
                                         "{} · {}",
                                         timer.project,
-                                        fmt_hms(timer.elapsed_secs)
+                                        fmt_hms(app.running_elapsed_secs(timer))
                                     ))
                                     .text_sm()
                                     .muted()

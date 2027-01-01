@@ -2023,6 +2023,98 @@ impl RichEditorSession {
         true
     }
 
+    /// 无损替换当前文档树中的图片 URL（覆盖独立图、行内图、子块与表格单元格，并同步修正光标偏移）。
+    pub fn replace_image_url(&mut self, from_url: &str, to_url: &str) -> bool {
+        if from_url.is_empty() || from_url == to_url {
+            return false;
+        }
+        fn shift_pos(pos: &mut Pos, block_id: BlockId, us: usize, ue: usize, new_end: usize) {
+            if pos.block != block_id {
+                return;
+            }
+            if pos.offset >= ue {
+                let old_len = ue - us;
+                let new_len = new_end - us;
+                pos.offset = pos.offset + new_len - old_len;
+            } else if pos.offset > us {
+                pos.offset = new_end;
+            }
+        }
+        fn walk_blocks(
+            blocks: &mut [Block],
+            from_url: &str,
+            to_url: &str,
+            sel: &mut Selection,
+        ) -> bool {
+            let mut changed = false;
+            for blk in blocks {
+                match &mut blk.kind {
+                    BlockKind::Image { src, .. } => {
+                        if src == from_url {
+                            *src = to_url.to_string();
+                            changed = true;
+                        }
+                    }
+                    BlockKind::Code { .. } => {}
+                    BlockKind::Table(table) => {
+                        for row in &mut table.rows {
+                            for cell in row {
+                                if walk_blocks(&mut cell.blocks, from_url, to_url, sel) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if blk.text.text.contains("![") {
+                            let mut reps: Vec<(usize, usize, Marks)> = Vec::new();
+                            for (range, marks) in blk.text.spans() {
+                                if marks.code {
+                                    continue;
+                                }
+                                let slice = &blk.text.text[range.clone()];
+                                if !slice.contains("![") {
+                                    continue;
+                                }
+                                for img in crate::image_store::find_inline_markdown_images(slice) {
+                                    if img.url == from_url {
+                                        reps.push((
+                                            range.start + img.url_start,
+                                            range.start + img.url_end,
+                                            marks.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+                            if !reps.is_empty() {
+                                for (us, ue, marks) in reps.into_iter().rev() {
+                                    let mut ins = RichText::default();
+                                    ins.push(to_url, marks);
+                                    blk.text.replace(us..ue, &ins);
+                                    let new_end = us + to_url.len();
+                                    shift_pos(&mut sel.anchor, blk.id, us, ue, new_end);
+                                    shift_pos(&mut sel.head, blk.id, us, ue, new_end);
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if walk_blocks(&mut blk.children, from_url, to_url, sel) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+
+        let sel = &mut self.core.sel;
+        let changed = walk_blocks(&mut self.core.doc.blocks, from_url, to_url, sel);
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
     pub fn insert_time_directive(&mut self, span: &str, desc: &str) {
         let span = span.trim();
         let span = if span.is_empty() { "@30m" } else { span };

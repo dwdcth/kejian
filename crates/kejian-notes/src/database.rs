@@ -80,10 +80,39 @@ fn rehydrate_ids(base: &mut Base) {
     base.ids = id_gen;
 }
 
-/// 将 `Base` 序列化为可无损写入 DocxXML 的 `<kejian-db>...</kejian-db>` 元素。
+fn canonicalize_json(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(String, serde_json::Value)> =
+                std::mem::take(map).into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (k, mut v) in entries {
+                canonicalize_json(&mut v);
+                if k == "hidden"
+                    && let serde_json::Value::Array(arr) = &mut v
+                {
+                    arr.sort_by_key(|x| x.as_u64().unwrap_or(u64::MAX));
+                }
+                map.insert(k, v);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                canonicalize_json(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 将 `Base` 序列化为可无损写入 DocxXML 的 `<kejian-db>...</kejian-db>` 元素（键序确定性，保障幂等比较与同步 diff 稳定）。
 /// 序列化失败时显式返回错误，禁止回退 `{}` 导致整表丢失。
 pub fn serialize_inline_db(base: &Base) -> kejian_core::KejianResult<String> {
-    let json = serde_json::to_string(base).map_err(|e| {
+    let mut val = serde_json::to_value(base).map_err(|e| {
+        kejian_core::KejianError::Internal(format!("serialize inline db failed: {e}"))
+    })?;
+    canonicalize_json(&mut val);
+    let json = serde_json::to_string(&val).map_err(|e| {
         kejian_core::KejianError::Internal(format!("serialize inline db failed: {e}"))
     })?;
     Ok(format!(

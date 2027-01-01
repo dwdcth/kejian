@@ -28,7 +28,18 @@ const RAIL_W: f32 = 34.0;
 const NECK_W: f32 = 22.0;
 const CARD_MIN_H: f32 = 34.0;
 const CARD_GAP: f32 = 5.0;
+const CARD_COL_GAP: f32 = 6.0;
+const CARD_MIN_COL_W: f32 = 116.0;
 const RIGHT_PAD: f32 = 10.0;
+
+#[inline]
+fn kind_sort_rank(kind: BlockKind) -> u8 {
+    match kind {
+        BlockKind::Actual => 0,
+        BlockKind::Planned => 1,
+        BlockKind::Fixed => 2,
+    }
+}
 const BOTTOM_PAD: f32 = 12.0;
 const TOP_PAD_DAY: f32 = 14.0;
 const TOP_PAD_WEEK: f32 = 34.0;
@@ -143,6 +154,8 @@ struct RenderedBlockHit {
     rail_rect: Rect,
     /// 右侧展开的圆角记录卡片矩形（日视图）或与 `rail_rect` 相同（周视图）。
     card_rect: Rect,
+    /// 日视图重叠分栏列号（0 = 最左列，绘制斜角连接颈）。
+    card_col: usize,
     title: String,
     color: u32,
     stripe_colors: Vec<u32>,
@@ -152,15 +165,14 @@ struct RenderedBlockHit {
 
 #[derive(Debug, Clone, Default)]
 struct TimelineRenderSnapshot {
-    #[cfg(any(test, debug_assertions))]
     w: f32,
-    #[cfg(any(test, debug_assertions))]
     h: f32,
     is_week: bool,
     visible_dates: Vec<NaiveDate>,
     today: Option<NaiveDate>,
     now_min: i32,
     blocks: Vec<RenderedBlockHit>,
+    source_blocks: Vec<TimelineBlock>,
     drag_ghost: Option<DragGhost>,
 }
 
@@ -396,6 +408,11 @@ impl TimelineCanvasState {
         let mut h = DefaultHasher::new();
         self.view_start_min.to_bits().hash(&mut h);
         self.view_span_min.to_bits().hash(&mut h);
+        (
+            self.last_rect_size.0.round() as i32,
+            self.last_rect_size.1.round() as i32,
+        )
+            .hash(&mut h);
         self.selected_block_id.hash(&mut h);
         self.active_tag_filter.hash(&mut h);
         self.hovered_block_id.hash(&mut h);
@@ -413,6 +430,7 @@ impl TimelineCanvasState {
                 continue;
             }
             b.id.hash(&mut h);
+            (b.kind as u8).hash(&mut h);
             b.title.hash(&mut h);
             b.date.hash(&mut h);
             b.start_min.hash(&mut h);
@@ -552,7 +570,7 @@ impl TimelineCanvasState {
             if !in_rail && !in_card {
                 continue;
             }
-            if hit.kind == BlockKind::Actual {
+            if matches!(hit.kind, BlockKind::Actual | BlockKind::Planned) {
                 let target_r = if in_rail { hit.rail_rect } else { hit.card_rect };
                 let edge_h = EDGE_HIT_PX.min(target_r.h * 0.35);
                 if py - target_r.y <= edge_h {
@@ -567,15 +585,13 @@ impl TimelineCanvasState {
         None
     }
 
-    fn rebuild_layout(
-        &mut self,
+    fn compute_layout_hits(
+        &self,
         w: f32,
         h: f32,
         blocks: &[TimelineBlock],
         visible_dates: &[NaiveDate],
-        today: NaiveDate,
-        now_min: i32,
-    ) {
+    ) -> Vec<RenderedBlockHit> {
         let is_week = visible_dates.len() > 1;
         let plot = self.plot_rect(w, h, is_week);
         let filter_lower = self.active_tag_filter.as_deref().map(str::to_lowercase);
@@ -583,15 +599,17 @@ impl TimelineCanvasState {
 
         let mut hits = Vec::new();
         if !is_week {
-            // ── 日视图：TimeTagger 竖直时间轨 + 斜角连接颈 + 防重叠圆角卡片 ──
+            // ── 日视图：TimeTagger 竖直时间轨 + 重叠分栏卡片（避免长块把重叠短块推至底端）──
             let Some(&day_date) = visible_dates.first() else {
-                self.render_snap = TimelineRenderSnapshot::default();
-                return;
+                return Vec::new();
             };
             let rail_x = plot.x;
             let (rail_w, neck_w) = day_rail_metrics(w);
             let card_x = rail_x + rail_w + neck_w;
-            let card_w = (w - card_x - RIGHT_PAD).max(120.0);
+            let card_area_w = (w - card_x - RIGHT_PAD).max(120.0);
+            let max_cols = ((card_area_w + CARD_COL_GAP) / CARD_MIN_COL_W)
+                .floor()
+                .clamp(1.0, 3.0) as usize;
 
             let mut day_blocks: Vec<&TimelineBlock> = blocks
                 .iter()
@@ -601,56 +619,113 @@ impl TimelineCanvasState {
                         && (b.start_min as f32) <= view_end + 5.0
                 })
                 .collect();
-            day_blocks.sort_by_key(|b| (b.start_min, b.end_min, b.lane));
+            day_blocks.sort_by_key(|b| {
+                (
+                    b.start_min,
+                    b.end_min,
+                    b.lane,
+                    kind_sort_rank(b.kind),
+                    b.id,
+                )
+            });
 
-            // 初始卡片纵坐标居中对齐轨道色条
-            let mut card_ys: Vec<(f32, f32)> = day_blocks
+            // 预计算每张卡片的可视裁剪纵坐标、水平分栏区间
+            struct CardBox {
+                cx: f32,
+                cw: f32,
+                cy: f32,
+                ch: f32,
+                card_col: usize,
+                y0: f32,
+                y1: f32,
+            }
+            let mut boxes: Vec<CardBox> = day_blocks
                 .iter()
                 .map(|b| {
-                    let y0 = self.min_to_y(b.start_min as f32, plot);
-                    let y1 = self.min_to_y(b.end_min as f32, plot);
-                    let ch = (y1 - y0).max(CARD_MIN_H);
+                    let (col_cnt, card_col) = if b.lane_count > 1 && max_cols > 1 {
+                        let cc = b.lane_count.min(max_cols);
+                        (cc, b.lane % cc)
+                    } else {
+                        (1, 0)
+                    };
+                    let y0 = self
+                        .min_to_y(b.start_min as f32, plot)
+                        .clamp(plot.y, plot.y + plot.h);
+                    let y1 = self
+                        .min_to_y(b.end_min as f32, plot)
+                        .clamp(y0, plot.y + plot.h);
+                    let min_h = if col_cnt > 1 { 42.0 } else { CARD_MIN_H };
+                    let ch = (y1 - y0).max(min_h).min(plot.h);
                     let cy = ((y0 + y1) * 0.5 - ch * 0.5)
                         .clamp(plot.y, (plot.y + plot.h - ch).max(plot.y));
-                    (cy, ch)
+                    let cw = if col_cnt > 1 {
+                        ((card_area_w - CARD_COL_GAP * (col_cnt - 1) as f32) / col_cnt as f32)
+                            .max(60.0)
+                    } else {
+                        card_area_w
+                    };
+                    let cx = card_x + card_col as f32 * (cw + CARD_COL_GAP);
+                    CardBox {
+                        cx,
+                        cw,
+                        cy,
+                        ch,
+                        card_col,
+                        y0,
+                        y1,
+                    }
                 })
                 .collect();
 
-            // 正向推开重叠卡片
-            for i in 1..card_ys.len() {
-                let prev_bottom = card_ys[i - 1].0 + card_ys[i - 1].1 + CARD_GAP;
-                if card_ys[i].0 < prev_bottom {
-                    card_ys[i].0 = prev_bottom;
+            // 按水平实际重叠关系推开卡片（并行分栏卡片互不推移）
+            for i in 1..boxes.len() {
+                let mut target_y = boxes[i].cy;
+                let xi0 = boxes[i].cx;
+                let xi1 = boxes[i].cx + boxes[i].cw;
+                for j in 0..i {
+                    let xj0 = boxes[j].cx;
+                    let xj1 = boxes[j].cx + boxes[j].cw;
+                    if xi0 < xj1 - 0.5 && xj0 < xi1 - 0.5 {
+                        let prev_bottom = boxes[j].cy + boxes[j].ch + CARD_GAP;
+                        if target_y < prev_bottom {
+                            target_y = prev_bottom;
+                        }
+                    }
                 }
+                boxes[i].cy = target_y;
             }
-            // 若末尾溢出底边，反向适度回收
-            if let Some(last) = card_ys.last() {
-                let max_bottom = plot.y + plot.h;
-                let overflow = (last.0 + last.1) - max_bottom;
-                if overflow > 0.0 {
-                    let n = card_ys.len();
-                    card_ys[n - 1].0 = (card_ys[n - 1].0 - overflow).max(plot.y);
-                    for i in (0..n.saturating_sub(1)).rev() {
-                        let max_y = card_ys[i + 1].0 - CARD_GAP - card_ys[i].1;
-                        if card_ys[i].0 > max_y {
-                            card_ys[i].0 = max_y.max(plot.y);
+            // 若底边溢出，仅按水平重叠关系反向适度回收
+            let max_bottom = plot.y + plot.h;
+            for i in (0..boxes.len()).rev() {
+                let limit_bottom = (max_bottom - boxes[i].ch).max(plot.y);
+                if boxes[i].cy > limit_bottom {
+                    boxes[i].cy = limit_bottom;
+                }
+                let xi0 = boxes[i].cx;
+                let xi1 = boxes[i].cx + boxes[i].cw;
+                let max_prev_bottom = boxes[i].cy - CARD_GAP;
+                for j in (0..i).rev() {
+                    let xj0 = boxes[j].cx;
+                    let xj1 = boxes[j].cx + boxes[j].cw;
+                    if xi0 < xj1 - 0.5 && xj0 < xi1 - 0.5 {
+                        let max_y = (max_prev_bottom - boxes[j].ch).max(plot.y);
+                        if boxes[j].cy > max_y {
+                            boxes[j].cy = max_y;
                         }
                     }
                 }
             }
 
-            for (b, (cy, ch)) in day_blocks.into_iter().zip(card_ys) {
-                let y0 = self.min_to_y(b.start_min as f32, plot).clamp(plot.y, plot.y + plot.h);
-                let y1 = self
-                    .min_to_y(b.end_min as f32, plot)
-                    .clamp(y0 + 6.0, (plot.y + plot.h).max(y0 + 6.0));
+            for (b, bx) in day_blocks.into_iter().zip(boxes) {
+                let y0 = bx.y0;
+                let y1 = bx.y1.max(y0 + 6.0).min((plot.y + plot.h).max(y0 + 6.0));
                 let lane_cnt = b.lane_count.max(1) as f32;
                 let inner_rail_w = (rail_w - 6.0).max(8.0);
                 let lw = inner_rail_w / lane_cnt;
                 let rx = rail_x + 3.0 + b.lane as f32 * lw;
                 let rw = (lw - if lane_cnt > 1.5 { 1.5 } else { 0.0 }).max(5.0);
                 let rail_rect = Rect::new(rx, y0, rw, (y1 - y0).max(8.0));
-                let card_rect = Rect::new(card_x, cy, card_w, ch);
+                let card_rect = Rect::new(bx.cx, bx.cy, bx.cw, bx.ch);
                 let dimmed = !Self::matches_tag_filter(b, filter_lower.as_deref());
                 let stripe_colors = resolve_block_stripes(
                     &self.color_prefs,
@@ -670,6 +745,7 @@ impl TimelineCanvasState {
                     running: b.running,
                     rail_rect,
                     card_rect,
+                    card_col: bx.card_col,
                     title: b.title.clone(),
                     color: b.color,
                     stripe_colors,
@@ -717,6 +793,7 @@ impl TimelineCanvasState {
                     running: b.running,
                     rail_rect: rect,
                     card_rect: rect,
+                    card_col: 0,
                     title: b.title.clone(),
                     color: b.color,
                     stripe_colors,
@@ -726,12 +803,38 @@ impl TimelineCanvasState {
             }
         }
 
-        // 先画固定/计划，再画实际块（保证实际工时优先命中）
-        hits.sort_by_key(|hb| match hb.kind {
-            BlockKind::Fixed => 0u8,
-            BlockKind::Planned => 1u8,
-            BlockKind::Actual => 2u8,
+        // 先画固定/计划，再画实际块（确定性排序保证实际工时与稳定 ID 优先命中）
+        hits.sort_by_key(|hb| {
+            (
+                match hb.kind {
+                    BlockKind::Fixed => 0u8,
+                    BlockKind::Planned => 1u8,
+                    BlockKind::Actual => 2u8,
+                },
+                hb.start_min,
+                hb.end_min,
+                hb.id,
+            )
         });
+        hits
+    }
+
+    fn rebuild_layout(
+        &mut self,
+        w: f32,
+        h: f32,
+        blocks: &[TimelineBlock],
+        visible_dates: &[NaiveDate],
+        today: NaiveDate,
+        now_min: i32,
+    ) {
+        let is_week = visible_dates.len() > 1;
+        let hits = self.compute_layout_hits(w, h, blocks, visible_dates);
+        let source_blocks: Vec<TimelineBlock> = blocks
+            .iter()
+            .filter(|b| visible_dates.contains(&b.date))
+            .cloned()
+            .collect();
 
         let drag_ghost = self.drag.as_ref().and_then(|d| match d {
             TimelineDrag::Create {
@@ -805,15 +908,14 @@ impl TimelineCanvasState {
 
         self.last_rect_size = (w, h);
         self.render_snap = TimelineRenderSnapshot {
-            #[cfg(any(test, debug_assertions))]
             w,
-            #[cfg(any(test, debug_assertions))]
             h,
             is_week,
             visible_dates: visible_dates.to_vec(),
             today: visible_dates.contains(&today).then_some(today),
             now_min,
             blocks: hits,
+            source_blocks,
             drag_ghost,
         };
     }
@@ -880,7 +982,8 @@ impl TimelineCanvasState {
                 if let Some(ed) = edge {
                     self.hovered_edge = Some((hit.id, ed));
                     ui.set_cursor(CursorIcon::ResizeVertical);
-                } else if hit.kind == BlockKind::Actual && !hit.running {
+                } else if matches!(hit.kind, BlockKind::Actual | BlockKind::Planned) && !hit.running
+                {
                     ui.set_cursor(CursorIcon::Grab);
                 } else {
                     ui.set_cursor(CursorIcon::Pointer);
@@ -952,7 +1055,7 @@ impl TimelineCanvasState {
                 if let Some((px, py)) = local_ptr {
                     if let Some((hit, edge)) = self.hit_test_block(px, py) {
                         self.selected_block_id = Some(hit.id);
-                        if hit.kind == BlockKind::Actual {
+                        if matches!(hit.kind, BlockKind::Actual | BlockKind::Planned) {
                             if let Some(ed) = edge {
                                 self.drag = Some(TimelineDrag::Resize {
                                     block_id: hit.id,
@@ -968,13 +1071,22 @@ impl TimelineCanvasState {
                                     color: hit.color,
                                 });
                             } else if !hit.running {
-                                let grab_min = self.y_to_min(py, plot) - hit.start_min as f32;
+                                let dur = (hit.end_min - hit.start_min).max(MIN_BLOCK_MIN);
+                                let grab_y = if hit.card_rect.contains(px, py)
+                                    && !hit.rail_rect.contains(px, py)
+                                {
+                                    py - (hit.card_rect.y - hit.rail_rect.y)
+                                } else {
+                                    py
+                                };
+                                let grab_min = (self.y_to_min(grab_y, plot) - hit.start_min as f32)
+                                    .clamp(0.0, dur as f32);
                                 self.drag = Some(TimelineDrag::Move {
                                     block_id: hit.id,
                                     orig_date: hit.date,
                                     orig_start: hit.start_min,
                                     orig_end: hit.end_min,
-                                    duration_min: (hit.end_min - hit.start_min).max(MIN_BLOCK_MIN),
+                                    duration_min: dur,
                                     grab_offset_min: grab_min,
                                     start_ptr: (px, py),
                                     active: false,
@@ -1237,10 +1349,22 @@ impl TimelineCanvasState {
 
         frame.rect(rect, theme.surface);
 
+        // 若当帧容器尺寸变化（如底卡切换/窗体缩放），立即按精确 rect 重算卡片位置，杜绝刻度与卡片错拍
+        let size_mismatch = (w - snap.w).abs() > 0.5 || (h - snap.h).abs() > 0.5;
+        let fresh_hits = (size_mismatch && !snap.visible_dates.is_empty()).then(|| {
+            self.compute_layout_hits(
+                w.max(120.0),
+                h.max(120.0),
+                &snap.source_blocks,
+                &snap.visible_dates,
+            )
+        });
+        let hits = fresh_hits.as_deref().unwrap_or(&snap.blocks);
+
         if !snap.is_week {
-            self.paint_day_view(frame, rect, plot, plot_abs, theme, dark);
+            self.paint_day_view(frame, rect, plot, plot_abs, hits, theme, dark);
         } else {
-            self.paint_week_view(frame, rect, plot, plot_abs, theme, dark);
+            self.paint_week_view(frame, rect, plot, plot_abs, hits, theme, dark);
         }
 
         // 左侧悬停时刻胶囊（坐标轴 gutter 上，不遮挡内容）
@@ -1268,12 +1392,14 @@ impl TimelineCanvasState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_day_view(
         &self,
         frame: &mut Frame<'_>,
         rect: Rect,
         plot: Rect,
         plot_abs: Rect,
+        hits: &[RenderedBlockHit],
         theme: &Theme,
         dark: bool,
     ) {
@@ -1355,7 +1481,7 @@ impl TimelineCanvasState {
 
         // 3. 绘制记录：轨道色条 + 斜角连接颈 + 圆角卡片
         frame.within(plot_abs, |frame| {
-            for hb in &snap.blocks {
+            for hb in hits {
                 let rr = Rect::new(
                     ox + hb.rail_rect.x,
                     oy + hb.rail_rect.y,
@@ -1428,33 +1554,35 @@ impl TimelineCanvasState {
                 };
                 let stroke_w = if is_sel { 1.75 } else { 1.0 };
 
-                // (c) 斜角连接颈多边形（beveled connector，还原 TimeTagger 视觉精髓）
-                let neck_pts = [
-                    (rail_right - 0.5, rr.y + 1.0),
-                    (card_x + 1.5, cr.y + 3.0),
-                    (card_x + 1.5, cr.y + cr.h - 3.0),
-                    (rail_right - 0.5, rr.y + rr.h - 1.0),
-                ];
-                let neck_fill = if is_sel {
-                    base.alpha((if dark { 0.18 } else { 0.09 }) * amul)
-                } else {
-                    theme.muted.alpha((if dark { 0.42 } else { 0.5 }) * amul)
-                };
-                frame.polygon(&neck_pts, neck_fill, plot_abs);
-                frame.stroke(
-                    &[
-                        Stroke::Line(rail_right, rr.y + 1.0, card_x + 1.0, cr.y + 3.0),
-                        Stroke::Line(
-                            rail_right,
-                            rr.y + rr.h - 1.0,
-                            card_x + 1.0,
-                            cr.y + cr.h - 3.0,
-                        ),
-                    ],
-                    stroke_w,
-                    card_border.alpha(0.75),
-                    plot_abs,
-                );
+                // (c) 斜角连接颈多边形（仅最左列绘制，避免右列连接颈横穿左列卡片）
+                if hb.card_col == 0 {
+                    let neck_pts = [
+                        (rail_right - 0.5, rr.y + 1.0),
+                        (card_x + 1.5, cr.y + 3.0),
+                        (card_x + 1.5, cr.y + cr.h - 3.0),
+                        (rail_right - 0.5, rr.y + rr.h - 1.0),
+                    ];
+                    let neck_fill = if is_sel {
+                        base.alpha((if dark { 0.18 } else { 0.09 }) * amul)
+                    } else {
+                        theme.muted.alpha((if dark { 0.42 } else { 0.5 }) * amul)
+                    };
+                    frame.polygon(&neck_pts, neck_fill, plot_abs);
+                    frame.stroke(
+                        &[
+                            Stroke::Line(rail_right, rr.y + 1.0, card_x + 1.0, cr.y + 3.0),
+                            Stroke::Line(
+                                rail_right,
+                                rr.y + rr.h - 1.0,
+                                card_x + 1.0,
+                                cr.y + cr.h - 3.0,
+                            ),
+                        ],
+                        stroke_w,
+                        card_border.alpha(0.75),
+                        plot_abs,
+                    );
+                }
 
                 // (d) 圆角记录卡片主体
                 frame.rounded(cr, 7.0, card_bg);
@@ -1493,8 +1621,11 @@ impl TimelineCanvasState {
                 }
 
                 // 悬停或选中时显示上下拖拽边缘提示
-                if hb.kind == BlockKind::Actual && (is_hov || is_sel) && cr.h >= 28.0 {
-                    let bar_w = 34.0;
+                if matches!(hb.kind, BlockKind::Actual | BlockKind::Planned)
+                    && (is_hov || is_sel)
+                    && cr.h >= 28.0
+                {
+                    let bar_w = 34.0f32.min((cr.w - 16.0).max(14.0));
                     let bx = cr.x + (cr.w - bar_w) * 0.5;
                     let top_hot = self.hovered_edge == Some((hb.id, ResizeEdge::Start));
                     frame.rounded(
@@ -1512,114 +1643,173 @@ impl TimelineCanvasState {
                     }
                 }
 
-                // (e) 卡片内容：左列时长 + 中列描述（内联 #tag 彩色高亮）+ 右列起止时刻
-                let cy_mid = cr.y + cr.h * 0.5;
+                // (e) 卡片内容：窄分栏自动切换紧凑双行（标题 + 时长/区间），宽栏沿用单行布局
                 let dur_min = (hb.end_min - hb.start_min).max(0);
                 let dur_lbl = if hb.running {
                     "计时中".to_string()
                 } else {
                     format_duration_hm(dur_min)
                 };
-                let dur_font = Font::mono(11.0).bold();
-                let dm = frame.metrics(dur_font);
-                let dur_x = cr.x + 14.0;
                 let dur_col = if hb.running {
                     theme.danger.alpha(amul)
                 } else {
                     theme.muted_foreground.alpha(amul)
                 };
-                frame.within(cr, |frame| {
-                    frame.text_line(
-                        dur_font,
-                        (dur_x, cy_mid - (dm.ascent + dm.descent) * 0.5 + dm.ascent),
-                        &dur_lbl,
-                        TextDirection::Ltr,
-                        dur_col,
-                        cr,
-                    );
+                let desc_text = if hb.kind == BlockKind::Planned {
+                    format!("{}{}", if hb.pinned { "[锁] " } else { "" }, hb.title)
+                } else {
+                    hb.title.clone()
+                };
+                let default_tag_color = if dark {
+                    Color::hex(0xFBBF24)
+                } else {
+                    Color::hex(0xB45309)
+                }
+                .alpha(amul);
 
-                    // 右侧时间区间（宽度足够时展示）
-                    let mut text_right_limit = cr.x + cr.w - 12.0;
-                    if cr.w > 340.0 {
-                        let span_lbl = if hb.kind == BlockKind::Planned {
-                            format!(
-                                "{}–{} 计划",
-                                format_hhmm(hb.start_min),
-                                format_hhmm(hb.end_min)
-                            )
-                        } else if hb.running {
-                            format!("{}–现在", format_hhmm(hb.start_min))
+                frame.within(cr, |frame| {
+                    if cr.w < 210.0 && cr.h >= 34.0 {
+                        let pad_x = cr.x + 10.0;
+                        let right_lim = cr.x + cr.w - 6.0;
+                        let tf = Font::ui(11.0);
+                        let tm = frame.metrics(tf);
+                        let top_y = cr.y + 6.0 + tm.ascent;
+                        let title_clip = Rect::new(pad_x, cr.y, (right_lim - pad_x).max(0.0), 22.0);
+                        let mut cur_x = pad_x;
+                        for (seg, is_tag) in split_text_and_tags(&desc_text) {
+                            if cur_x >= right_lim {
+                                break;
+                            }
+                            let col = if is_tag {
+                                self.color_prefs
+                                    .tag_color(seg)
+                                    .map(|rgb| crate::theme::legible_tag_color(rgb, dark).alpha(amul))
+                                    .unwrap_or(default_tag_color)
+                            } else {
+                                theme.foreground.alpha(amul)
+                            };
+                            let seg_font = if is_tag { tf.bold() } else { tf };
+                            frame.text_line(
+                                seg_font,
+                                (cur_x, top_y),
+                                seg,
+                                TextDirection::Ltr,
+                                col,
+                                title_clip,
+                            );
+                            cur_x += frame.measure_line(seg_font, seg, TextDirection::Ltr);
+                        }
+                        let meta_font = Font::mono(9.5).bold();
+                        let mm = frame.metrics(meta_font);
+                        let meta_text = if cr.w >= 145.0 {
+                            if hb.running {
+                                format!("{dur_lbl} · {}–现在", format_hhmm(hb.start_min))
+                            } else if hb.kind == BlockKind::Planned {
+                                format!(
+                                    "{}–{} 计",
+                                    format_hhmm(hb.start_min),
+                                    format_hhmm(hb.end_min)
+                                )
+                            } else {
+                                format!(
+                                    "{dur_lbl} · {}–{}",
+                                    format_hhmm(hb.start_min),
+                                    format_hhmm(hb.end_min)
+                                )
+                            }
                         } else {
-                            format!(
-                                "{}–{}",
-                                format_hhmm(hb.start_min),
-                                format_hhmm(hb.end_min)
-                            )
+                            dur_lbl.clone()
                         };
-                        let sf = Font::mono(10.0);
-                        let sm = frame.metrics(sf);
-                        let sw = frame.measure_line(sf, &span_lbl, TextDirection::Ltr);
-                        let sx = cr.x + cr.w - sw - 12.0;
                         frame.text_line(
-                            sf,
-                            (sx, cy_mid - (sm.ascent + sm.descent) * 0.5 + sm.ascent),
-                            &span_lbl,
+                            meta_font,
+                            (pad_x, cr.y + cr.h - 6.0 - mm.descent),
+                            &meta_text,
                             TextDirection::Ltr,
-                            theme.muted_foreground.alpha(0.85 * amul),
+                            dur_col,
                             cr,
                         );
-                        text_right_limit = sx - 10.0;
-                    }
-
-                    // 描述与内联 #tag 彩色分段绘制
-                    let desc_x = cr.x + 74.0;
-                    let desc_clip = Rect::new(
-                        desc_x,
-                        cr.y,
-                        (text_right_limit - desc_x).max(0.0),
-                        cr.h,
-                    );
-                    let desc_text = if hb.kind == BlockKind::Planned {
-                        format!(
-                            "{}{}",
-                            if hb.pinned { "[锁] " } else { "" },
-                            hb.title
-                        )
                     } else {
-                        hb.title.clone()
-                    };
-                    let tf = Font::ui(12.0);
-                    let tm = frame.metrics(tf);
-                    let ty = cy_mid - (tm.ascent + tm.descent) * 0.5 + tm.ascent;
-                    let default_tag_color = if dark {
-                        Color::hex(0xFBBF24)
-                    } else {
-                        Color::hex(0xB45309)
-                    }
-                    .alpha(amul);
-                    let mut cur_x = desc_x;
-                    for (seg, is_tag) in split_text_and_tags(&desc_text) {
-                        if cur_x >= text_right_limit {
-                            break;
-                        }
-                        let col = if is_tag {
-                            self.color_prefs
-                                .tag_color(seg)
-                                .map(|rgb| crate::theme::legible_tag_color(rgb, dark).alpha(amul))
-                                .unwrap_or(default_tag_color)
-                        } else {
-                            theme.foreground.alpha(amul)
-                        };
-                        let seg_font = if is_tag { tf.bold() } else { tf };
+                        let cy_mid = cr.y + cr.h * 0.5;
+                        let dur_font = Font::mono(11.0).bold();
+                        let dm = frame.metrics(dur_font);
+                        let dur_x = cr.x + 14.0;
                         frame.text_line(
-                            seg_font,
-                            (cur_x, ty),
-                            seg,
+                            dur_font,
+                            (dur_x, cy_mid - (dm.ascent + dm.descent) * 0.5 + dm.ascent),
+                            &dur_lbl,
                             TextDirection::Ltr,
-                            col,
-                            desc_clip,
+                            dur_col,
+                            cr,
                         );
-                        cur_x += frame.measure_line(seg_font, seg, TextDirection::Ltr);
+
+                        // 右侧时间区间（宽度足够时展示）
+                        let mut text_right_limit = cr.x + cr.w - 12.0;
+                        if cr.w > 340.0 {
+                            let span_lbl = if hb.kind == BlockKind::Planned {
+                                format!(
+                                    "{}–{} 计划",
+                                    format_hhmm(hb.start_min),
+                                    format_hhmm(hb.end_min)
+                                )
+                            } else if hb.running {
+                                format!("{}–现在", format_hhmm(hb.start_min))
+                            } else {
+                                format!(
+                                    "{}–{}",
+                                    format_hhmm(hb.start_min),
+                                    format_hhmm(hb.end_min)
+                                )
+                            };
+                            let sf = Font::mono(10.0);
+                            let sm = frame.metrics(sf);
+                            let sw = frame.measure_line(sf, &span_lbl, TextDirection::Ltr);
+                            let sx = cr.x + cr.w - sw - 12.0;
+                            frame.text_line(
+                                sf,
+                                (sx, cy_mid - (sm.ascent + sm.descent) * 0.5 + sm.ascent),
+                                &span_lbl,
+                                TextDirection::Ltr,
+                                theme.muted_foreground.alpha(0.85 * amul),
+                                cr,
+                            );
+                            text_right_limit = sx - 10.0;
+                        }
+
+                        // 描述与内联 #tag 彩色分段绘制
+                        let desc_x = cr.x + 74.0;
+                        let desc_clip = Rect::new(
+                            desc_x,
+                            cr.y,
+                            (text_right_limit - desc_x).max(0.0),
+                            cr.h,
+                        );
+                        let tf = Font::ui(12.0);
+                        let tm = frame.metrics(tf);
+                        let ty = cy_mid - (tm.ascent + tm.descent) * 0.5 + tm.ascent;
+                        let mut cur_x = desc_x;
+                        for (seg, is_tag) in split_text_and_tags(&desc_text) {
+                            if cur_x >= text_right_limit {
+                                break;
+                            }
+                            let col = if is_tag {
+                                self.color_prefs
+                                    .tag_color(seg)
+                                    .map(|rgb| crate::theme::legible_tag_color(rgb, dark).alpha(amul))
+                                    .unwrap_or(default_tag_color)
+                            } else {
+                                theme.foreground.alpha(amul)
+                            };
+                            let seg_font = if is_tag { tf.bold() } else { tf };
+                            frame.text_line(
+                                seg_font,
+                                (cur_x, ty),
+                                seg,
+                                TextDirection::Ltr,
+                                col,
+                                desc_clip,
+                            );
+                            cur_x += frame.measure_line(seg_font, seg, TextDirection::Ltr);
+                        }
                     }
                 });
             }
@@ -1751,12 +1941,14 @@ impl TimelineCanvasState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_week_view(
         &self,
         frame: &mut Frame<'_>,
         rect: Rect,
         plot: Rect,
         plot_abs: Rect,
+        hits: &[RenderedBlockHit],
         theme: &Theme,
         dark: bool,
     ) {
@@ -1857,7 +2049,7 @@ impl TimelineCanvasState {
         }
 
         frame.within(plot_abs, |frame| {
-            for hb in &snap.blocks {
+            for hb in hits {
                 let br = Rect::new(
                     ox + hb.card_rect.x,
                     oy + hb.card_rect.y,
@@ -2205,39 +2397,66 @@ pub fn find_gap_around(
     }
 }
 
-/// 按本地日期重新分配多泳道 `lane` / `lane_count`（用于演示或乐观更新）。
-pub fn reassign_day_lanes(blocks: &mut [TimelineBlock]) {
+/// 按本地日期对全部时间块（Actual / Planned / Fixed）按重叠连通簇独立分配泳道。
+/// 非重叠块始终保持 `lane = 0, lane_count = 1`（全宽显示）；确定性排序杜绝刷新后列序抖动。
+pub fn assign_day_lanes_all_kinds(blocks: &mut [TimelineBlock]) {
     let mut by_date: BTreeMap<NaiveDate, Vec<usize>> = BTreeMap::new();
     for (idx, b) in blocks.iter().enumerate() {
-        if b.kind == BlockKind::Actual {
-            by_date.entry(b.date).or_default().push(idx);
-        }
+        by_date.entry(b.date).or_default().push(idx);
     }
-    for (date, idxs) in by_date {
-        let mut intervals = Vec::with_capacity(idxs.len());
-        for &idx in &idxs {
+    for (_date, mut idxs) in by_date {
+        idxs.sort_by_key(|&idx| {
             let b = &blocks[idx];
-            let s_opt = date.and_hms_opt(
-                (b.start_min.clamp(0, 1439) / 60) as u32,
-                (b.start_min.clamp(0, 1439) % 60) as u32,
-                0,
-            );
-            let e_sec = b.end_min.clamp(1, 1440) * 60;
-            let e_opt = date
-                .and_hms_opt(0, 0, 0)
-                .map(|nd| nd + Duration::seconds(i64::from(e_sec)));
-            if let (Some(s), Some(e)) = (s_opt, e_opt) {
-                intervals.push((b.id, s, e.max(s + Duration::minutes(1))));
+            (b.start_min, b.end_min, kind_sort_rank(b.kind), b.id)
+        });
+        let flush_cluster = |blocks: &mut [TimelineBlock], cluster: &[usize]| {
+            if cluster.is_empty() {
+                return;
             }
+            let mut lane_ends: Vec<i32> = Vec::new();
+            let mut assigned: Vec<(usize, usize)> = Vec::with_capacity(cluster.len());
+            for &idx in cluster {
+                let s = blocks[idx].start_min;
+                let e = blocks[idx].end_min.max(s + 1);
+                let lane = lane_ends
+                    .iter()
+                    .position(|&le| le <= s)
+                    .unwrap_or_else(|| {
+                        lane_ends.push(e);
+                        lane_ends.len() - 1
+                    });
+                if lane_ends[lane] < e {
+                    lane_ends[lane] = e;
+                }
+                assigned.push((idx, lane));
+            }
+            let lane_count = lane_ends.len().max(1);
+            for (idx, lane) in assigned {
+                blocks[idx].lane = lane;
+                blocks[idx].lane_count = lane_count;
+            }
+        };
+
+        let mut cluster: Vec<usize> = Vec::new();
+        let mut cluster_max_end = i32::MIN;
+        for idx in idxs {
+            let s = blocks[idx].start_min;
+            let eff_end = blocks[idx].end_min.max((s + MIN_BLOCK_MIN).min(1440));
+            if !cluster.is_empty() && s >= cluster_max_end {
+                flush_cluster(blocks, &cluster);
+                cluster.clear();
+                cluster_max_end = i32::MIN;
+            }
+            cluster.push(idx);
+            cluster_max_end = cluster_max_end.max(eff_end);
         }
-        let lane_map = kejian_core::timer::assign_lanes(&intervals);
-        let max_lanes = lane_map.values().copied().max().map(|m| m + 1).unwrap_or(1);
-        for &idx in &idxs {
-            let id = blocks[idx].id;
-            blocks[idx].lane = lane_map.get(&id).copied().unwrap_or(0);
-            blocks[idx].lane_count = max_lanes;
-        }
+        flush_cluster(blocks, &cluster);
     }
+}
+
+/// 按本地日期重新分配多泳道 `lane` / `lane_count`（统一覆盖 Actual / Planned / Fixed）。
+pub fn reassign_day_lanes(blocks: &mut [TimelineBlock]) {
+    assign_day_lanes_all_kinds(blocks);
 }
 
 pub fn format_hhmm(min: i32) -> String {

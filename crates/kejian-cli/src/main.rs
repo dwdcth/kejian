@@ -9,7 +9,7 @@
 //! - `sched`：自动排班预览与应用（保护 `schedule_pinned` 锁定块）；
 //! - `db-check`：校验迁移状态、`sqlite_version()` 与核心表行数。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,12 +17,13 @@ use std::sync::Arc;
 use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, Statement,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    Set, Statement,
 };
 use kejian_core::backend::KejianBackend;
 use kejian_core::entities::{
-    fixed_events, member_leaves, members, sync_conflicts, sync_state, task_dependencies, tasks,
-    users,
+    fixed_events, member_leaves, members, organizations, sync_conflicts, sync_state,
+    task_dependencies, tasks, users,
 };
 use kejian_core::storage::Storage;
 use kejian_core::{ConflictStatus, DepType, Id, KejianError, KejianResult, TaskStatus};
@@ -34,12 +35,16 @@ use kejian_sched::{
     ScheduleRequest, ScheduleStore, Scheduler, TaskDep, TaskScheduleChange, WorkCalendar,
 };
 use kejian_server::{serve, ServerState};
+use kejian_sync::applier::CoreEntityApplier;
 use kejian_sync::client::{
-    apply_pulled, build_push_request, HttpRequest, HttpResponse, HttpSyncClient, HttpTransport,
-    SyncClient,
+    apply_pulled_with_applier, build_push_request, HttpRequest, HttpResponse, HttpSyncClient,
+    HttpTransport, SyncClient,
 };
+use kejian_sync::entities::sync_base_snapshots;
 use kejian_sync::SyncEventBus;
 use uuid::Uuid;
+
+const MAX_PULL_PAGES: usize = 100;
 
 #[derive(Parser, Debug)]
 #[command(name = "kejian-cli", version, about = "刻简 (Kejian) 命令行工具（无头 Server / MCP / 同步 / 导入导出 / 排班）")]
@@ -87,7 +92,7 @@ enum Commands {
         org: Id,
         #[arg(long)]
         user: Id,
-        #[arg(long)]
+        #[arg(long, default_value = "siyuan")]
         kind: String,
         #[arg(long)]
         path: PathBuf,
@@ -474,6 +479,146 @@ async fn resolve_stdio_context(
     Ok((resolved_org, resolved_user))
 }
 
+async fn ensure_remote_org_context(
+    db: &DatabaseConnection,
+    device_id: &str,
+    client: &HttpSyncClient<'_>,
+    target_org: Id,
+) -> KejianResult<()> {
+    if organizations::Entity::find_by_id(target_org)
+        .one(db)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let me = client.fetch_me().await?;
+    if !me.organizations.iter().any(|m| m.organization.id == target_org) {
+        return Err(KejianError::Forbidden(
+            "目标组织不在当前访问令牌所属组织列表中".into(),
+        ));
+    }
+    let now = Utc::now().naive_utc();
+    let email_lower = me.user.email.to_lowercase();
+    let colliding = users::Entity::find()
+        .filter(users::Column::Email.eq(&email_lower))
+        .filter(users::Column::IsPlaceholder.eq(false))
+        .all(db)
+        .await?;
+    for old in colliding {
+        if old.id != me.user.id {
+            let mut am: users::ActiveModel = old.into();
+            am = am.reset_all();
+            let old_id = *am.id.as_ref();
+            am.email = Set(format!("local-{}@kejian.local", old_id.simple()));
+            am.updated_at = Set(Some(now));
+            am.update(db).await?;
+        }
+    }
+    if let Some(existing) = users::Entity::find_by_id(me.user.id).one(db).await? {
+        let mut am: users::ActiveModel = existing.into();
+        am = am.reset_all();
+        am.name = Set(me.user.name.clone());
+        am.email = Set(email_lower);
+        am.current_team_id = Set(Some(target_org));
+        am.email_verified_at = Set(Some(now));
+        am.is_placeholder = Set(false);
+        am.updated_at = Set(Some(now));
+        am.update(db).await?;
+    } else {
+        users::ActiveModel {
+            id: Set(me.user.id),
+            name: Set(me.user.name.clone()),
+            email: Set(email_lower),
+            email_verified_at: Set(Some(now)),
+            is_placeholder: Set(false),
+            current_team_id: Set(Some(target_org)),
+            timezone: Set(me.user.timezone.clone().unwrap_or_else(|| "UTC".into())),
+            week_start: Set(me.user.week_start.clone().unwrap_or_else(|| "monday".into())),
+            created_at: Set(Some(now)),
+            updated_at: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(db)
+        .await?;
+    }
+    for ms in &me.organizations {
+        let org = &ms.organization;
+        if let Some(existing_org) = organizations::Entity::find_by_id(org.id).one(db).await? {
+            let mut am: organizations::ActiveModel = existing_org.into();
+            am = am.reset_all();
+            am.name = Set(org.name.clone());
+            if let Some(ref cur) = org.currency {
+                am.currency = Set(cur.clone());
+            }
+            am.deleted_at = Set(None);
+            am.updated_at = Set(Some(now));
+            am.update(db).await?;
+        } else {
+            organizations::ActiveModel {
+                id: Set(org.id),
+                user_id: Set(me.user.id),
+                name: Set(org.name.clone()),
+                personal_team: Set(false),
+                currency: Set(org.currency.clone().unwrap_or_else(|| "CNY".into())),
+                employees_can_see_billable_rates: Set(true),
+                employees_can_manage_tasks: Set(true),
+                prevent_overlapping_time_entries: Set(false),
+                breaks_enabled: Set(false),
+                number_format: Set("1,000.00".into()),
+                currency_format: Set("symbol_first".into()),
+                date_format: Set("YYYY-MM-DD".into()),
+                interval_format: Set("h:mm".into()),
+                time_format: Set("24h".into()),
+                allow_overlapping_entries: Set(true),
+                allow_multiple_running_timers: Set(true),
+                default_daily_capacity_minutes: Set(480),
+                workday_start: Set("09:00".into()),
+                workday_end: Set("18:00".into()),
+                workdays_mask: Set(31),
+                created_at: Set(Some(now)),
+                updated_at: Set(Some(now)),
+                sync_seq: Set(0),
+                sync_version: Set(1),
+                deleted_at: Set(None),
+                last_modified_by: Set(Some(me.user.id)),
+                last_device_id: Set(Some(device_id.to_owned())),
+                ..Default::default()
+            }
+            .insert(db)
+            .await?;
+        }
+        if let Some(existing_m) = members::Entity::find_by_id(ms.id).one(db).await? {
+            let mut am: members::ActiveModel = existing_m.into();
+            am = am.reset_all();
+            am.organization_id = Set(org.id);
+            am.user_id = Set(me.user.id);
+            am.role = Set(ms.role.clone());
+            am.deleted_at = Set(None);
+            am.updated_at = Set(Some(now));
+            am.update(db).await?;
+        } else {
+            members::ActiveModel {
+                id: Set(ms.id),
+                organization_id: Set(org.id),
+                user_id: Set(me.user.id),
+                role: Set(ms.role.clone().or_else(|| Some("employee".into()))),
+                billable_rate: Set(None),
+                created_at: Set(Some(now)),
+                updated_at: Set(Some(now)),
+                sync_seq: Set(0),
+                sync_version: Set(1),
+                deleted_at: Set(None),
+                last_modified_by: Set(Some(me.user.id)),
+                last_device_id: Set(Some(device_id.to_owned())),
+            }
+            .insert(db)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> KejianResult<()> {
     match cli.command {
         Commands::Serve { addr, db } => {
@@ -522,32 +667,74 @@ async fn run(cli: Cli) -> KejianResult<()> {
             let client = HttpSyncClient::new(remote, token, transport.as_ref());
             match action {
                 SyncAction::Push { entity } => {
-                    let req = build_push_request(
-                        backend.db(),
-                        org,
-                        backend.device_id(),
-                        None,
-                        &entity,
-                    )
-                    .await?;
-                    let outcomes = client.push(req).await?;
-                    println!("{}", serde_json::to_string_pretty(&outcomes)?);
+                    let entity_ids = if entity.is_empty() {
+                        sync_base_snapshots::Entity::find()
+                            .filter(sync_base_snapshots::Column::OrganizationId.eq(org))
+                            .all(backend.db())
+                            .await?
+                            .into_iter()
+                            .map(|s| s.entity_id)
+                            .collect()
+                    } else {
+                        entity
+                    };
+                    if entity_ids.is_empty() {
+                        println!("[]");
+                    } else {
+                        let req = build_push_request(
+                            backend.db(),
+                            org,
+                            backend.device_id(),
+                            None,
+                            &entity_ids,
+                        )
+                        .await?;
+                        let outcomes = client.push(req).await?;
+                        println!("{}", serde_json::to_string_pretty(&outcomes)?);
+                    }
                 }
                 SyncAction::Pull { limit } => {
-                    let cursor = sync_state::Entity::find_by_id(org)
+                    ensure_remote_org_context(backend.db(), backend.device_id(), &client, org)
+                        .await?;
+                    let mut cursor = sync_state::Entity::find_by_id(org)
                         .one(backend.db())
                         .await?
                         .map(|s| s.last_pulled_seq)
                         .unwrap_or(0);
-                    let resp = client.pull(org, cursor, limit, None).await?;
-                    let count = resp.changes.len();
-                    apply_pulled(backend.db(), org, &resp, true, backend.device_id()).await?;
+                    let applier = CoreEntityApplier::client();
+                    let empty_conflicts = HashSet::new();
+                    let effective_limit = limit.max(1);
+                    let mut total_pulled = 0usize;
+                    let mut last_has_more = false;
+                    for _ in 0..MAX_PULL_PAGES {
+                        let resp = client.pull(org, cursor, effective_limit, None).await?;
+                        let batch = resp.changes.len();
+                        let next_seq = resp.next_seq;
+                        last_has_more = resp.has_more;
+                        apply_pulled_with_applier(
+                            backend.db(),
+                            org,
+                            &resp,
+                            true,
+                            backend.device_id(),
+                            Some(&applier),
+                            &empty_conflicts,
+                        )
+                        .await?;
+                        total_pulled += batch;
+                        if next_seq > cursor {
+                            cursor = next_seq;
+                        }
+                        if !last_has_more || batch == 0 {
+                            break;
+                        }
+                    }
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
-                            "pulled": count,
-                            "next_seq": resp.next_seq,
-                            "has_more": resp.has_more,
+                            "pulled": total_pulled,
+                            "next_seq": cursor,
+                            "has_more": last_has_more,
                         }))?
                     );
                 }
@@ -590,6 +777,7 @@ async fn run(cli: Cli) -> KejianResult<()> {
                 organization_id: org,
                 actor_user_id: user,
                 dry_run,
+                storage: Some(Storage::default()),
             };
             let summary = run_import_path(backend.db(), parsed_kind, &path, &opts).await?;
             println!("{}", serde_json::to_string_pretty(&summary)?);

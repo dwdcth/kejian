@@ -507,6 +507,7 @@ fn worker_time_entry_crud_split_and_soft_delete_roundtrip() {
             end: Some(end),
             color_override: None,
             project_name_hint: None,
+            create_linked_task: false,
         })
         .expect("create");
     let snap1 = wait_snapshot(&rx_msg);
@@ -525,10 +526,12 @@ fn worker_time_entry_crud_split_and_soft_delete_roundtrip() {
             entry_id,
             title: Some("已更新记录 #开发 #同步".into()),
             project_id: None,
+            task_id: None,
             start: Some(start),
             end: Some(Some(new_end)),
             color_override: None,
             project_name_hint: None,
+            create_linked_task: false,
         })
         .expect("update");
     let snap2 = wait_snapshot(&rx_msg);
@@ -703,6 +706,7 @@ fn worker_persists_timeline_color_prefs_and_project_color_roundtrip() {
             end: Some(end),
             color_override: Some(0xE11D48),
             project_name_hint: None,
+            create_linked_task: false,
         })
         .expect("create colored entry");
     let s3 = wait_snapshot(&rx_msg);
@@ -919,6 +923,27 @@ fn worker_links_note_todos_and_task_notes_into_task_vm() {
         panic!("timed out waiting for NoteCreated + SnapshotLoaded");
     };
 
+    let wait_note_saved_and_snapshot = |rx: &std::sync::mpsc::Receiver<AppMsg>, target: uuid::Uuid| {
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        let mut saved_body = None;
+        while std::time::Instant::now() < dl {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(AppMsg::NoteSaved {
+                    note_id, new_body, ..
+                }) if note_id == target => {
+                    saved_body = Some(new_body);
+                }
+                Ok(AppMsg::SnapshotLoaded(snap)) => {
+                    if let Some(body) = saved_body {
+                        return (body, snap);
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("timed out waiting for NoteSaved + SnapshotLoaded");
+    };
+
     let _ = wait_snapshot(&rx_msg);
 
     // 1. 创建笔记并写入带 +项目 / 估时 / 截止 的待办
@@ -941,7 +966,7 @@ fn worker_links_note_todos_and_task_notes_into_task_vm() {
             silent: false,
         })
         .expect("save note");
-    let snap1 = wait_snapshot(&rx_msg);
+    let (note_after_create, snap1) = wait_note_saved_and_snapshot(&rx_msg, note_id);
     let todo = snap1
         .tasks
         .iter()
@@ -1006,14 +1031,7 @@ fn worker_links_note_todos_and_task_notes_into_task_vm() {
         .expect("normal task reloaded");
     assert_eq!(normal_after.linked_notes, vec!["普通任务"]);
 
-    // 4. P1-8 & P1-9: 笔记行改标题/估时同步到任务；任务标完成回写笔记 `[x]`，再编辑笔记正文不得翻回 Todo
-    let note_after_create = snap1
-        .notes
-        .iter()
-        .find(|n| n.id == note_id)
-        .expect("saved note")
-        .body
-        .clone();
+    // 4. P1-8 & P1-9: 笔记行改标题/估时同步到任务；任务标完成增量回写笔记 `[x]`（零全量重载），再编辑笔记正文不得翻回 Todo
     assert!(note_after_create.contains("^t_"), "anchor missing: {note_after_create}");
     let edited_body = note_after_create
         .replace("跟进接口联调", "联调已完成待验收")
@@ -1027,7 +1045,7 @@ fn worker_links_note_todos_and_task_notes_into_task_vm() {
             silent: false,
         })
         .expect("update note task title");
-    let snap5 = wait_snapshot(&rx_msg);
+    let (_, snap5) = wait_note_saved_and_snapshot(&rx_msg, note_id);
     let todo_updated = snap5
         .tasks
         .iter()
@@ -1042,14 +1060,8 @@ fn worker_links_note_todos_and_task_notes_into_task_vm() {
             status: kejian_core::TaskStatus::Done,
         })
         .expect("complete linked task");
-    let snap6 = wait_snapshot(&rx_msg);
-    let note_after_done = snap6
-        .notes
-        .iter()
-        .find(|n| n.id == note_id)
-        .expect("note after done")
-        .body
-        .clone();
+    let (note_after_done, snap6) = wait_note_saved_and_snapshot(&rx_msg, note_id);
+    assert!(snap6.notes_unchanged, "SetTaskStatus must keep notes_unchanged=true via incremental NoteSaved");
     assert!(
         note_after_done.contains("[x]") || note_after_done.contains("done=\"true\"") || note_after_done.contains("checked=\"true\""),
         "expected task completion writeback in note body: {note_after_done}"
@@ -1063,7 +1075,7 @@ fn worker_links_note_todos_and_task_notes_into_task_vm() {
             silent: false,
         })
         .expect("resave note after task done");
-    let snap7 = wait_snapshot(&rx_msg);
+    let (_, snap7) = wait_note_saved_and_snapshot(&rx_msg, note_id);
     let todo_final = snap7
         .tasks
         .iter()
@@ -1209,4 +1221,350 @@ fn empty_single_click_does_not_open_create_dialog_while_drag_does() {
         "dragging >4px on empty timeline must open create dialog: {:?}",
         app.actions
     );
+}
+
+#[test]
+fn assign_day_lanes_all_kinds_clusters_and_determinism() {
+    use kejian_ui::timeline_canvas::assign_day_lanes_all_kinds;
+
+    let d = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+    let mk = |id: u128, kind: BlockKind, s: i32, e: i32| TimelineBlock {
+        id: Id::from_u128(id),
+        title: format!("blk-{id}"),
+        project: "测试".into(),
+        project_id: None,
+        task_id: None,
+        tags: vec![],
+        kind,
+        date: d,
+        day_idx: 4,
+        start_min: s,
+        end_min: e,
+        lane: 0,
+        lane_count: 1,
+        color: 0x3B63D6,
+        color_override: None,
+        running: false,
+        pinned: false,
+    };
+
+    let order1 = vec![
+        mk(1, BlockKind::Actual, 8 * 60 + 15, 12 * 60 + 45),
+        mk(2, BlockKind::Actual, 12 * 60 + 25, 12 * 60 + 35),
+        mk(3, BlockKind::Planned, 12 * 60 + 35, 13 * 60),
+        mk(4, BlockKind::Fixed, 15 * 60, 16 * 60),
+    ];
+    let mut b1 = order1.clone();
+    let mut b2 = vec![order1[3].clone(), order1[2].clone(), order1[0].clone(), order1[1].clone()];
+    assign_day_lanes_all_kinds(&mut b1);
+    assign_day_lanes_all_kinds(&mut b2);
+
+    let find_lane = |list: &[TimelineBlock], id: u128| {
+        let blk = list.iter().find(|b| b.id == Id::from_u128(id)).unwrap();
+        (blk.lane, blk.lane_count)
+    };
+    for id in [1u128, 2, 3, 4] {
+        assert_eq!(find_lane(&b1, id), find_lane(&b2, id), "lane must be order-independent");
+    }
+    // 1/2/3 为重叠连通簇：2 与 3 不重叠可复用 lane 1；1 占 lane 0；4 独立保持全宽
+    assert_eq!(find_lane(&b1, 1), (0, 2));
+    assert_eq!(find_lane(&b1, 2), (1, 2));
+    assert_eq!(find_lane(&b1, 3), (1, 2));
+    assert_eq!(find_lane(&b1, 4), (0, 1));
+}
+
+#[test]
+fn overlapping_day_cards_split_columns_without_vertical_jump_or_jitter() {
+    use kejian_ui::timeline_canvas::assign_day_lanes_all_kinds;
+
+    let d = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+    let mut blocks = vec![
+        make_block(10, d, 8 * 60 + 15, 12 * 60 + 45, "同步问题", false),
+        make_block(11, d, 12 * 60 + 25, 12 * 60 + 35, "优化关联+刻简", true),
+    ];
+    assign_day_lanes_all_kinds(&mut blocks);
+
+    let mut app = TimelineHarness {
+        canvas: TimelineCanvasState::default(),
+        blocks,
+        visible_dates: vec![d],
+        today: d,
+        now_min: 12 * 60 + 35,
+        theme: build_theme(false, 0x3B63D6, false),
+        dark: false,
+        actions: Vec::new(),
+    };
+    let mut target = Offscreen::new(400.0, 560.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(app.theme);
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+
+    let c_long = app.canvas.block_hit_rect(Id::from_u128(10)).expect("long card");
+    let c_short = app.canvas.block_hit_rect(Id::from_u128(11)).expect("short card");
+    let r_short = app.canvas.block_rail_rect(Id::from_u128(11)).expect("short rail");
+
+    // 水平分栏互不重叠，且短运行块紧贴 12:25，不再被推到 12:45 长块下方
+    assert!(
+        c_long.x + c_long.w <= c_short.x + 0.5 || c_short.x + c_short.w <= c_long.x + 0.5,
+        "overlapping cards must split into side-by-side columns: long={c_long:?}, short={c_short:?}"
+    );
+    assert!(
+        (c_short.y - r_short.y).abs() < 24.0,
+        "short running card must align near 12:25 instead of being pushed below 12:45: card={c_short:?}, rail={r_short:?}"
+    );
+
+    // 连续多帧悬停切换不得引起卡片纵向跳动
+    let y_base = (c_long.y, c_short.y);
+    for ptr in [
+        Some((c_short.x + 10.0, c_short.y + 10.0)),
+        Some((c_long.x + 10.0, c_long.y + 10.0)),
+        None,
+        Some((c_short.x + 20.0, c_short.y + 12.0)),
+    ] {
+        ctx.input.pointer = ptr;
+        ctx.frame(&mut target, &mut app);
+        let cl = app.canvas.block_hit_rect(Id::from_u128(10)).unwrap();
+        let cs = app.canvas.block_hit_rect(Id::from_u128(11)).unwrap();
+        assert!((cl.y - y_base.0).abs() < 0.01 && (cs.y - y_base.1).abs() < 0.01);
+    }
+}
+
+#[test]
+fn worker_timeline_task_linkage_and_schedule_semantics() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("link_test.sqlite");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let (tx_msg, rx_msg) = std::sync::mpsc::channel();
+    let bus = UiBus::new(tx_msg, cpui::Waker::new(|| {}));
+    let (worker_tx, handle) = spawn_worker(bus);
+
+    let wait_snapshot = |rx: &std::sync::mpsc::Receiver<AppMsg>| {
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < dl {
+            if let Ok(AppMsg::SnapshotLoaded(snap)) = rx.recv_timeout(Duration::from_millis(200)) {
+                return snap;
+            }
+        }
+        panic!("timed out waiting for SnapshotLoaded");
+    };
+
+    worker_tx
+        .send(WorkerCmd::ConnectAndLoad {
+            database_url: db_url,
+            active_org_id: None,
+        })
+        .expect("connect");
+    let _ = wait_snapshot(&rx_msg);
+
+    let now_loc = chrono::Local::now();
+    let today = now_loc.date_naive();
+    let start_a = chrono::TimeZone::from_local_datetime(
+        &chrono::Local,
+        &today.and_hms_opt(8, 15, 0).unwrap(),
+    )
+    .unwrap()
+    .with_timezone(&Utc);
+    let end_a = chrono::TimeZone::from_local_datetime(
+        &chrono::Local,
+        &today.and_hms_opt(12, 45, 0).unwrap(),
+    )
+    .unwrap()
+    .with_timezone(&Utc);
+
+    // 1. CreateTimeEntry(create_linked_task: true) 自动建 Todo 任务且出现在今日聚焦、不生成重复 Planned 块
+    worker_tx
+        .send(WorkerCmd::CreateTimeEntry {
+            title: "同步问题".into(),
+            project_id: None,
+            task_id: None,
+            start: start_a,
+            end: Some(end_a),
+            color_override: None,
+            project_name_hint: None,
+            create_linked_task: true,
+        })
+        .expect("create linked");
+    let s1 = wait_snapshot(&rx_msg);
+    let t_sync = s1
+        .tasks
+        .iter()
+        .find(|t| t.title == "同步问题")
+        .expect("linked task created");
+    assert_eq!(t_sync.status, kejian_core::TaskStatus::Todo);
+    assert!(t_sync.today, "linked task must be visible in Today scope");
+    assert_eq!(t_sync.spent_minutes, 270);
+    let te_sync = s1
+        .timeline_blocks
+        .iter()
+        .find(|b| b.kind == BlockKind::Actual && b.title == "同步问题")
+        .expect("actual block");
+    assert_eq!(te_sync.task_id, Some(t_sync.id));
+    assert!(
+        !s1.timeline_blocks
+            .iter()
+            .any(|b| b.kind == BlockKind::Planned && b.task_id == Some(t_sync.id)),
+        "must not emit duplicate Planned block for actual entry"
+    );
+
+    // 2. 再次同名 CreateTimeEntry 复用同一未完成任务，不建重名脏任务
+    worker_tx
+        .send(WorkerCmd::CreateTimeEntry {
+            title: "同步问题".into(),
+            project_id: None,
+            task_id: None,
+            start: start_a + chrono::Duration::hours(5),
+            end: Some(start_a + chrono::Duration::hours(6)),
+            color_override: None,
+            project_name_hint: None,
+            create_linked_task: true,
+        })
+        .expect("create dup");
+    let s2 = wait_snapshot(&rx_msg);
+    let dup_cnt = s2.tasks.iter().filter(|t| t.title == "同步问题").count();
+    assert_eq!(dup_cnt, 1, "must reuse existing open task");
+    let t_sync2 = s2.tasks.iter().find(|t| t.title == "同步问题").unwrap();
+    assert_eq!(t_sync2.spent_minutes, 330);
+
+    // 3. 未关联记录可通过 PromoteTimeEntryToTask 一键提升到待办清单
+    worker_tx
+        .send(WorkerCmd::CreateTimeEntry {
+            title: "旧未关联记录".into(),
+            project_id: None,
+            task_id: None,
+            start: start_a + chrono::Duration::hours(7),
+            end: Some(start_a + chrono::Duration::hours(7) + chrono::Duration::minutes(30)),
+            color_override: None,
+            project_name_hint: None,
+            create_linked_task: false,
+        })
+        .expect("create bare");
+    let s3 = wait_snapshot(&rx_msg);
+    assert!(!s3.tasks.iter().any(|t| t.title == "旧未关联记录"));
+    let bare_id = s3
+        .timeline_blocks
+        .iter()
+        .find(|b| b.title == "旧未关联记录")
+        .unwrap()
+        .id;
+    worker_tx
+        .send(WorkerCmd::PromoteTimeEntryToTask { entry_id: bare_id })
+        .expect("promote");
+    let s4 = wait_snapshot(&rx_msg);
+    let t_bare = s4
+        .tasks
+        .iter()
+        .find(|t| t.title == "旧未关联记录")
+        .expect("promoted task");
+    assert_eq!(t_bare.spent_minutes, 30);
+
+    // 4. CreateTaskQuick 带 time_range 同时产出任务与关联工时记录
+    worker_tx
+        .send(WorkerCmd::CreateTaskQuick(kejian_ui::bus::QuickTaskInput {
+            title: "区间待办".into(),
+            project_id: None,
+            project_name_hint: None,
+            scheduled_date: Some(today),
+            scheduled_at: None,
+            deadline: None,
+            priority: Some(700),
+            estimate_minutes: None,
+            spent_minutes: None,
+            recurrence_rule: None,
+            note_body: None,
+            add_to_top: false,
+            time_range: Some(kejian_core::TimeRange {
+                start: start_a + chrono::Duration::hours(8),
+                end: start_a + chrono::Duration::hours(9),
+            }),
+            tags: vec![],
+        }))
+        .expect("quick range task");
+    let s5 = wait_snapshot(&rx_msg);
+    let t_rng = s5
+        .tasks
+        .iter()
+        .find(|t| t.title == "区间待办")
+        .expect("task from range quick add");
+    assert_eq!(t_rng.spent_minutes, 60);
+    assert!(s5
+        .timeline_blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::Actual && b.task_id == Some(t_rng.id)));
+
+    // 5. ScheduleTask 写入单一 Planned 块且重复排入原地更新、不写假 Actual 工时
+    let actual_before = s5
+        .timeline_blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Actual)
+        .count();
+    let sched_s1 = start_a + chrono::Duration::hours(9);
+    let sched_e1 = sched_s1 + chrono::Duration::minutes(30);
+    worker_tx
+        .send(WorkerCmd::ScheduleTask {
+            task_id: t_bare.id,
+            start: sched_s1,
+            end: sched_e1,
+            pin: true,
+        })
+        .expect("schedule 1");
+    let s6 = wait_snapshot(&rx_msg);
+    assert_eq!(
+        s6.timeline_blocks
+            .iter()
+            .filter(|b| b.kind == BlockKind::Actual)
+            .count(),
+        actual_before,
+        "ScheduleTask must never create fake Actual time entry"
+    );
+    assert_eq!(
+        s6.timeline_blocks
+            .iter()
+            .filter(|b| b.kind == BlockKind::Planned && b.task_id == Some(t_bare.id))
+            .count(),
+        1
+    );
+    worker_tx
+        .send(WorkerCmd::ScheduleTask {
+            task_id: t_bare.id,
+            start: sched_s1 + chrono::Duration::minutes(30),
+            end: sched_e1 + chrono::Duration::minutes(30),
+            pin: true,
+        })
+        .expect("schedule 2");
+    let s7 = wait_snapshot(&rx_msg);
+    assert_eq!(
+        s7.timeline_blocks
+            .iter()
+            .filter(|b| b.kind == BlockKind::Planned && b.task_id == Some(t_bare.id))
+            .count(),
+        1,
+        "rescheduling same task must update in place"
+    );
+    worker_tx
+        .send(WorkerCmd::UnscheduleTask { task_id: t_bare.id })
+        .expect("unschedule");
+    let s8 = wait_snapshot(&rx_msg);
+    assert!(!s8
+        .timeline_blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::Planned && b.task_id == Some(t_bare.id)));
+
+    // 6. StartTimer 绑定 Todo 任务自动推进为 Doing
+    worker_tx
+        .send(WorkerCmd::StartTimer {
+            title: "旧未关联记录".into(),
+            project_id: None,
+            task_id: Some(t_bare.id),
+            project_name_hint: None,
+            create_linked_task: false,
+        })
+        .expect("start timer on todo");
+    let s9 = wait_snapshot(&rx_msg);
+    let t_doing = s9.tasks.iter().find(|t| t.id == t_bare.id).unwrap();
+    assert_eq!(t_doing.status, kejian_core::TaskStatus::Doing);
+
+    worker_tx.send(WorkerCmd::Shutdown).expect("shutdown");
+    drop(worker_tx);
+    handle.join().expect("join");
 }

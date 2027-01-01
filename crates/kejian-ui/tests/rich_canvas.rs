@@ -1698,3 +1698,177 @@ fn focus_match_y_scrolls_deep_into_code_block_and_delete_equation_works() {
     assert_ne!(before_rev, after_rev);
     assert!(app.canvas.session.doc().blocks.iter().any(|b| b.text.text.contains("外部同步新内容")));
 }
+
+fn encode_solid_webp(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    use image::ImageEncoder;
+    let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+    for _ in 0..w * h {
+        pixels.extend_from_slice(&rgb);
+    }
+    let mut out = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+        .write_image(&pixels, w, h, image::ExtendedColorType::Rgb8)
+        .expect("encode solid webp");
+    out
+}
+
+fn rect_contains_rgb(snapshot: &cpui::Snapshot, r: Rect, rgb: [u8; 3]) -> bool {
+    let x0 = (r.x.max(0.0) as u32).min(snapshot.width.saturating_sub(1));
+    let y0 = (r.y.max(0.0) as u32).min(snapshot.height.saturating_sub(1));
+    let x1 = ((r.x + r.w).ceil().max(0.0) as u32).min(snapshot.width);
+    let y1 = ((r.y + r.h).ceil().max(0.0) as u32).min(snapshot.height);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = snapshot.pixels[(y * snapshot.width + x) as usize];
+            let pr = ((px >> 16) & 0xff) as i32;
+            let pg = ((px >> 8) & 0xff) as i32;
+            let pb = (px & 0xff) as i32;
+            if (pr - rgb[0] as i32).abs() <= 4
+                && (pg - rgb[1] as i32).abs() <= 4
+                && (pb - rgb[2] as i32).abs() <= 4
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn webp_inline_standalone_table_and_link_images_render_and_roundtrip() {
+    let avatar_url = "/storage/local/org/notes/avatar.webp";
+    let shot_url = "/storage/local/org/notes/shot.webp";
+    let formula_url = "/storage/local/org/notes/formula.webp";
+    let cell_blk_url = "/storage/local/org/notes/cell_blk.webp";
+    let cell_inl_url = "/storage/local/org/notes/cell_inl.webp";
+    let badge_url = "/storage/local/org/notes/badge.webp";
+
+    let c_avatar = [210u8, 45, 55];
+    let c_shot = [40u8, 160, 85];
+    let c_formula = [45u8, 110, 220];
+    let c_cell_blk = [230u8, 150, 25];
+    let c_cell_inl = [145u8, 65, 210];
+    let c_badge = [20u8, 175, 185];
+
+    let md = format!(
+        "![]({avatar_url})[https://example.com/u/demo](https://example.com/u/demo)\n\n\
+         ![image]({shot_url})\n\n\
+         - 公式：![]({formula_url})\n\n\
+         | 独立图 | 行内图 |\n\
+         | --- | --- |\n\
+         | ![图]({cell_blk_url}) | ![]({cell_inl_url})[链接](https://example.com) |\n\n\
+         [![]({badge_url})](https://example.com/badge)\n"
+    );
+
+    let mut app = HarnessApp::new(&md, false);
+    app.canvas
+        .seed_test_image_bytes(avatar_url, &encode_solid_webp(28, 28, c_avatar), Some("webp"))
+        .expect("seed avatar webp");
+    app.canvas
+        .seed_test_image_bytes(shot_url, &encode_solid_webp(140, 80, c_shot), Some("webp"))
+        .expect("seed shot webp");
+    app.canvas
+        .seed_test_image_bytes(formula_url, &encode_solid_webp(44, 24, c_formula), Some("webp"))
+        .expect("seed formula webp");
+    app.canvas
+        .seed_test_image_bytes(cell_blk_url, &encode_solid_webp(60, 40, c_cell_blk), Some("webp"))
+        .expect("seed cell_blk webp");
+    app.canvas
+        .seed_test_image_bytes(cell_inl_url, &encode_solid_webp(24, 24, c_cell_inl), Some("webp"))
+        .expect("seed cell_inl webp");
+    app.canvas
+        .seed_test_image_bytes(badge_url, &encode_solid_webp(36, 22, c_badge), Some("webp"))
+        .expect("seed badge webp");
+
+    app.canvas.set_visible_viewport(0.0, 900.0);
+    let mut target = Offscreen::new(820.0, 900.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(app.theme);
+    ctx.frame(&mut target, &mut app);
+    app.rev = app.rev.wrapping_add(1);
+    ctx.frame(&mut target, &mut app);
+
+    let inline_rects = app.canvas.inline_image_rects();
+    let decor_rects = app.canvas.image_decor_rects();
+    let snap = target.snapshot();
+
+    for (url, rgb) in [
+        (avatar_url, c_avatar),
+        (formula_url, c_formula),
+        (cell_inl_url, c_cell_inl),
+        (badge_url, c_badge),
+    ] {
+        let (_, r) = inline_rects
+            .iter()
+            .find(|(u, _)| u == url)
+            .unwrap_or_else(|| panic!("missing inline webp rect for {url}: {inline_rects:?}"));
+        assert!(
+            rect_contains_rgb(snap, *r, rgb),
+            "expected webp pixels {rgb:?} for {url} in rect {r:?}"
+        );
+    }
+    for (url, rgb) in [(shot_url, c_shot), (cell_blk_url, c_cell_blk)] {
+        let r = decor_rects
+            .iter()
+            .find_map(|(u, ir)| (u == url).then_some(*ir).flatten())
+            .unwrap_or_else(|| panic!("missing block/table webp rect for {url}: {decor_rects:?}"));
+        assert!(
+            rect_contains_rgb(snap, r, rgb),
+            "expected webp pixels {rgb:?} for {url} in rect {r:?}"
+        );
+    }
+
+    // Markdown 往返必须保留全部 6 张 WebP 引用
+    let roundtrip = app.canvas.to_markdown();
+    for url in [
+        avatar_url,
+        shot_url,
+        formula_url,
+        cell_blk_url,
+        cell_inl_url,
+        badge_url,
+    ] {
+        assert!(
+            roundtrip.contains(url),
+            "roundtrip markdown dropped {url}: {roundtrip}"
+        );
+    }
+
+    // 聚焦时把光标移入行内图片源码内部，必须切回源码显示；移出后恢复图片渲染
+    let avatar_bid = app
+        .canvas
+        .session
+        .doc()
+        .blocks
+        .iter()
+        .find(|b| b.text.text.contains(avatar_url))
+        .expect("avatar block")
+        .id;
+    ctx.input.pointer = Some((600.0, 24.0));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut app);
+    assert!(app.canvas.is_focused(), "canvas should gain focus on click");
+
+    app.canvas
+        .session
+        .set_caret(kejian_notes::fdl_core::editor::core::Pos::new(avatar_bid, 5));
+    app.rev = app.rev.wrapping_add(1);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        !app.canvas.inline_image_rects().iter().any(|(u, _)| u == avatar_url),
+        "caret inside inline image must reveal raw markdown"
+    );
+
+    app.canvas
+        .session
+        .set_caret(kejian_notes::fdl_core::editor::core::Pos::new(avatar_bid, 0));
+    app.rev = app.rev.wrapping_add(1);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.canvas.inline_image_rects().iter().any(|(u, _)| u == avatar_url),
+        "caret outside inline image must restore inline webp rendering"
+    );
+}

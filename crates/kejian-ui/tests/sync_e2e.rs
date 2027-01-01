@@ -1640,3 +1640,487 @@ async fn push_applied_without_applied_seq_returns_error() {
     );
     handle.abort();
 }
+
+#[tokio::test]
+async fn e2e_sync_status_chunked_push_and_progress_reporting() {
+    let srv = spawn_test_server().await;
+    let repos = srv.backend.repos();
+    let (alice, org) = srv
+        .backend
+        .bootstrap_local_user("ProgressOwner", "progress-e2e@example.com", "secret-pass")
+        .await
+        .expect("bootstrap");
+    let token = repos.issue_token(&alice, "prog-tok").await.expect("token");
+
+    let client_tmp = tempfile::tempdir().expect("client tempdir");
+    let dev = connect_desktop(&client_tmp, "prog_dev", "desktop-prog").await;
+    let pair = pair_with_remote(dev.db(), dev.device_id(), &srv.url, &token, None)
+        .await
+        .expect("pair");
+    assert_eq!(pair.org_id, org.id);
+
+    // 1. 服务端先创建 1 个项目 + 1 个任务，探测初始远端统计
+    let now = Utc::now().naive_utc();
+    let proj_id = Uuid::new_v4();
+    projects::ActiveModel {
+        id: Set(proj_id),
+        name: Set("进度测试项目".into()),
+        color: Set("#0D9488".into()),
+        is_public: Set(true),
+        is_billable: Set(false),
+        spent_time: Set(0),
+        organization_id: Set(org.id),
+        created_at: Set(Some(now)),
+        updated_at: Set(Some(now)),
+        sync_seq: Set(0),
+        sync_version: Set(1),
+        ..Default::default()
+    }
+    .insert(srv.backend.db())
+    .await
+    .expect("srv project");
+    let _srv_task = srv
+        .backend
+        .create_task(
+            org.id,
+            "服务端前置任务",
+            Some(proj_id),
+            None,
+            Some(20),
+            TaskStatus::Todo,
+            0,
+            None,
+            None,
+        )
+        .await
+        .expect("srv task");
+    kejian_sync::publish_dirty_server_entities(srv.backend.db(), None, org.id, "server-e2e")
+        .await
+        .expect("publish srv");
+
+    let probed = kejian_ui::sync_engine::probe_sync_status(
+        dev.db(),
+        org.id,
+        pair.user_id,
+        &srv.url,
+        &token,
+    )
+    .await
+    .expect("probe before sync");
+    assert_eq!(probed.remote_total, Some(2));
+    assert_eq!(probed.remote_projects, Some(1));
+    assert_eq!(probed.remote_tasks, Some(1));
+    assert_eq!(probed.remote_pending, Some(2));
+    assert_eq!(probed.local_total, 0);
+
+    // 2. 本地创建 105 个任务，触发 >100 条分批推送
+    for i in 0..105 {
+        dev.create_task(
+            org.id,
+            &format!("批量任务 {i}"),
+            None,
+            None,
+            Some(10),
+            TaskStatus::Todo,
+            0,
+            None,
+            None,
+        )
+        .await
+        .expect("local task");
+    }
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::<kejian_ui::state::SyncProgressVm>::new()));
+    let events_cb = Arc::clone(&events);
+    let cb: kejian_ui::sync_engine::SyncProgressCb = Arc::new(move |vm| {
+        events_cb.lock().expect("lock").push(vm);
+    });
+    let storage = Storage {
+        local_disk: StorageDisk::Local {
+            root: client_tmp.path().join("storage"),
+        },
+        public_disk: StorageDisk::Local {
+            root: client_tmp.path().join("public"),
+        },
+        private_disk: StorageDisk::Local {
+            root: client_tmp.path().join("private"),
+        },
+    };
+    let summary = kejian_ui::sync_engine::sync_once_with_progress(
+        dev.db(),
+        dev.device_id(),
+        org.id,
+        pair.user_id,
+        &srv.url,
+        &token,
+        50,
+        &storage,
+        Some(cb),
+    )
+    .await
+    .expect("sync with progress");
+    assert_eq!(summary.pushed, 105);
+    assert_eq!(summary.pulled, 107);
+
+    let log = events.lock().expect("lock").clone();
+    assert!(log.len() >= 4, "expected multiple progress events, got {}", log.len());
+    // 校验推送进度单调不减且最终达到 105/105
+    let mut prev_pushed = 0u64;
+    for ev in &log {
+        assert!(ev.pushed_done >= prev_pushed);
+        prev_pushed = ev.pushed_done;
+    }
+    assert_eq!(prev_pushed, 105);
+    let last = log.last().expect("final event");
+    assert!(!last.active);
+    assert_eq!(last.phase, kejian_ui::state::SyncPhase::Done);
+    assert_eq!(last.local_total, 107);
+    assert_eq!(last.local_synced, 107);
+    assert_eq!(last.local_pending, 0);
+    assert_eq!(last.remote_total, Some(107));
+    assert_eq!(last.remote_pending, Some(0));
+    assert!((last.progress_ratio(true) - 1.0).abs() < 1e-6);
+
+    // 3. 验证 Offscreen 渲染同步进度面板（宽屏空闲 + 窄屏同步中）无 panic
+    {
+        let mut app = kejian_ui::app::KejianApp::for_demo(kejian_ui::state::Tab::SyncConflicts, false);
+        app.sync_progress = last.clone();
+        let mut target = cpui::Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new(kejian_ui::theme::build_theme(false, app.settings.accent_seed, false));
+        ctx.frame(&mut target, &mut app);
+
+        app.sync_progress.active = true;
+        app.sync_progress.phase = kejian_ui::state::SyncPhase::Pushing;
+        app.sync_progress.phase_detail = "推送批次 1/2（100/105）".into();
+        app.sync_progress.pushed_done = 100;
+        app.sync_progress.pushed_total = 105;
+        app.sync_progress.done_items = 100;
+        app.sync_progress.total_items = 107;
+        app.sync_progress.items_per_sec = 42.5;
+        app.sync_progress.bytes_per_sec = 512.0 * 1024.0;
+        app.sync_progress.eta_secs = Some(0.2);
+        let mut narrow = cpui::Offscreen::new(900.0, 700.0, 1.0).expect("narrow offscreen");
+        ctx.frame(&mut narrow, &mut app);
+    }
+}
+
+#[tokio::test]
+async fn e2e_publish_local_org_preserves_uuid_realigns_ownership_and_syncs() {
+    use kejian_core::entities::{gamification_profiles, members, organizations};
+    use kejian_core::repository::LocalizationDefaults;
+    use kejian_sync::client::HttpSyncClient;
+    use kejian_ui::sync_engine::{
+        build_http_transport, inspect_remote_binding, publish_local_org_to_remote,
+        sync_once_with_progress,
+    };
+
+    let srv = spawn_test_server().await;
+    let repos = srv.backend.repos();
+    let (alice, alice_default_org) = srv
+        .backend
+        .bootstrap_local_user("Alice", "alice-pub@example.com", "secret-pass")
+        .await
+        .expect("bootstrap alice");
+    let (bob, _bob_org) = srv
+        .backend
+        .bootstrap_local_user("Bob", "bob-pub@example.com", "secret-pass")
+        .await
+        .expect("bootstrap bob");
+    let alice_tok = repos
+        .issue_token(&alice, "alice-pub-tok")
+        .await
+        .expect("alice token");
+    let bob_tok = repos
+        .issue_token(&bob, "bob-pub-tok")
+        .await
+        .expect("bob token");
+
+    let client_tmp = tempfile::tempdir().expect("client tempdir");
+    let dev = connect_desktop(&client_tmp, "pub_local_dev", "desktop-pub").await;
+    let local_storage = temp_local_storage(&client_tmp, "pub_store");
+
+    // 1. 本地创建未绑定空间「研发」，包含公开含图笔记、私密笔记、任务、工时与修为档案
+    let (local_user, _local_default_org) = dev
+        .bootstrap_local_user("本地用户", "local@kejian.local", "local-pass")
+        .await
+        .expect("local bootstrap");
+    let local_org = dev
+        .repos()
+        .create_organization("研发", &local_user, false, Some("CNY"), &LocalizationDefaults::default())
+        .await
+        .expect("create local org");
+    let local_member = members::Entity::find()
+        .filter(members::Column::OrganizationId.eq(local_org.id))
+        .filter(members::Column::UserId.eq(local_user.id))
+        .one(dev.db())
+        .await
+        .expect("query local member")
+        .expect("local member exists");
+
+    const TEST_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc`\x00\x00\x00\x02\x00\x01\xe5'\xde\xfc\x00\x00\x00\x00IEND\xaeB`\x82";
+    let (img_url, _) = kejian_notes::image_store::save_note_image(&local_storage, local_org.id, TEST_PNG)
+        .expect("save local image");
+    let img_filename = img_url.rsplit('/').next().expect("img filename").to_string();
+    let svc = NotesService::new(dev.db().clone());
+    let org_note = svc
+        .create_note(NewNote {
+            organization_id: local_org.id,
+            author_id: local_user.id,
+            visibility: NoteVisibility::Org,
+            title: "研发公开含图笔记".into(),
+            format: NoteFormat::Docxml,
+            body: kejian_notes::engine::markdown_to_docxml(
+                &format!("# 研发公开含图笔记\n\n![图]({img_url})\n"),
+                "研发公开含图笔记",
+            ),
+            project_id: None,
+            task_id: None,
+            time_entry_id: None,
+            parent_note_id: None,
+            tags: vec![],
+            auto_extract_tasks: false,
+            device_id: Some(dev.device_id().into()),
+        })
+        .await
+        .expect("create org note");
+    let priv_note = svc
+        .create_note(NewNote {
+            organization_id: local_org.id,
+            author_id: local_user.id,
+            visibility: NoteVisibility::Private,
+            title: "研发私密笔记".into(),
+            format: NoteFormat::Markdown,
+            body: "仅作者可见的私密内容".into(),
+            project_id: None,
+            task_id: None,
+            time_entry_id: None,
+            parent_note_id: None,
+            tags: vec![],
+            auto_extract_tasks: false,
+            device_id: Some(dev.device_id().into()),
+        })
+        .await
+        .expect("create private note");
+    let local_task = dev
+        .create_task(
+            local_org.id,
+            "研发核心任务",
+            None,
+            None,
+            Some(60),
+            TaskStatus::Todo,
+            500,
+            Some(local_member.id),
+            None,
+        )
+        .await
+        .expect("create local task");
+    let now_utc = Utc::now();
+    let local_entry = dev
+        .start_timer(
+            local_org.id,
+            local_user.id,
+            local_member.id,
+            None,
+            Some(local_task.id),
+            "研发专注计时",
+            now_utc - Duration::minutes(25),
+            vec![],
+        )
+        .await
+        .expect("start timer");
+    dev.stop_timer(local_org.id, local_entry.id, Some(now_utc))
+        .await
+        .expect("stop timer");
+    let now_naive = now_utc.naive_utc();
+    let profile = gamification_profiles::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        organization_id: Set(local_org.id),
+        user_id: Set(local_user.id),
+        enabled: Set(true),
+        forgiving_mode: Set(true),
+        level: Set(2),
+        xp: Set(120),
+        hp: Set(100),
+        max_hp: Set(100),
+        coins: Set(50),
+        total_focus_xp_minutes: Set(25),
+        streak_freeze_count: Set(1),
+        last_settled_date: Set(None),
+        created_at: Set(Some(now_naive)),
+        updated_at: Set(Some(now_naive)),
+        sync_seq: Set(0),
+        sync_version: Set(1),
+        deleted_at: Set(None),
+        last_modified_by: Set(Some(local_user.id)),
+        last_device_id: Set(Some(dev.device_id().into())),
+    }
+    .insert(dev.db())
+    .await
+    .expect("insert gamification profile");
+
+    // 2. 只读探测：远端无「研发」，且返回 alice 的默认组织供显式选择
+    let insp = inspect_remote_binding(dev.db(), local_org.id, local_user.id, &srv.url, &alice_tok)
+        .await
+        .expect("inspect binding");
+    assert!(!insp.remote_has_current);
+    assert_eq!(insp.local_org_name, "研发");
+    assert_eq!(insp.local_item_count, 5);
+    assert!(insp.remote_orgs.iter().any(|(id, _, _)| *id == alice_default_org.id));
+
+    // 3. 发布「研发」至远端：保留 UUID/名称，并原子对齐本地归属至 alice
+    let paired = publish_local_org_to_remote(
+        dev.db(),
+        dev.device_id(),
+        local_org.id,
+        &srv.url,
+        &alice_tok,
+    )
+    .await
+    .expect("publish local org");
+    assert_eq!(paired.org_id, local_org.id);
+    assert_eq!(paired.user_id, alice.id);
+    assert_eq!(paired.org_name, "研发");
+
+    let srv_org = organizations::Entity::find_by_id(local_org.id)
+        .one(srv.backend.db())
+        .await
+        .expect("srv org query")
+        .expect("srv org exists");
+    assert_eq!(srv_org.name, "研发");
+    assert_eq!(srv_org.user_id, alice.id);
+
+    // 验证本地实体归属已对齐且旧本地成员已软删
+    let org_note_after = notes::Entity::find_by_id(org_note.id)
+        .one(dev.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(org_note_after.author_id, alice.id);
+    let priv_note_after = notes::Entity::find_by_id(priv_note.id)
+        .one(dev.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(priv_note_after.author_id, alice.id);
+    let task_after = tasks::Entity::find_by_id(local_task.id)
+        .one(dev.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task_after.assignee_id, Some(paired.member_id));
+    let entry_after = time_entries::Entity::find_by_id(local_entry.id)
+        .one(dev.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry_after.user_id, alice.id);
+    assert_eq!(entry_after.member_id, paired.member_id);
+    let gp_after = gamification_profiles::Entity::find_by_id(profile.id)
+        .one(dev.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(gp_after.user_id, alice.id);
+    let old_member_after = members::Entity::find_by_id(local_member.id)
+        .one(dev.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(old_member_after.deleted_at.is_some());
+
+    // 4. 幂等重试 OK；跨账号同 UUID 返回 Forbidden
+    let transport = build_http_transport().expect("transport");
+    let alice_client = HttpSyncClient::new(&srv.url, &alice_tok, transport.as_ref());
+    alice_client
+        .create_remote_organization(local_org.id, "研发", Some("CNY"))
+        .await
+        .expect("idempotent retry");
+    let bob_client = HttpSyncClient::new(&srv.url, &bob_tok, transport.as_ref());
+    let bob_err = bob_client
+        .create_remote_organization(local_org.id, "抢占", Some("CNY"))
+        .await
+        .expect_err("cross account should fail");
+    assert!(
+        matches!(bob_err, kejian_core::KejianError::Forbidden(_)),
+        "expected Forbidden, got {bob_err:?}"
+    );
+
+    // 5. 全量同步：零拒绝、零冲突，且公开/私密笔记、图片、任务、工时、修为档案均已上云
+    let summary = sync_once_with_progress(
+        dev.db(),
+        dev.device_id(),
+        local_org.id,
+        alice.id,
+        &srv.url,
+        &alice_tok,
+        50,
+        &local_storage,
+        None,
+    )
+    .await
+    .expect("sync published org");
+    assert_eq!(summary.rejected, 0);
+    assert_eq!(summary.conflicts, 0);
+    assert_eq!(summary.images_uploaded, 1);
+    assert!(srv.storage.exists("local", &format!("{}/notes/{img_filename}", local_org.id)));
+    assert!(
+        notes::Entity::find_by_id(org_note.id)
+            .one(srv.backend.db())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        notes::Entity::find_by_id(priv_note.id)
+            .one(srv.backend.db())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        tasks::Entity::find_by_id(local_task.id)
+            .one(srv.backend.db())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        time_entries::Entity::find_by_id(local_entry.id)
+            .one(srv.backend.db())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        gamification_profiles::Entity::find_by_id(profile.id)
+            .one(srv.backend.db())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 6. Offscreen 验证选择远端空间弹窗亮/暗双主题渲染无 panic
+    for dark in [false, true] {
+        let mut app = kejian_ui::app::KejianApp::for_demo(kejian_ui::state::Tab::SyncConflicts, dark);
+        app.pending_sync_bind_choice = Some(kejian_ui::state::SyncBindChoiceVm {
+            remote_url: srv.url.clone(),
+            token: "tok".into(),
+            remote_user_name: "Alice".into(),
+            local_org_id: local_org.id,
+            local_org_name: "研发".into(),
+            local_item_count: 14267,
+            remote_orgs: vec![kejian_ui::state::RemoteOrgChoiceVm {
+                id: alice_default_org.id,
+                name: "默认空间".into(),
+                role: "owner".into(),
+            }],
+            sync_after_bind: true,
+        });
+        app.show_sync_bind_choice_modal = true;
+        let mut target = cpui::Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new(kejian_ui::theme::build_theme(dark, app.settings.accent_seed, false));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+    }
+}

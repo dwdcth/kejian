@@ -151,12 +151,17 @@ pub fn render(ctx: &ShellCtx, data: &SettingsData) -> (Html, Html) {
     let mut importer_opts = String::new();
     for desc in ImportKind::all() {
         importer_opts.push_str(
-            &select_option(desc.key, &format!("{} — {}", desc.name, desc.description), false).0,
+            &select_option(
+                desc.key,
+                &format!("{} — {}", desc.name, desc.description),
+                desc.kind == ImportKind::all()[0].kind,
+            )
+            .0,
         );
     }
     let import_card = card(
         "数据导入与导出（13 种格式）",
-        Some("支持多款常见工时与笔记软件数据导入，单次上限 64 MiB；全部导出统一收口于此"),
+        Some("支持多款常见工时与笔记软件数据导入，单次上限 128 MiB（更大思源目录建议使用桌面端或 CLI）；全部导出统一收口于此"),
         None,
         &Html(format!(
             r#"<div class="stack-sm">

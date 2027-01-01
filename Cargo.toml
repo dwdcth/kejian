@@ -84,7 +84,8 @@ cpui = "0.4.3"
 cpui-desktop = "0.4.3"
 cpui-notify = "0.4.3"
 arboard = { version = "3", features = ["wayland-data-control"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+zenavif = { version = "0.2", default-features = false }
 
 # 笔记代码高亮、数学公式、统一图表与五线谱纯 Rust 渲染引擎（MIT / Apache-2.0）
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }

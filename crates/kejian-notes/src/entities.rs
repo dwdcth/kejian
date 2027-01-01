@@ -100,6 +100,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_note_entity_refs_org_anchor
 CREATE INDEX IF NOT EXISTS ix_note_entity_refs_note ON note_entity_refs (note_id, deleted_at);
 "#;
 
+/// 复合性能索引与 SQLite FTS5 `trigram` 虚拟表/触发器（独立语句执行，避免按 `;` 切分破坏触发器体）。
+pub const PERF_AND_FTS5_STATEMENTS: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS notes_org_active_sort_index ON notes (organization_id, deleted_at, archived, pinned DESC, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS note_links_org_target_title_index ON note_links (organization_id, target_title)",
+    "CREATE INDEX IF NOT EXISTS note_entity_refs_org_type_deleted_index ON note_entity_refs (organization_id, entity_type, deleted_at)",
+    "CREATE INDEX IF NOT EXISTS note_revisions_org_note_created_index ON note_revisions (organization_id, note_id, deleted_at, created_at DESC)",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(title, body_plain, content='notes', content_rowid='rowid', tokenize='trigram')",
+    "CREATE TRIGGER IF NOT EXISTS notes_fts_ai AFTER INSERT ON notes BEGIN INSERT INTO notes_fts(rowid, title, body_plain) VALUES (new.rowid, new.title, new.body_plain); END",
+    "CREATE TRIGGER IF NOT EXISTS notes_fts_ad AFTER DELETE ON notes BEGIN INSERT INTO notes_fts(notes_fts, rowid, title, body_plain) VALUES ('delete', old.rowid, old.title, old.body_plain); END",
+    "CREATE TRIGGER IF NOT EXISTS notes_fts_au AFTER UPDATE OF title, body_plain ON notes BEGIN INSERT INTO notes_fts(notes_fts, rowid, title, body_plain) VALUES ('delete', old.rowid, old.title, old.body_plain); INSERT INTO notes_fts(rowid, title, body_plain) VALUES (new.rowid, new.title, new.body_plain); END",
+];
+
 #[cfg(test)]
 mod tests {
     #[test]

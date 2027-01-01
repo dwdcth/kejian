@@ -413,7 +413,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, layout: AdaptiveLayout)
     let mut wb_create_proj_req: Option<String> = None;
     let wb_ctx = crate::views::short_syntax_ui::local_parse_context();
     let wb_projects_snap = app.snap.projects.clone();
-    let wb_known_tags = crate::views::short_syntax_ui::collect_known_tags_from_snap(&app.snap);
+    let wb_known_tags = app.known_tags();
     let mut clear_filter = false;
     let mut submit_proj_task: Option<Id> = None;
     let mut cancel_proj_task = false;
@@ -1733,6 +1733,13 @@ fn render_task_row(
                         ui.badge("逾期").danger();
                     } else if let Some(ref due) = tk.due_label {
                         ui.badge(due).tone(Tone::Neutral);
+                    }
+                    if let Some(ref sched) = tk.scheduled_label {
+                        ui.badge(sched).tone(Tone::Accent);
+                    }
+                    if tk.spent_minutes > 0 {
+                        ui.badge(format!("已记 {}", fmt_minutes(tk.spent_minutes)))
+                            .tone(Tone::Success);
                     }
                     ui.text(fmt_minutes(tk.estimate_minutes))
                         .text_sm()

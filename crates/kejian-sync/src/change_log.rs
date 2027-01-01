@@ -17,16 +17,21 @@
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, TransactionTrait, Unchanged,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait, Unchanged,
 };
 use serde_json::Value;
+use kejian_core::entities::{
+    ai_providers, gamification_profiles, habit_logs, habits, note_entity_refs, notes, projects,
+    rewards, settings, task_dependencies, tasks, time_entries,
+};
 use kejian_core::{
-    ChangeRecord, EntityType, Id, PullResponse, KejianError, KejianResult, SyncEvent, SyncOp, Ts,
+    ChangeRecord, EntityType, Id, PullResponse, RemoteSyncStatus, KejianError, KejianResult,
+    SyncEvent, SyncInventory, SyncOp, Ts,
 };
 use uuid::Uuid;
 
-use crate::entities::{change_log, sync_state};
+use crate::entities::{change_log, sync_conflicts, sync_state};
 use crate::events::SyncEventBus;
 
 /// 单次 pull 的最大 `limit`（防止一次拉爆内存；超出会被截断）。
@@ -377,4 +382,306 @@ where
                 .expect("just inserted"))
         }
     }
+}
+
+/// 以纯 `COUNT(*)` 聚合统计单端 12 张可同步业务表的有效条目数与已同步数（零正文读取）。
+///
+/// 过滤口径与桌面端 `collect_dirty_changes` / 拉取可见性完全一致。
+pub async fn compute_sync_inventory<C>(
+    db: &C,
+    org_id: Id,
+    user_id: Option<Id>,
+    can_view_all_time_entries: bool,
+) -> KejianResult<SyncInventory>
+where
+    C: ConnectionTrait,
+{
+    let mut inv = SyncInventory::default();
+
+    // 1. projects
+    let p_all = projects::Entity::find()
+        .filter(projects::Column::OrganizationId.eq(org_id))
+        .filter(projects::Column::DeletedAt.is_null())
+        .count(db)
+        .await?;
+    let p_synced = projects::Entity::find()
+        .filter(projects::Column::OrganizationId.eq(org_id))
+        .filter(projects::Column::DeletedAt.is_null())
+        .filter(projects::Column::SyncSeq.gt(0))
+        .count(db)
+        .await?;
+    inv.projects = p_all;
+    inv.total += p_all;
+    inv.synced += p_synced;
+
+    // 2. tasks
+    let t_all = tasks::Entity::find()
+        .filter(tasks::Column::OrganizationId.eq(org_id))
+        .filter(tasks::Column::DeletedAt.is_null())
+        .count(db)
+        .await?;
+    let t_synced = tasks::Entity::find()
+        .filter(tasks::Column::OrganizationId.eq(org_id))
+        .filter(tasks::Column::DeletedAt.is_null())
+        .filter(tasks::Column::SyncSeq.gt(0))
+        .count(db)
+        .await?;
+    inv.tasks = t_all;
+    inv.total += t_all;
+    inv.synced += t_synced;
+
+    // 3. time_entries
+    let mut te_q = time_entries::Entity::find()
+        .filter(time_entries::Column::OrganizationId.eq(org_id))
+        .filter(time_entries::Column::DeletedAt.is_null());
+    if !can_view_all_time_entries {
+        if let Some(uid) = user_id {
+            te_q = te_q.filter(time_entries::Column::UserId.eq(uid));
+        } else {
+            te_q = te_q.filter(time_entries::Column::Id.eq(Uuid::nil()));
+        }
+    }
+    let te_all = te_q.clone().count(db).await?;
+    let te_synced = te_q
+        .filter(time_entries::Column::SyncSeq.gt(0))
+        .count(db)
+        .await?;
+    inv.time_entries = te_all;
+    inv.total += te_all;
+    inv.synced += te_synced;
+
+    // 4. notes（按可见性过滤）
+    let mut n_q = notes::Entity::find()
+        .filter(notes::Column::OrganizationId.eq(org_id))
+        .filter(notes::Column::DeletedAt.is_null());
+    if let Some(uid) = user_id {
+        n_q = n_q.filter(
+            Condition::any()
+                .add(notes::Column::Visibility.eq("org"))
+                .add(notes::Column::AuthorId.eq(uid)),
+        );
+    } else {
+        n_q = n_q.filter(notes::Column::Visibility.eq("org"));
+    }
+    let n_all = n_q.clone().count(db).await?;
+    let n_synced = n_q.filter(notes::Column::SyncSeq.gt(0)).count(db).await?;
+    inv.notes = n_all;
+    inv.total += n_all;
+    inv.synced += n_synced;
+
+    // 5. settings (scope = "synced")
+    let s_all = settings::Entity::find()
+        .filter(settings::Column::OrganizationId.eq(org_id))
+        .filter(settings::Column::Scope.eq("synced"))
+        .filter(settings::Column::DeletedAt.is_null())
+        .count(db)
+        .await?;
+    let s_synced = settings::Entity::find()
+        .filter(settings::Column::OrganizationId.eq(org_id))
+        .filter(settings::Column::Scope.eq("synced"))
+        .filter(settings::Column::DeletedAt.is_null())
+        .filter(settings::Column::SyncSeq.gt(0))
+        .count(db)
+        .await?;
+    inv.other += s_all;
+    inv.total += s_all;
+    inv.synced += s_synced;
+
+    // 6. note_entity_refs（跳过他人私密笔记的锚点）
+    let mut ref_q = note_entity_refs::Entity::find()
+        .filter(note_entity_refs::Column::OrganizationId.eq(org_id))
+        .filter(note_entity_refs::Column::DeletedAt.is_null());
+    if let Some(uid) = user_id {
+        let hidden_notes = sea_orm::sea_query::Query::select()
+            .column(notes::Column::Id)
+            .from(notes::Entity)
+            .and_where(sea_orm::sea_query::Expr::col(notes::Column::OrganizationId).eq(org_id))
+            .and_where(sea_orm::sea_query::Expr::col(notes::Column::Visibility).eq("private"))
+            .and_where(sea_orm::sea_query::Expr::col(notes::Column::AuthorId).ne(uid))
+            .to_owned();
+        ref_q = ref_q.filter(note_entity_refs::Column::NoteId.not_in_subquery(hidden_notes));
+    } else {
+        let hidden_notes = sea_orm::sea_query::Query::select()
+            .column(notes::Column::Id)
+            .from(notes::Entity)
+            .and_where(sea_orm::sea_query::Expr::col(notes::Column::OrganizationId).eq(org_id))
+            .and_where(sea_orm::sea_query::Expr::col(notes::Column::Visibility).eq("private"))
+            .to_owned();
+        ref_q = ref_q.filter(note_entity_refs::Column::NoteId.not_in_subquery(hidden_notes));
+    }
+    let ref_all = ref_q.clone().count(db).await?;
+    let ref_synced = ref_q
+        .filter(note_entity_refs::Column::SyncSeq.gt(0))
+        .count(db)
+        .await?;
+    inv.other += ref_all;
+    inv.total += ref_all;
+    inv.synced += ref_synced;
+
+    // 7. task_dependencies
+    let td_all = task_dependencies::Entity::find()
+        .filter(task_dependencies::Column::OrganizationId.eq(org_id))
+        .filter(task_dependencies::Column::DeletedAt.is_null())
+        .count(db)
+        .await?;
+    let td_synced = task_dependencies::Entity::find()
+        .filter(task_dependencies::Column::OrganizationId.eq(org_id))
+        .filter(task_dependencies::Column::DeletedAt.is_null())
+        .filter(task_dependencies::Column::SyncSeq.gt(0))
+        .count(db)
+        .await?;
+    inv.other += td_all;
+    inv.total += td_all;
+    inv.synced += td_synced;
+
+    // 8. ai_providers
+    let ap_all = ai_providers::Entity::find()
+        .filter(ai_providers::Column::OrganizationId.eq(org_id))
+        .filter(ai_providers::Column::DeletedAt.is_null())
+        .count(db)
+        .await?;
+    let ap_synced = ai_providers::Entity::find()
+        .filter(ai_providers::Column::OrganizationId.eq(org_id))
+        .filter(ai_providers::Column::DeletedAt.is_null())
+        .filter(ai_providers::Column::SyncSeq.gt(0))
+        .count(db)
+        .await?;
+    inv.other += ap_all;
+    inv.total += ap_all;
+    inv.synced += ap_synced;
+
+    // 9–12. habits / habit_logs / rewards / gamification_profiles（按用户隔离）
+    if let Some(uid) = user_id {
+        let h_all = habits::Entity::find()
+            .filter(habits::Column::OrganizationId.eq(org_id))
+            .filter(habits::Column::UserId.eq(uid))
+            .filter(habits::Column::DeletedAt.is_null())
+            .count(db)
+            .await?;
+        let h_synced = habits::Entity::find()
+            .filter(habits::Column::OrganizationId.eq(org_id))
+            .filter(habits::Column::UserId.eq(uid))
+            .filter(habits::Column::DeletedAt.is_null())
+            .filter(habits::Column::SyncSeq.gt(0))
+            .count(db)
+            .await?;
+        inv.other += h_all;
+        inv.total += h_all;
+        inv.synced += h_synced;
+
+        let hl_all = habit_logs::Entity::find()
+            .filter(habit_logs::Column::OrganizationId.eq(org_id))
+            .filter(habit_logs::Column::UserId.eq(uid))
+            .filter(habit_logs::Column::DeletedAt.is_null())
+            .count(db)
+            .await?;
+        let hl_synced = habit_logs::Entity::find()
+            .filter(habit_logs::Column::OrganizationId.eq(org_id))
+            .filter(habit_logs::Column::UserId.eq(uid))
+            .filter(habit_logs::Column::DeletedAt.is_null())
+            .filter(habit_logs::Column::SyncSeq.gt(0))
+            .count(db)
+            .await?;
+        inv.other += hl_all;
+        inv.total += hl_all;
+        inv.synced += hl_synced;
+
+        let rw_all = rewards::Entity::find()
+            .filter(rewards::Column::OrganizationId.eq(org_id))
+            .filter(rewards::Column::UserId.eq(uid))
+            .filter(rewards::Column::DeletedAt.is_null())
+            .count(db)
+            .await?;
+        let rw_synced = rewards::Entity::find()
+            .filter(rewards::Column::OrganizationId.eq(org_id))
+            .filter(rewards::Column::UserId.eq(uid))
+            .filter(rewards::Column::DeletedAt.is_null())
+            .filter(rewards::Column::SyncSeq.gt(0))
+            .count(db)
+            .await?;
+        inv.other += rw_all;
+        inv.total += rw_all;
+        inv.synced += rw_synced;
+
+        let gp_all = gamification_profiles::Entity::find()
+            .filter(gamification_profiles::Column::OrganizationId.eq(org_id))
+            .filter(gamification_profiles::Column::UserId.eq(uid))
+            .filter(gamification_profiles::Column::DeletedAt.is_null())
+            .count(db)
+            .await?;
+        let gp_synced = gamification_profiles::Entity::find()
+            .filter(gamification_profiles::Column::OrganizationId.eq(org_id))
+            .filter(gamification_profiles::Column::UserId.eq(uid))
+            .filter(gamification_profiles::Column::DeletedAt.is_null())
+            .filter(gamification_profiles::Column::SyncSeq.gt(0))
+            .count(db)
+            .await?;
+        inv.other += gp_all;
+        inv.total += gp_all;
+        inv.synced += gp_synced;
+    }
+
+    inv.pending_push = inv.total.saturating_sub(inv.synced);
+    Ok(inv)
+}
+
+/// 统计远端组织同步状态（远程实体总数/明细、最新 `seq`、相对 `since_seq` 的待拉取变更数及可见 open 冲突数）。
+pub async fn compute_remote_sync_status<C>(
+    db: &C,
+    org_id: Id,
+    since_seq: i64,
+    user_id: Option<Id>,
+    can_view_all_time_entries: bool,
+) -> KejianResult<RemoteSyncStatus>
+where
+    C: ConnectionTrait,
+{
+    let inventory =
+        compute_sync_inventory(db, org_id, user_id, can_view_all_time_entries).await?;
+    let latest_seq = change_log::Entity::find()
+        .filter(change_log::Column::OrganizationId.eq(org_id))
+        .order_by_desc(change_log::Column::Seq)
+        .one(db)
+        .await?
+        .map(|r| r.seq)
+        .unwrap_or(0);
+    let pending_pull_changes = change_log::Entity::find()
+        .filter(change_log::Column::OrganizationId.eq(org_id))
+        .filter(change_log::Column::Seq.gt(since_seq.max(0)))
+        .filter(change_log::Column::Version.gt(0))
+        .count(db)
+        .await?;
+
+    let conflict_rows = sync_conflicts::Entity::find()
+        .filter(sync_conflicts::Column::OrganizationId.eq(org_id))
+        .filter(sync_conflicts::Column::Status.eq("open"))
+        .all(db)
+        .await?;
+    let open_conflicts = conflict_rows
+        .into_iter()
+        .filter(|m| {
+            if m.entity_type != "note" {
+                return true;
+            }
+            let author = [Some(&m.local_json), Some(&m.remote_json), m.base_json.as_ref()]
+                .into_iter()
+                .flatten()
+                .find(|p| p.get("visibility").and_then(Value::as_str) == Some("private"))
+                .and_then(|p| p.get("author_id").and_then(Value::as_str))
+                .and_then(|a| Uuid::parse_str(a).ok());
+            match (author, user_id) {
+                (Some(a), Some(viewer)) => a == viewer,
+                (Some(_), None) => false,
+                (None, _) => true,
+            }
+        })
+        .count() as u64;
+
+    Ok(RemoteSyncStatus {
+        organization_id: org_id,
+        inventory,
+        latest_seq,
+        pending_pull_changes,
+        open_conflicts,
+    })
 }

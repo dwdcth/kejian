@@ -25,7 +25,7 @@ use kejian_notes::fdl_core::editor::core::{ordered_marker, ordered_number, Pos, 
 use kejian_notes::fdl_core::model::{Align, Block, BlockId, BlockKind, Inline, Marks, RichText, Table};
 use kejian_notes::fdl_core::palette;
 use kejian_notes::database::{self, FieldType, Value as DbValue, ViewKind};
-use kejian_notes::image_store::storage_rel_from_url;
+use kejian_notes::image_store::{find_inline_markdown_images, storage_rel_from_url};
 use kejian_notes::rich_editor::{slash_items, Countdown};
 use kejian_notes::{
     code_lang_display_label, detect_code_lang, detect_diagram_kind, diagram_kind_label,
@@ -44,7 +44,10 @@ const PAD_TOP: f32 = 16.0;
 const PAD_BOTTOM: f32 = 24.0;
 const INDENT_STEP: f32 = 22.0;
 const MIN_CANVAS_H: f32 = 500.0;
-const MAX_IMG_CACHE: usize = 32;
+const MAX_IMG_CACHE: usize = 256;
+const MAX_IMG_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_IMG_DECODE_DIM: u32 = 2048;
+const MAX_IMG_MAX_DIM: u32 = 16_384;
 const MAX_HIGHLIGHT_CACHE: usize = 256;
 const MAX_MATH_CACHE: usize = 256;
 const MAX_DIAGRAM_CACHE: usize = 64;
@@ -53,8 +56,11 @@ const MAX_DIAGRAM_LAST_READY: usize = 64;
 const DIAGRAM_EDIT_DEBOUNCE_MS: u64 = 300;
 const MAX_IMG_DEFAULT_HEIGHT: f32 = 360.0;
 const MAX_IMG_RESIZED_HEIGHT: f32 = 760.0;
+const MAX_INLINE_IMG_HEIGHT: f32 = 260.0;
+const MAX_TABLE_INLINE_IMG_HEIGHT: f32 = 180.0;
+const MAX_TABLE_IMG_HEIGHT: f32 = 180.0;
 const MIN_IMG_WIDTH: f32 = 80.0;
-const MAX_IMG_PIXELS: u64 = 16_000_000;
+const MAX_IMG_PIXELS: u64 = 33_554_432;
 const MAX_CLIPBOARD_PNG_BYTES: usize = 8 * 1024 * 1024;
 const BLOCK_GAP: f32 = 6.0;
 
@@ -76,6 +82,9 @@ pub enum CanvasAction {
     },
     OpenWikiLink {
         title: String,
+    },
+    OpenLink {
+        url: String,
     },
     OpenFindBar,
     OpenFindReplaceBar,
@@ -139,6 +148,7 @@ pub struct NoteCanvasState {
     layout_cache: Option<VisualLayout>,
     layout_key: Option<LayoutKey>,
     layout_dirty: bool,
+    layout_rev: u64,
     total_height: f32,
     preedit: String,
     preedit_cursor: Option<(usize, usize)>,
@@ -166,7 +176,13 @@ pub struct NoteCanvasState {
     hovered_block_menu_idx: Option<usize>,
     hovered_bubble_idx: Option<usize>,
     hovered_img_bar_idx: Option<usize>,
-    wikilink_candidates: Vec<(kejian_core::Id, String)>,
+    wikilink_candidates: Arc<Vec<(kejian_core::Id, String, String)>>,
+    wikilink_candidates_rev: u64,
+    wikilink_spellings_cache: std::cell::RefCell<(
+        u64,
+        Vec<Option<kejian_notes::fdl_core::spell::Spelling>>,
+    )>,
+    wikilink_filter_cache: std::cell::RefCell<(u64, String, Vec<(String, String, bool)>)>,
     wikilink_selected_idx: usize,
     wikilink_scroll_top: usize,
     wikilink_wheel_accum: f32,
@@ -184,6 +200,8 @@ pub struct NoteCanvasState {
     find_query: String,
     find_active_idx: usize,
     image_cache: ImageCache,
+    active_note_images: HashSet<String>,
+    allow_remote_images: bool,
     highlight_cache: HashMap<(BlockId, u64), Vec<CodeHighlightSpan>>,
     math_cache: HashMap<u64, Result<RasterizedMathBitmap, String>>,
     diagram_cache: HashMap<u64, DiagramCacheEntry>,
@@ -198,6 +216,8 @@ pub struct NoteCanvasState {
     pending_image_requests: Vec<String>,
     editing_eq_preview: Option<(Pos, String)>,
     last_dpr_tenths: u16,
+    last_synced_height: f32,
+    height_sync_needed: bool,
 }
 
 enum DiagramCacheEntry {
@@ -209,6 +229,14 @@ enum DiagramCacheEntry {
 #[derive(Clone)]
 struct InlineMathDraw {
     cache_key: u64,
+    w: f32,
+    h: f32,
+    baseline_y: f32,
+}
+
+#[derive(Clone)]
+struct InlineImageDraw {
+    url: String,
     w: f32,
     h: f32,
     baseline_y: f32,
@@ -244,6 +272,11 @@ struct CodeActionHit {
 struct WikiLinkHit {
     rect: Rect,
     target: String,
+}
+
+struct LinkHit {
+    rect: Rect,
+    url: String,
 }
 
 struct EquationHit {
@@ -363,6 +396,8 @@ struct LayoutKey {
     width_px: i32,
     dark: bool,
     eq_preview_hash: u64,
+    inline_img_caret_hash: u64,
+    allow_remote_images: bool,
     active_diagram_block: Option<BlockId>,
     force_src_hash: u64,
     preedit: String,
@@ -385,9 +420,18 @@ enum ImageCacheEntry {
 struct ImageCache {
     entries: HashMap<String, ImageCacheEntry>,
     order: VecDeque<String>,
+    total_bytes: usize,
+    ready_count: usize,
 }
 
 impl ImageCache {
+    fn entry_bytes(entry: &ImageCacheEntry) -> usize {
+        match entry {
+            ImageCacheEntry::Ready(img) => img.rgba.len(),
+            ImageCacheEntry::Pending | ImageCacheEntry::Missing => 0,
+        }
+    }
+
     fn touch(&mut self, url: &str) {
         if self.order.back().map(String::as_str) != Some(url) {
             if let Some(pos) = self.order.iter().position(|k| k == url) {
@@ -398,16 +442,78 @@ impl ImageCache {
         }
     }
 
-    fn evict_if_needed(&mut self, incoming_key: &str) {
-        while self.order.len() >= MAX_IMG_CACHE {
-            if let Some(oldest) = self.order.pop_front() {
-                if oldest == incoming_key {
-                    self.order.push_back(oldest);
-                    break;
+    fn evict_if_needed(
+        &mut self,
+        incoming_key: &str,
+        incoming_bytes: usize,
+        protected: &HashSet<String>,
+    ) {
+        if incoming_bytes == 0 {
+            return;
+        }
+        // 第一轮：仅淘汰非当前笔记活跃集、非 Pending 的最旧条目
+        let mut idx = 0usize;
+        while (self.ready_count >= MAX_IMG_CACHE
+            || self.total_bytes.saturating_add(incoming_bytes) > MAX_IMG_CACHE_BYTES)
+            && idx < self.order.len()
+        {
+            let can_evict = {
+                let k = &self.order[idx];
+                k != incoming_key
+                    && !protected.contains(k)
+                    && !matches!(self.entries.get(k), Some(ImageCacheEntry::Pending))
+            };
+            if can_evict {
+                if let Some(key) = self.order.remove(idx)
+                    && let Some(removed) = self.entries.remove(&key)
+                {
+                    if matches!(removed, ImageCacheEntry::Ready(_)) {
+                        self.ready_count = self.ready_count.saturating_sub(1);
+                    }
+                    self.total_bytes = self.total_bytes.saturating_sub(Self::entry_bytes(&removed));
                 }
-                self.entries.remove(&oldest);
+            } else {
+                idx += 1;
             }
         }
+        // 第二轮：仅在硬字节预算仍超限时淘汰当前笔记中最旧的 Ready 条目（防 OOM）
+        let mut idx2 = 0usize;
+        while self.total_bytes.saturating_add(incoming_bytes) > MAX_IMG_CACHE_BYTES
+            && idx2 < self.order.len()
+        {
+            let can_evict = {
+                let k = &self.order[idx2];
+                k != incoming_key && matches!(self.entries.get(k), Some(ImageCacheEntry::Ready(_)))
+            };
+            if can_evict {
+                if let Some(key) = self.order.remove(idx2)
+                    && let Some(removed) = self.entries.remove(&key)
+                {
+                    self.ready_count = self.ready_count.saturating_sub(1);
+                    self.total_bytes = self.total_bytes.saturating_sub(Self::entry_bytes(&removed));
+                }
+            } else {
+                idx2 += 1;
+            }
+        }
+    }
+
+    fn insert_entry(&mut self, url: String, entry: ImageCacheEntry) {
+        let new_bytes = Self::entry_bytes(&entry);
+        let new_is_ready = matches!(entry, ImageCacheEntry::Ready(_));
+        if let Some(old) = self.entries.insert(url.clone(), entry) {
+            if matches!(old, ImageCacheEntry::Ready(_)) {
+                self.ready_count = self.ready_count.saturating_sub(1);
+            }
+            self.total_bytes = self.total_bytes.saturating_sub(Self::entry_bytes(&old));
+            self.touch(&url);
+        } else {
+            self.order.push_back(url);
+        }
+        if new_is_ready {
+            self.ready_count += 1;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
     }
 
     fn get_dims_or_queue(
@@ -415,6 +521,7 @@ impl ImageCache {
         url: &str,
         sync_load: bool,
         pending: &mut Vec<String>,
+        protected: &HashSet<String>,
     ) -> Option<(u32, u32)> {
         if let Some(entry) = self.entries.get(url) {
             let dims = match entry {
@@ -427,9 +534,9 @@ impl ImageCache {
         if sync_load {
             let decoded = load_storage_image(url);
             let dims = decoded.as_ref().map(|img| (img.width, img.height));
-            self.evict_if_needed(url);
-            self.order.push_back(url.to_string());
-            self.entries.insert(
+            let incoming_bytes = decoded.as_ref().map_or(0, |img| img.rgba.len());
+            self.evict_if_needed(url, incoming_bytes, protected);
+            self.insert_entry(
                 url.to_string(),
                 match decoded {
                     Some(img) => ImageCacheEntry::Ready(img),
@@ -438,19 +545,21 @@ impl ImageCache {
             );
             return dims;
         }
-        self.evict_if_needed(url);
-        self.order.push_back(url.to_string());
-        self.entries.insert(url.to_string(), ImageCacheEntry::Pending);
+        self.insert_entry(url.to_string(), ImageCacheEntry::Pending);
         pending.push(url.to_string());
         None
     }
 
-    fn apply_decoded(&mut self, url: String, decoded: Option<(u32, u32, Vec<u8>)>) {
-        if !self.entries.contains_key(&url) {
-            self.evict_if_needed(&url);
-            self.order.push_back(url.clone());
-        } else {
-            self.touch(&url);
+    fn apply_decoded(
+        &mut self,
+        url: String,
+        decoded: Option<(u32, u32, Vec<u8>)>,
+        protected: &HashSet<String>,
+    ) {
+        let incoming_bytes = decoded.as_ref().map_or(0, |(_, _, rgba)| rgba.len());
+        let prev_bytes = self.entries.get(&url).map_or(0, Self::entry_bytes);
+        if incoming_bytes > prev_bytes {
+            self.evict_if_needed(&url, incoming_bytes.saturating_sub(prev_bytes), protected);
         }
         let entry = match decoded {
             Some((width, height, rgba)) => ImageCacheEntry::Ready(DecodedImage {
@@ -460,7 +569,25 @@ impl ImageCache {
             }),
             None => ImageCacheEntry::Missing,
         };
-        self.entries.insert(url, entry);
+        self.insert_entry(url, entry);
+    }
+
+    fn is_pending(&self, url: &str) -> bool {
+        matches!(self.entries.get(url), Some(ImageCacheEntry::Pending))
+    }
+
+    fn remove_if_pending(&mut self, url: &str) {
+        if matches!(self.entries.get(url), Some(ImageCacheEntry::Pending)) {
+            self.entries.remove(url);
+            if let Some(pos) = self.order.iter().position(|k| k == url) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn ready_count(&self) -> usize {
+        self.ready_count
     }
 
     fn get_cached(&self, url: &str) -> Option<&DecodedImage> {
@@ -475,18 +602,40 @@ impl ImageCache {
         self.order.retain(|k| self.entries.contains_key(k));
     }
 
+    fn clear_remote_and_missing(&mut self) {
+        let mut new_bytes = 0usize;
+        let mut new_ready = 0usize;
+        self.entries.retain(|k, v| {
+            let drop = crate::remote_image::is_remote_image_url(k)
+                || matches!(v, ImageCacheEntry::Missing);
+            if !drop {
+                new_bytes = new_bytes.saturating_add(Self::entry_bytes(v));
+                if matches!(v, ImageCacheEntry::Ready(_)) {
+                    new_ready += 1;
+                }
+            }
+            !drop
+        });
+        self.order.retain(|k| self.entries.contains_key(k));
+        self.total_bytes = new_bytes;
+        self.ready_count = new_ready;
+    }
+
     fn clear_all(&mut self) {
         self.entries.clear();
         self.entries.shrink_to_fit();
         self.order.clear();
         self.order.shrink_to_fit();
+        self.total_bytes = 0;
+        self.ready_count = 0;
     }
 
     #[cfg(any(test, debug_assertions))]
     fn insert_rgba(&mut self, url: &str, width: u32, height: u32, rgba: Vec<u8>) {
-        self.evict_if_needed(url);
-        self.order.push_back(url.to_string());
-        self.entries.insert(
+        let incoming_bytes = rgba.len();
+        let empty = HashSet::new();
+        self.evict_if_needed(url, incoming_bytes, &empty);
+        self.insert_entry(
             url.to_string(),
             ImageCacheEntry::Ready(DecodedImage {
                 width,
@@ -497,28 +646,106 @@ impl ImageCache {
     }
 }
 
-/// 供后台 worker `spawn_blocking` 调用的图片解码函数（安全校验路径与像素上限）。
+/// 供后台 worker `spawn_blocking` 调用的图片解码函数（安全校验路径、像素上限与超长边降采样）。
 pub(crate) fn decode_storage_image_raw(url: &str) -> Option<(u32, u32, Vec<u8>)> {
     load_storage_image(url).map(|img| (img.width, img.height, img.rgba))
 }
 
-fn load_storage_image(url: &str) -> Option<DecodedImage> {
-    let rel = storage_rel_from_url(url)?;
-    let bytes = kejian_core::storage::Storage::default()
-        .get("local", rel)
-        .ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
+/// 供后台 worker 解码远端或缓存图片字节（复用统一的像素上限与降采样逻辑）。
+pub(crate) fn decode_image_bytes_raw(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    match decode_image_bytes(bytes, ext_hint) {
+        Ok(img) => Some((img.width, img.height, img.rgba)),
+        Err(err) => {
+            tracing::warn!("解码图片字节失败 ext={ext_hint:?}: {err}");
+            None
+        }
+    }
+}
+
+fn is_renderable_image_url(url: &str, allow_remote: bool) -> bool {
+    storage_rel_from_url(url).is_some()
+        || (allow_remote && crate::remote_image::is_remote_image_url(url))
+}
+
+fn image_format_from_ext(ext: &str) -> Option<image::ImageFormat> {
+    match ext.to_ascii_lowercase().as_str() {
+        "webp" => Some(image::ImageFormat::WebP),
+        "png" => Some(image::ImageFormat::Png),
+        "jpg" | "jpeg" => Some(image::ImageFormat::Jpeg),
+        "gif" => Some(image::ImageFormat::Gif),
+        "bmp" => Some(image::ImageFormat::Bmp),
+        "ico" => Some(image::ImageFormat::Ico),
+        "tif" | "tiff" => Some(image::ImageFormat::Tiff),
+        _ => None,
+    }
+}
+
+fn decode_image_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Result<DecodedImage, String> {
+    if bytes.is_empty() {
+        return Err("图片内容为空".to_string());
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMG_MAX_DIM);
+    limits.max_image_height = Some(MAX_IMG_MAX_DIM);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("识别图片格式失败：{e}"))?;
+    if reader.format().is_none()
+        && let Some(fmt) = ext_hint.and_then(image_format_from_ext)
+    {
+        reader.set_format(fmt);
+    }
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("解码图片失败：{e}"))?;
     let w = img.width();
     let h = img.height();
-    if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > MAX_IMG_PIXELS {
-        return None;
+    if w == 0
+        || h == 0
+        || w > MAX_IMG_MAX_DIM
+        || h > MAX_IMG_MAX_DIM
+        || u64::from(w) * u64::from(h) > MAX_IMG_PIXELS
+    {
+        return Err(format!("图片尺寸超出限制：{w}x{h}"));
     }
+    let img = if w > MAX_IMG_DECODE_DIM || h > MAX_IMG_DECODE_DIM {
+        img.resize(
+            MAX_IMG_DECODE_DIM,
+            MAX_IMG_DECODE_DIM,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
     let rgba = img.to_rgba8();
-    Some(DecodedImage {
+    Ok(DecodedImage {
         width: rgba.width(),
         height: rgba.height(),
         rgba: rgba.into_raw(),
     })
+}
+
+fn load_storage_image(url: &str) -> Option<DecodedImage> {
+    let rel = storage_rel_from_url(url)?;
+    let bytes = match kejian_core::storage::Storage::default().get("local", rel) {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!("加载笔记图片失败 url={url}: {err}");
+            return None;
+        }
+    };
+    let ext_hint = rel.rsplit_once('.').map(|(_, ext)| ext);
+    match decode_image_bytes(&bytes, ext_hint) {
+        Ok(img) => Some(img),
+        Err(err) => {
+            tracing::warn!("解码笔记图片失败 url={url}: {err}");
+            None
+        }
+    }
 }
 
 /// 文本片段及其逐字符精确 X 坐标（画布局部坐标），供无 `Frame` 的 `handle_ui` 精准命中测试。
@@ -534,6 +761,7 @@ struct StyledSegment {
     code_pad: bool,
     fg_override: Option<Color>,
     inline_math: Option<InlineMathDraw>,
+    inline_image: Option<InlineImageDraw>,
     /// `(block_byte_offset, local_x)` 递增序列，首项为 `(byte_start, x)`，末项为 `(byte_end, x + w)`。
     stops: Vec<(usize, f32)>,
 }
@@ -847,6 +1075,7 @@ struct VisualLayout {
     cells: Vec<CellHit>,
     images: Vec<ImageHit>,
     wikilinks: Vec<WikiLinkHit>,
+    links: Vec<LinkHit>,
     equations: Vec<EquationHit>,
     tocs: Vec<TocHit>,
     db_hits: Vec<DbWidgetHit>,
@@ -987,9 +1216,48 @@ impl NoteCanvasState {
         self.invalidate_layout();
     }
 
+    pub fn set_allow_remote_images(&mut self, allow: bool) {
+        if self.allow_remote_images != allow {
+            self.allow_remote_images = allow;
+            self.invalidate_layout();
+        }
+    }
+
+    pub fn clear_remote_image_cache(&mut self) {
+        self.image_cache.clear_remote_and_missing();
+        self.invalidate_layout();
+    }
+
+    pub fn replace_image_url(&mut self, from_url: &str, to_url: &str) -> bool {
+        let changed = self.session.replace_image_url(from_url, to_url);
+        if changed {
+            if self.active_note_images.remove(from_url) {
+                self.active_note_images.insert(to_url.to_string());
+            }
+            self.invalidate_layout();
+        }
+        changed
+    }
+
+    pub fn mark_synced_image_url_replaced(&mut self, title: &str, from_url: &str, to_url: &str) {
+        if let Some(updated) = kejian_notes::rewrite_note_image_url(
+            &self.last_synced_md,
+            self.format,
+            from_url,
+            to_url,
+        ) {
+            self.loaded_source_fingerprint = (
+                self.note_id,
+                Self::source_fingerprint(title, &updated, self.format),
+            );
+            self.last_synced_md = updated;
+        }
+    }
+
     /// 关窗退居托盘时释放全部可重建的渲染/解码/检索/候选缓存与瞬态交互状态，保留编辑会话与脏标记。
     pub fn release_render_caches(&mut self) {
         self.image_cache.clear_all();
+        self.active_note_images.clear();
         self.highlight_cache.clear();
         self.highlight_cache.shrink_to_fit();
         self.math_cache.clear();
@@ -1005,9 +1273,12 @@ impl NoteCanvasState {
         self.active_diagram_keys.shrink_to_fit();
         self.pending_diagram_requests.clear();
         self.pending_image_requests.clear();
+        self.last_synced_height = 0.0;
+        self.height_sync_needed = false;
         self.layout_cache = None;
         self.layout_key = None;
         self.layout_dirty = true;
+        self.layout_rev = self.layout_rev.wrapping_add(1).max(1);
         self.db_parse_cache.clear();
         self.db_parse_cache.shrink_to_fit();
         self.find_matches_cache.0 = u64::MAX;
@@ -1015,8 +1286,10 @@ impl NoteCanvasState {
         self.find_matches_cache.1.shrink_to_fit();
         self.find_matches_cache.2.clear();
         self.find_matches_cache.2.shrink_to_fit();
-        self.wikilink_candidates.clear();
-        self.wikilink_candidates.shrink_to_fit();
+        self.wikilink_candidates = Arc::new(Vec::new());
+        self.wikilink_candidates_rev = 0;
+        *self.wikilink_spellings_cache.borrow_mut() = (u64::MAX, Vec::new());
+        *self.wikilink_filter_cache.borrow_mut() = (u64::MAX, String::new(), Vec::new());
         self.open_block_menu = None;
         self.open_block_menu_pos = None;
         self.open_lang_picker = None;
@@ -1093,6 +1366,7 @@ impl NoteCanvasState {
             layout_cache: None,
             layout_key: None,
             layout_dirty: true,
+            layout_rev: 1,
             total_height: MIN_CANVAS_H,
             preedit: String::new(),
             preedit_cursor: None,
@@ -1120,7 +1394,10 @@ impl NoteCanvasState {
             hovered_block_menu_idx: None,
             hovered_bubble_idx: None,
             hovered_img_bar_idx: None,
-            wikilink_candidates: Vec::new(),
+            wikilink_candidates: Arc::new(Vec::new()),
+            wikilink_candidates_rev: 0,
+            wikilink_spellings_cache: std::cell::RefCell::new((u64::MAX, Vec::new())),
+            wikilink_filter_cache: std::cell::RefCell::new((u64::MAX, String::new(), Vec::new())),
             wikilink_selected_idx: 0,
             wikilink_scroll_top: 0,
             wikilink_wheel_accum: 0.0,
@@ -1138,6 +1415,8 @@ impl NoteCanvasState {
             find_query: String::new(),
             find_active_idx: 0,
             image_cache: ImageCache::default(),
+            active_note_images: HashSet::new(),
+            allow_remote_images: true,
             highlight_cache: HashMap::new(),
             math_cache: HashMap::new(),
             diagram_cache: HashMap::new(),
@@ -1152,6 +1431,8 @@ impl NoteCanvasState {
             pending_image_requests: Vec::new(),
             editing_eq_preview: None,
             last_dpr_tenths: 10,
+            last_synced_height: 0.0,
+            height_sync_needed: false,
         }
     }
 
@@ -1235,9 +1516,15 @@ impl NoteCanvasState {
         std::mem::take(&mut self.pending_image_requests)
     }
 
+    /// 异步图片解码或重排撑高文档后通知宿主在下帧同步滚动容器高度。
+    pub fn take_height_sync_needed(&mut self) -> bool {
+        std::mem::take(&mut self.height_sync_needed)
+    }
+
     /// 接收后台异步解码完成的图片位图并触发重绘。
     pub fn apply_decoded_image(&mut self, url: String, decoded: Option<(u32, u32, Vec<u8>)>) {
-        self.image_cache.apply_decoded(url, decoded);
+        self.image_cache
+            .apply_decoded(url, decoded, &self.active_note_images);
         self.invalidate_layout();
     }
 
@@ -1275,6 +1562,34 @@ impl NoteCanvasState {
             pos.block.hash(&mut h);
             pos.offset.hash(&mut h);
             src.hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn inline_img_caret_hash(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        if self.focused && !self.read_only {
+            let head = self.session.core().sel.head;
+            if let Some(blk) = self.session.core().block(head.block)
+                && blk.text.text.contains("![")
+            {
+                let inside = find_inline_markdown_images(&blk.text.text)
+                    .into_iter()
+                    .any(|img| {
+                        is_renderable_image_url(img.url, self.allow_remote_images)
+                            && head.offset > img.byte_start
+                            && head.offset < img.byte_end
+                    });
+                inside.hash(&mut h);
+                if inside {
+                    head.block.hash(&mut h);
+                    head.offset.hash(&mut h);
+                }
+            } else {
+                false.hash(&mut h);
+            }
         } else {
             false.hash(&mut h);
         }
@@ -1356,7 +1671,12 @@ impl NoteCanvasState {
             self.diagram_force_source.clear();
             self.highlight_cache.clear();
             self.pending_diagram_requests.clear();
-            self.pending_image_requests.clear();
+            for unsent in self.pending_image_requests.drain(..) {
+                self.image_cache.remove_if_pending(&unsent);
+            }
+            self.active_note_images.clear();
+            self.last_synced_height = 0.0;
+            self.height_sync_needed = false;
         }
         self.hovered_widget_key = 0;
         self.find_matches_cache.0 = u64::MAX;
@@ -1399,6 +1719,9 @@ impl NoteCanvasState {
     /// 计算确定性画布绘制版本号（供 `custom_area.revision(...)` 跳过静止帧全量重绘）。
     pub fn paint_rev(&self, dark: bool) -> u64 {
         let mut h = DefaultHasher::new();
+        self.note_id.hash(&mut h);
+        self.loaded_source_fingerprint.hash(&mut h);
+        self.layout_rev.hash(&mut h);
         self.session.revision().hash(&mut h);
         let sel = self.session.core().sel;
         sel.anchor.block.hash(&mut h);
@@ -1449,6 +1772,8 @@ impl NoteCanvasState {
         self.diagram_rev.hash(&mut h);
         self.last_dpr_tenths.hash(&mut h);
         self.eq_preview_hash().hash(&mut h);
+        self.inline_img_caret_hash().hash(&mut h);
+        self.allow_remote_images.hash(&mut h);
         self.active_diagram_block().hash(&mut h);
         self.force_src_hash().hash(&mut h);
         self.layout_dirty.hash(&mut h);
@@ -1572,7 +1897,28 @@ impl NoteCanvasState {
     }
 
     pub fn set_wikilink_candidates(&mut self, items: Vec<(kejian_core::Id, String)>) {
+        let prepared: Vec<(kejian_core::Id, String, String)> = items
+            .into_iter()
+            .map(|(id, title)| {
+                let lower = title.to_lowercase();
+                (id, title, lower)
+            })
+            .collect();
+        self.wikilink_candidates = Arc::new(prepared);
+        self.wikilink_candidates_rev = self.wikilink_candidates_rev.wrapping_add(1).max(1);
+        self.wikilink_spellings_cache.borrow_mut().0 = u64::MAX;
+        self.wikilink_filter_cache.borrow_mut().0 = u64::MAX;
+    }
+
+    pub fn set_wikilink_candidates_shared(
+        &mut self,
+        rev: u64,
+        items: Arc<Vec<(kejian_core::Id, String, String)>>,
+    ) {
         self.wikilink_candidates = items;
+        self.wikilink_candidates_rev = rev;
+        self.wikilink_spellings_cache.borrow_mut().0 = u64::MAX;
+        self.wikilink_filter_cache.borrow_mut().0 = u64::MAX;
     }
 
     pub fn wikilink_menu_visible(&self) -> bool {
@@ -1711,6 +2057,56 @@ impl NoteCanvasState {
         self.invalidate_layout();
     }
 
+    /// 供无头测试通过生产 `decode_image_bytes` 解码真实图片字节（如 WebP）并写入缓存。
+    #[cfg(any(test, debug_assertions))]
+    pub fn seed_test_image_bytes(
+        &mut self,
+        url: &str,
+        bytes: &[u8],
+        ext_hint: Option<&str>,
+    ) -> Result<(u32, u32), String> {
+        let img = decode_image_bytes(bytes, ext_hint)?;
+        let dims = (img.width, img.height);
+        self.image_cache
+            .insert_rgba(url, img.width, img.height, img.rgba);
+        self.invalidate_layout();
+        Ok(dims)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn inline_image_rects(&self) -> Vec<(String, Rect)> {
+        let Some(layout) = &self.layout_cache else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in &layout.lines {
+            for seg in &line.segments {
+                if let Some(ref img) = seg.inline_image {
+                    out.push((
+                        img.url.clone(),
+                        Rect::new(seg.x, line.baseline - img.baseline_y, img.w, img.h),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn image_decor_rects(&self) -> Vec<(String, Option<Rect>)> {
+        let Some(layout) = &self.layout_cache else {
+            return Vec::new();
+        };
+        layout
+            .decors
+            .iter()
+            .filter_map(|d| match d {
+                DrawDecor::ImageItem { url, img_rect, .. } => Some((url.clone(), *img_rect)),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn slash_overlay_card(&self) -> Option<Rect> {
         self.compute_slash_overlay(self.last_canvas_w)
             .map(|g| g.card)
@@ -1820,6 +2216,7 @@ impl NoteCanvasState {
 
     pub fn invalidate_layout(&mut self) {
         self.layout_dirty = true;
+        self.layout_rev = self.layout_rev.wrapping_add(1).max(1);
         self.layout_key = None;
     }
 
@@ -2047,6 +2444,10 @@ impl NoteCanvasState {
                             || b.checkbox_rect.is_some_and(|r| r.contains(px, py))
                             || b.timer_rect.is_some_and(|r| r.contains(px, py))
                     }) || layout.wikilinks.iter().any(|w| w.rect.contains(px, py))
+                        || layout.links.iter().any(|l| {
+                            l.rect.contains(px, py)
+                                && (l.url.starts_with("/storage/local/") || self.read_only)
+                        })
                         || eq_hov.is_some()
                         || code_hov.is_some()
                         || toc_hov.is_some()
@@ -2079,7 +2480,7 @@ impl NoteCanvasState {
                 self.dragging_selection = false;
                 self.desired_x = None;
                 if let Some((px, py)) = local_ptr {
-                    self.handle_pointer_press(px, py, &mut actions);
+                    self.handle_pointer_press(px, py, ui.input().command, &mut actions);
                 }
             } else if let Some(mut drag) = self.resizing_image
                 && let Some((px, _py)) = local_ptr
@@ -2420,7 +2821,13 @@ impl NoteCanvasState {
         self.wikilink_scroll_top = self.wikilink_scroll_top.min(max_top);
     }
 
-    fn handle_pointer_press(&mut self, px: f32, py: f32, actions: &mut Vec<CanvasAction>) {
+    fn handle_pointer_press(
+        &mut self,
+        px: f32,
+        py: f32,
+        link_mod: bool,
+        actions: &mut Vec<CanvasAction>,
+    ) {
         // 0. 浮层命中优先：代码语言下拉框 -> 斜杠下拉菜单 -> 块操作菜单 -> 选区格式气泡
         if let Some(lp) = self.compute_lang_picker_overlay(self.last_canvas_w) {
             if let Some(track) = lp.scrollbar_track
@@ -2974,6 +3381,7 @@ impl NoteCanvasState {
                     || b.checkbox_rect.is_some_and(|r| r.contains(px, py))
                     || b.timer_rect.is_some_and(|r| r.contains(px, py))
             }) || layout.wikilinks.iter().any(|w| w.rect.contains(px, py))
+                || layout.links.iter().any(|l| l.rect.contains(px, py))
                 || layout.cells.iter().any(|c| c.rect.contains(px, py));
 
             if !has_text_line_here && !has_interactive_hit {
@@ -3032,6 +3440,7 @@ impl NoteCanvasState {
                 anchor_id: Option<String>,
             },
             WikiLink(String),
+            Link(String),
             Caret(Pos),
             None,
         }
@@ -3077,6 +3486,11 @@ impl NoteCanvasState {
                 }
             } else if let Some(w) = layout.wikilinks.iter().rev().find(|w| w.rect.contains(px, py)) {
                 HitAction::WikiLink(w.target.clone())
+            } else if let Some(l) = layout.links.iter().rev().find(|l| {
+                l.rect.contains(px, py)
+                    && (l.url.starts_with("/storage/local/") || self.read_only || link_mod)
+            }) {
+                HitAction::Link(l.url.clone())
             } else if let Some(pos) = layout.hit_pos(px, py) {
                 HitAction::Caret(pos)
             } else {
@@ -3098,6 +3512,11 @@ impl NoteCanvasState {
                 self.open_block_menu = None;
                 self.pending_caret_scroll = false;
                 actions.push(CanvasAction::OpenWikiLink { title });
+            }
+            HitAction::Link(url) => {
+                self.open_block_menu = None;
+                self.pending_caret_scroll = false;
+                actions.push(CanvasAction::OpenLink { url });
             }
             HitAction::Gutter(block_id) => {
                 if self.read_only {
@@ -4056,6 +4475,8 @@ impl NoteCanvasState {
             width_px: rect.w.round() as i32,
             dark,
             eq_preview_hash: self.eq_preview_hash(),
+            inline_img_caret_hash: self.inline_img_caret_hash(),
+            allow_remote_images: self.allow_remote_images,
             active_diagram_block: self.active_diagram_block(),
             force_src_hash: self.force_src_hash(),
             preedit: self.preedit.clone(),
@@ -4068,6 +4489,8 @@ impl NoteCanvasState {
                 let Self {
                     session,
                     image_cache,
+                    active_note_images,
+                    allow_remote_images,
                     db_active_view,
                     db_parse_cache,
                     highlight_cache,
@@ -4083,9 +4506,12 @@ impl NoteCanvasState {
                     pending_image_requests,
                     editing_eq_preview,
                     read_only,
+                    focused,
                     ..
                 } = self;
                 active_diagram_keys.clear();
+                active_note_images.clear();
+                let editing_caret = (!*read_only && *focused).then_some(session.core().sel.head);
                 build_layout(
                     frame,
                     rect.w,
@@ -4093,8 +4519,10 @@ impl NoteCanvasState {
                     dpr,
                     *read_only,
                     *sync_diagram_render,
+                    *allow_remote_images,
                     session,
                     image_cache,
+                    active_note_images,
                     db_active_view,
                     db_parse_cache,
                     highlight_cache,
@@ -4108,9 +4536,16 @@ impl NoteCanvasState {
                     pending_diagram_requests,
                     pending_image_requests,
                     editing_eq_preview.as_ref(),
+                    editing_caret,
                 )
             };
             self.total_height = layout.total_height;
+            if (self.total_height - rect.h).abs() > 2.0
+                && (self.total_height - self.last_synced_height).abs() > 2.0
+            {
+                self.last_synced_height = self.total_height;
+                self.height_sync_needed = true;
+            }
             self.layout_cache = Some(layout);
             self.layout_key = Some(key);
             self.layout_dirty = false;
@@ -4861,19 +5296,41 @@ impl NoteCanvasState {
                             frame.round_corners(dr, 6.0, canvas_bg);
                             frame.stroke_rounded(dr, 6.0, StrokeStyle::new(1.0), theme.border, rect);
                         } else {
+                            let is_remote_disabled = !self.allow_remote_images
+                                && crate::remote_image::is_remote_image_url(url);
+                            let is_pending =
+                                !is_remote_disabled && self.image_cache.is_pending(url);
                             let r = Rect::new(ox + box_rect.x, oy + box_rect.y, box_rect.w, box_rect.h);
-                            frame.rounded(r, 8.0, theme.muted.alpha(if dark { 0.6 } else { 0.85 }));
+                            frame.rounded(
+                                r,
+                                8.0,
+                                theme.muted.alpha(if dark {
+                                    if is_pending { 0.42 } else { 0.6 }
+                                } else {
+                                    if is_pending { 0.65 } else { 0.85 }
+                                }),
+                            );
                             let dashes = [5.0, 4.0];
                             frame.stroke_rounded(
                                 r,
                                 8.0,
                                 StrokeStyle::new(1.0).dash(&dashes, 0.0),
-                                theme.border_strong,
+                                if is_pending {
+                                    theme.border
+                                } else {
+                                    theme.border_strong
+                                },
                                 rect,
                             );
                             let font = Font::ui(12.5);
                             let m = frame.metrics(font);
-                            let label = format!("图片未找到：{}", short_image_name(url));
+                            let label = if is_remote_disabled {
+                                "外链图片已禁用（可在设置中开启）".to_string()
+                            } else if is_pending {
+                                format!("正在加载图片：{}", short_image_name(url))
+                            } else {
+                                format!("图片未找到：{}", short_image_name(url))
+                            };
                             let tw = frame.measure_line(font, &label, TextDirection::Ltr);
                             let tx = r.x + ((r.w - tw) * 0.5).max(12.0);
                             let ty = r.y + (r.h - m.ascent - m.descent) * 0.5 + m.ascent;
@@ -5058,7 +5515,68 @@ impl NoteCanvasState {
                         seg.font
                     };
 
-                    if let Some(ref eq_draw) = seg.inline_math
+                    if let Some(ref img_draw) = seg.inline_image {
+                        let dr = Rect::new(
+                            sx,
+                            oy + line.baseline - img_draw.baseline_y,
+                            img_draw.w,
+                            img_draw.h,
+                        );
+                        if let Some(decoded) = self.image_cache.get_cached(&img_draw.url) {
+                            frame.pixels_scaled(
+                                dr,
+                                decoded.width,
+                                decoded.height,
+                                &decoded.rgba,
+                                rect,
+                            );
+                            frame.round_corners(dr, 4.0, canvas_bg);
+                            frame.stroke_rounded(
+                                dr,
+                                4.0,
+                                StrokeStyle::new(1.0),
+                                theme.border.alpha(0.75),
+                                rect,
+                            );
+                        } else {
+                            let is_pending = self.image_cache.is_pending(&img_draw.url);
+                            frame.rounded(
+                                dr,
+                                4.0,
+                                theme.muted.alpha(if dark {
+                                    if is_pending { 0.45 } else { 0.65 }
+                                } else {
+                                    if is_pending { 0.7 } else { 0.9 }
+                                }),
+                            );
+                            let dashes = [4.0, 3.0];
+                            frame.stroke_rounded(
+                                dr,
+                                4.0,
+                                StrokeStyle::new(1.0).dash(&dashes, 0.0),
+                                if is_pending {
+                                    theme.border
+                                } else {
+                                    theme.border_strong
+                                },
+                                rect,
+                            );
+                            let pfont = Font::ui(11.0);
+                            let pm = frame.metrics(pfont);
+                            let label = if is_pending { "加载图片…" } else { "图片未找到" };
+                            let tw = frame.measure_line(pfont, label, TextDirection::Ltr);
+                            let tx = dr.x + ((dr.w - tw) * 0.5).max(4.0);
+                            let ty = dr.y + (dr.h - pm.ascent - pm.descent) * 0.5 + pm.ascent;
+                            frame.text_line(
+                                pfont,
+                                (tx, ty),
+                                label,
+                                TextDirection::Ltr,
+                                theme.muted_foreground,
+                                rect,
+                            );
+                        }
+                    } else if let Some(ref eq_draw) = seg.inline_math
                         && let Some(Ok(math_bmp)) = self.math_cache.get(&eq_draw.cache_key)
                     {
                         let bmp = &math_bmp.bitmap;
@@ -5074,10 +5592,12 @@ impl NoteCanvasState {
                         frame.text_line(font, (sx, sy), &seg.text, TextDirection::Ltr, color, rect);
                     }
 
-                    if seg.marks.underline || seg.marks.link.is_some() {
+                    if (seg.marks.underline || seg.marks.link.is_some())
+                        && seg.inline_image.is_none()
+                    {
                         frame.rect(Rect::new(sx, sy + 2.2, draw_w, 1.0), color);
                     }
-                    if seg.marks.strike || line.is_todo_done {
+                    if (seg.marks.strike || line.is_todo_done) && seg.inline_image.is_none() {
                         let mid_y = sy - font.size * 0.30;
                         frame.rect(Rect::new(sx, mid_y, draw_w, 1.0), color.alpha(0.85));
                     }
@@ -5902,19 +6422,55 @@ impl NoteCanvasState {
 
     fn filtered_wikilink_items(&self, query: &str) -> Vec<(String, String, bool)> {
         let q_trim = query.trim();
+        {
+            let cache = self.wikilink_filter_cache.borrow();
+            if cache.0 == self.wikilink_candidates_rev && cache.1 == q_trim {
+                return cache.2.clone();
+            }
+        }
+        let pq = crate::state::ParsedQuery::parse(q_trim);
+        let need_pinyin = pq.term_can_pinyin.iter().any(|&b| b);
+        if need_pinyin {
+            let mut sp_cache = self.wikilink_spellings_cache.borrow_mut();
+            if sp_cache.0 != self.wikilink_candidates_rev {
+                sp_cache.1 = self
+                    .wikilink_candidates
+                    .iter()
+                    .map(|(_, title, _)| kejian_notes::fdl_core::spell::spelling(title))
+                    .collect();
+                sp_cache.0 = self.wikilink_candidates_rev;
+            }
+        }
+        let sp_cache_borrow = if need_pinyin {
+            Some(self.wikilink_spellings_cache.borrow())
+        } else {
+            None
+        };
         let q_lower = q_trim.to_lowercase();
-        let mut out: Vec<(String, String, bool)> = self
-            .wikilink_candidates
-            .iter()
-            .filter(|(_, title)| q_lower.is_empty() || title.to_lowercase().contains(&q_lower))
-            .take(24)
-            .map(|(_, title)| (title.clone(), title.clone(), false))
-            .collect();
-        let exact = !q_trim.is_empty()
-            && self
-                .wikilink_candidates
-                .iter()
-                .any(|(_, title)| title.to_lowercase() == q_lower);
+        let mut out = Vec::with_capacity(25);
+        let mut exact = false;
+        for (idx, (_, title, title_lower)) in self.wikilink_candidates.iter().enumerate() {
+            if !q_lower.is_empty() && !exact && title_lower == &q_lower {
+                exact = true;
+            }
+            if out.len() < 24 {
+                let matched = if pq.is_empty() {
+                    true
+                } else {
+                    let sp = sp_cache_borrow
+                        .as_ref()
+                        .and_then(|c| c.1.get(idx))
+                        .and_then(|o| o.as_ref());
+                    pq.matches_text(title_lower, sp)
+                };
+                if matched {
+                    out.push((title.clone(), title.clone(), false));
+                }
+            }
+            if out.len() >= 24 && (q_lower.is_empty() || exact) {
+                break;
+            }
+        }
         if !q_trim.is_empty() && !exact {
             out.push((
                 q_trim.to_string(),
@@ -5922,6 +6478,8 @@ impl NoteCanvasState {
                 true,
             ));
         }
+        *self.wikilink_filter_cache.borrow_mut() =
+            (self.wikilink_candidates_rev, q_trim.to_string(), out.clone());
         out
     }
 
@@ -7030,12 +7588,19 @@ fn paint_selection_bubble(
 
 // ── 布局构建引擎 ──────────────────────────────────────────────────────────
 
-struct MathLayoutCtx<'a> {
-    cache: &'a mut HashMap<u64, Result<RasterizedMathBitmap, String>>,
+struct InlineLayoutCtx<'a> {
+    math_cache: &'a mut HashMap<u64, Result<RasterizedMathBitmap, String>>,
+    image_cache: &'a mut ImageCache,
+    active_note_images: &'a mut HashSet<String>,
+    pending_image_requests: &'a mut Vec<String>,
+    sync_image_load: bool,
+    allow_remote_images: bool,
     dark: bool,
     dpr: f32,
     block_id: BlockId,
     editing_eq_preview: Option<&'a (Pos, String)>,
+    editing_caret: Option<Pos>,
+    max_inline_img_h: f32,
 }
 
 fn math_cache_key(
@@ -7097,6 +7662,7 @@ fn highlight_cache_key(code: &str, lang: &str, dark: bool) -> u64 {
 struct LayoutCtx<'a> {
     session: &'a RichEditorSession,
     image_cache: &'a mut ImageCache,
+    active_note_images: &'a mut HashSet<String>,
     db_active_view: &'a HashMap<BlockId, usize>,
     db_parse_cache: &'a mut HashMap<BlockId, (u64, database::Base)>,
     highlight_cache: &'a mut HashMap<(BlockId, u64), Vec<CodeHighlightSpan>>,
@@ -7110,10 +7676,12 @@ struct LayoutCtx<'a> {
     pending_diagram_requests: &'a mut Vec<DiagramRenderRequest>,
     pending_image_requests: &'a mut Vec<String>,
     editing_eq_preview: Option<&'a (Pos, String)>,
+    editing_caret: Option<Pos>,
     dark: bool,
     dpr: f32,
     read_only: bool,
     sync_diagram_render: bool,
+    allow_remote_images: bool,
     blocks: Vec<BlockHit>,
     columns: Vec<ColumnHit>,
     lines: Vec<VisualLine>,
@@ -7121,6 +7689,7 @@ struct LayoutCtx<'a> {
     cells: Vec<CellHit>,
     images: Vec<ImageHit>,
     wikilinks: Vec<WikiLinkHit>,
+    links: Vec<LinkHit>,
     equations: Vec<EquationHit>,
     tocs: Vec<TocHit>,
     db_hits: Vec<DbWidgetHit>,
@@ -7135,8 +7704,10 @@ fn build_layout(
     dpr: f32,
     read_only: bool,
     sync_diagram_render: bool,
+    allow_remote_images: bool,
     session: &RichEditorSession,
     image_cache: &mut ImageCache,
+    active_note_images: &mut HashSet<String>,
     db_active_view: &HashMap<BlockId, usize>,
     db_parse_cache: &mut HashMap<BlockId, (u64, database::Base)>,
     highlight_cache: &mut HashMap<(BlockId, u64), Vec<CodeHighlightSpan>>,
@@ -7150,6 +7721,7 @@ fn build_layout(
     pending_diagram_requests: &mut Vec<DiagramRenderRequest>,
     pending_image_requests: &mut Vec<String>,
     editing_eq_preview: Option<&(Pos, String)>,
+    editing_caret: Option<Pos>,
 ) -> VisualLayout {
     let width = canvas_w.max(120.0);
     let content_x = GUTTER_W + 10.0;
@@ -7158,6 +7730,7 @@ fn build_layout(
     let mut ctx = LayoutCtx {
         session,
         image_cache,
+        active_note_images,
         db_active_view,
         db_parse_cache,
         highlight_cache,
@@ -7171,10 +7744,12 @@ fn build_layout(
         pending_diagram_requests,
         pending_image_requests,
         editing_eq_preview,
+        editing_caret,
         dark,
         dpr,
         read_only,
         sync_diagram_render,
+        allow_remote_images,
         blocks: Vec::new(),
         columns: Vec::new(),
         lines: Vec::new(),
@@ -7182,6 +7757,7 @@ fn build_layout(
         cells: Vec::new(),
         images: Vec::new(),
         wikilinks: Vec::new(),
+        links: Vec::new(),
         equations: Vec::new(),
         tocs: Vec::new(),
         db_hits: Vec::new(),
@@ -7270,7 +7846,7 @@ fn build_layout(
         }
     }
 
-    // 扫描所有视觉行中的行内公式片段，记录可点击编辑命中区
+    // 扫描所有视觉行中的行内公式片段与链接/附件命中区
     for line in &ctx.lines {
         for seg in &line.segments {
             if let Some(src) = seg.marks.inline.as_ref().and_then(Inline::equation) {
@@ -7279,6 +7855,33 @@ fn build_layout(
                     pos: Pos::new(line.block_id, seg.byte_start),
                     source: src.to_string(),
                 });
+            }
+            if let Some(url) = seg.marks.link.as_deref()
+                && !url.is_empty()
+                && seg.w > 2.0
+            {
+                let hit_rect = Rect::new(seg.x, line.y + 1.0, seg.w, line.h - 2.0);
+                if let Some(raw) = url.strip_prefix("quiet-wiki:") {
+                    let target = raw
+                        .split('|')
+                        .next()
+                        .unwrap_or(raw)
+                        .split('#')
+                        .next()
+                        .unwrap_or(raw)
+                        .trim();
+                    if !target.is_empty() {
+                        ctx.wikilinks.push(WikiLinkHit {
+                            rect: hit_rect,
+                            target: target.to_string(),
+                        });
+                    }
+                } else {
+                    ctx.links.push(LinkHit {
+                        rect: hit_rect,
+                        url: url.to_string(),
+                    });
+                }
             }
         }
     }
@@ -7301,6 +7904,7 @@ fn build_layout(
         cells: ctx.cells,
         images: ctx.images,
         wikilinks: ctx.wikilinks,
+        links: ctx.links,
         equations: ctx.equations,
         tocs: ctx.tocs,
         db_hits: ctx.db_hits,
@@ -7359,12 +7963,19 @@ impl<'a> LayoutCtx<'a> {
                 let h_gutter = Rect::new(4.0, y + (line_h - 22.0) * 0.5, 18.0, 22.0);
                 let h_fold = Rect::new(23.0, y + (line_h - 22.0) * 0.5, 14.0, 22.0);
                 let mut lines = {
-                    let mut mctx = MathLayoutCtx {
-                        cache: self.math_cache,
+                    let mut ictx = InlineLayoutCtx {
+                        math_cache: self.math_cache,
+                        image_cache: self.image_cache,
+                        active_note_images: self.active_note_images,
+                        pending_image_requests: self.pending_image_requests,
+                        sync_image_load: self.sync_diagram_render,
+                        allow_remote_images: self.allow_remote_images,
                         dark: self.dark,
                         dpr: self.dpr,
                         block_id: blk.id,
                         editing_eq_preview: self.editing_eq_preview,
+                        editing_caret: self.editing_caret,
+                        max_inline_img_h: MAX_INLINE_IMG_HEIGHT,
                     };
                     wrap_rich_text(
                         frame,
@@ -7379,7 +7990,7 @@ impl<'a> LayoutCtx<'a> {
                         false,
                         muted,
                         false,
-                        Some(&mut mctx),
+                        Some(&mut ictx),
                     )
                 };
                 apply_lines_align(&mut lines, x, avail_w, blk.align);
@@ -7490,12 +8101,19 @@ impl<'a> LayoutCtx<'a> {
                     let base_font = Font::ui(14.0);
                     let line_h = 22.0;
                     let mut lines = {
-                        let mut mctx = MathLayoutCtx {
-                            cache: self.math_cache,
+                        let mut ictx = InlineLayoutCtx {
+                            math_cache: self.math_cache,
+                            image_cache: self.image_cache,
+                            active_note_images: self.active_note_images,
+                            pending_image_requests: self.pending_image_requests,
+                            sync_image_load: self.sync_diagram_render,
+                            allow_remote_images: self.allow_remote_images,
                             dark: self.dark,
                             dpr: self.dpr,
                             block_id: blk.id,
                             editing_eq_preview: self.editing_eq_preview,
+                            editing_caret: self.editing_caret,
+                            max_inline_img_h: MAX_INLINE_IMG_HEIGHT,
                         };
                         wrap_rich_text(
                             frame,
@@ -7510,7 +8128,7 @@ impl<'a> LayoutCtx<'a> {
                             false,
                             muted,
                             false,
-                            Some(&mut mctx),
+                            Some(&mut ictx),
                         )
                     };
                     apply_lines_align(&mut lines, x, avail_w, blk.align);
@@ -7556,12 +8174,19 @@ impl<'a> LayoutCtx<'a> {
                     fallback_offset = blk.text.len();
                 } else {
                     let mut lines = {
-                        let mut mctx = MathLayoutCtx {
-                            cache: self.math_cache,
+                        let mut ictx = InlineLayoutCtx {
+                            math_cache: self.math_cache,
+                            image_cache: self.image_cache,
+                            active_note_images: self.active_note_images,
+                            pending_image_requests: self.pending_image_requests,
+                            sync_image_load: self.sync_diagram_render,
+                            allow_remote_images: self.allow_remote_images,
                             dark: self.dark,
                             dpr: self.dpr,
                             block_id: blk.id,
                             editing_eq_preview: self.editing_eq_preview,
+                            editing_caret: self.editing_caret,
+                            max_inline_img_h: MAX_INLINE_IMG_HEIGHT,
                         };
                         wrap_rich_text(
                             frame,
@@ -7576,7 +8201,7 @@ impl<'a> LayoutCtx<'a> {
                             false,
                             muted,
                             false,
-                            Some(&mut mctx),
+                            Some(&mut ictx),
                         )
                     };
                     apply_lines_align(&mut lines, x + marker_w, (avail_w - marker_w).max(60.0), blk.align);
@@ -7616,12 +8241,19 @@ impl<'a> LayoutCtx<'a> {
                     font_size: 14.0,
                 });
                 let mut lines = {
-                    let mut mctx = MathLayoutCtx {
-                        cache: self.math_cache,
+                    let mut ictx = InlineLayoutCtx {
+                        math_cache: self.math_cache,
+                        image_cache: self.image_cache,
+                        active_note_images: self.active_note_images,
+                        pending_image_requests: self.pending_image_requests,
+                        sync_image_load: self.sync_diagram_render,
+                        allow_remote_images: self.allow_remote_images,
                         dark: self.dark,
                         dpr: self.dpr,
                         block_id: blk.id,
                         editing_eq_preview: self.editing_eq_preview,
+                        editing_caret: self.editing_caret,
+                        max_inline_img_h: MAX_INLINE_IMG_HEIGHT,
                     };
                     wrap_rich_text(
                         frame,
@@ -7636,7 +8268,7 @@ impl<'a> LayoutCtx<'a> {
                         false,
                         muted,
                         false,
-                        Some(&mut mctx),
+                        Some(&mut ictx),
                     )
                 };
                 apply_lines_align(&mut lines, x + marker_w, (avail_w - marker_w).max(60.0), blk.align);
@@ -7687,12 +8319,19 @@ impl<'a> LayoutCtx<'a> {
                 let text_x = x + 26.0;
                 let text_w = (avail_w - 26.0 - right_reserve).max(60.0);
                 let mut lines = {
-                    let mut mctx = MathLayoutCtx {
-                        cache: self.math_cache,
+                    let mut ictx = InlineLayoutCtx {
+                        math_cache: self.math_cache,
+                        image_cache: self.image_cache,
+                        active_note_images: self.active_note_images,
+                        pending_image_requests: self.pending_image_requests,
+                        sync_image_load: self.sync_diagram_render,
+                        allow_remote_images: self.allow_remote_images,
                         dark: self.dark,
                         dpr: self.dpr,
                         block_id: blk.id,
                         editing_eq_preview: self.editing_eq_preview,
+                        editing_caret: self.editing_caret,
+                        max_inline_img_h: MAX_INLINE_IMG_HEIGHT,
                     };
                     wrap_rich_text(
                         frame,
@@ -7707,7 +8346,7 @@ impl<'a> LayoutCtx<'a> {
                         *done,
                         muted,
                         false,
-                        Some(&mut mctx),
+                        Some(&mut ictx),
                     )
                 };
                 apply_lines_align(&mut lines, text_x, text_w, blk.align);
@@ -7759,12 +8398,19 @@ impl<'a> LayoutCtx<'a> {
                 y += pad_y;
                 if !blk.text.is_empty() || blk.children.is_empty() {
                     let mut lines = {
-                        let mut mctx = MathLayoutCtx {
-                            cache: self.math_cache,
+                        let mut ictx = InlineLayoutCtx {
+                            math_cache: self.math_cache,
+                            image_cache: self.image_cache,
+                            active_note_images: self.active_note_images,
+                            pending_image_requests: self.pending_image_requests,
+                            sync_image_load: self.sync_diagram_render,
+                            allow_remote_images: self.allow_remote_images,
                             dark: self.dark,
                             dpr: self.dpr,
                             block_id: blk.id,
                             editing_eq_preview: self.editing_eq_preview,
+                            editing_caret: self.editing_caret,
+                            max_inline_img_h: MAX_INLINE_IMG_HEIGHT,
                         };
                         wrap_rich_text(
                             frame,
@@ -7779,7 +8425,7 @@ impl<'a> LayoutCtx<'a> {
                             false,
                             true,
                             false,
-                            Some(&mut mctx),
+                            Some(&mut ictx),
                         )
                     };
                     apply_lines_align(&mut lines, inner_x, inner_w, blk.align);
@@ -7855,12 +8501,19 @@ impl<'a> LayoutCtx<'a> {
                 y += pad_y;
                 if !blk.text.is_empty() || blk.children.is_empty() {
                     let mut lines = {
-                        let mut mctx = MathLayoutCtx {
-                            cache: self.math_cache,
+                        let mut ictx = InlineLayoutCtx {
+                            math_cache: self.math_cache,
+                            image_cache: self.image_cache,
+                            active_note_images: self.active_note_images,
+                            pending_image_requests: self.pending_image_requests,
+                            sync_image_load: self.sync_diagram_render,
+                            allow_remote_images: self.allow_remote_images,
                             dark: self.dark,
                             dpr: self.dpr,
                             block_id: blk.id,
                             editing_eq_preview: self.editing_eq_preview,
+                            editing_caret: self.editing_caret,
+                            max_inline_img_h: MAX_INLINE_IMG_HEIGHT,
                         };
                         wrap_rich_text(
                             frame,
@@ -7875,7 +8528,7 @@ impl<'a> LayoutCtx<'a> {
                             false,
                             muted,
                             false,
-                            Some(&mut mctx),
+                            Some(&mut ictx),
                         )
                     };
                     apply_lines_align(&mut lines, inner_x, inner_w, blk.align);
@@ -8345,11 +8998,19 @@ impl<'a> LayoutCtx<'a> {
                 width,
                 ..
             } => {
-                let natural = self.image_cache.get_dims_or_queue(
-                    src,
-                    self.sync_diagram_render,
-                    self.pending_image_requests,
-                );
+                let remote_blocked = !self.allow_remote_images
+                    && crate::remote_image::is_remote_image_url(src);
+                let natural = if remote_blocked {
+                    None
+                } else {
+                    self.active_note_images.insert(src.clone());
+                    self.image_cache.get_dims_or_queue(
+                        src,
+                        self.sync_diagram_render,
+                        self.pending_image_requests,
+                        self.active_note_images,
+                    )
+                };
                 let max_w = avail_w.max(MIN_IMG_WIDTH);
                 let (box_rect, img_rect) = if let Some((iw, ih)) = natural {
                     let aspect = ih.max(1) as f32 / iw.max(1) as f32;
@@ -8705,12 +9366,19 @@ impl<'a> LayoutCtx<'a> {
         let desc_x = pill_r.right() + 8.0;
         let desc_w = (avail_w - (desc_x - x) - right_reserve).max(60.0);
         let lines = {
-            let mut mctx = MathLayoutCtx {
-                cache: self.math_cache,
+            let mut ictx = InlineLayoutCtx {
+                math_cache: self.math_cache,
+                image_cache: self.image_cache,
+                active_note_images: self.active_note_images,
+                pending_image_requests: self.pending_image_requests,
+                sync_image_load: self.sync_diagram_render,
+                allow_remote_images: self.allow_remote_images,
                 dark: self.dark,
                 dpr: self.dpr,
                 block_id: blk.id,
                 editing_eq_preview: self.editing_eq_preview,
+                editing_caret: self.editing_caret,
+                max_inline_img_h: MAX_INLINE_IMG_HEIGHT,
             };
             wrap_rich_text(
                 frame,
@@ -8725,7 +9393,7 @@ impl<'a> LayoutCtx<'a> {
                 false,
                 muted,
                 false,
-                Some(&mut mctx),
+                Some(&mut ictx),
             )
         };
         let end_y = lines.last().map_or(y + line_h, |l| l.y + l.h);
@@ -9264,6 +9932,7 @@ impl<'a> LayoutCtx<'a> {
             first_block: BlockId,
             content_h: f32,
             lines: Vec<VisualLine>,
+            images: Vec<(Rect, Option<Rect>, String, Option<String>, f32, f32)>,
         }
 
         let mut temp_cells = Vec::new();
@@ -9286,14 +9955,89 @@ impl<'a> LayoutCtx<'a> {
 
                 let mut cy = 0.0;
                 let mut cell_lines = Vec::new();
+                let mut cell_images = Vec::new();
                 for (bi, b) in cell.blocks.iter().enumerate() {
                     if bi > 0 {
                         cy += 2.0;
+                    }
+                    if let BlockKind::Image {
+                        src,
+                        caption,
+                        width,
+                        ..
+                    } = &b.kind
+                    {
+                        let remote_blocked = !self.allow_remote_images
+                            && crate::remote_image::is_remote_image_url(src);
+                        let natural = if remote_blocked {
+                            None
+                        } else {
+                            self.active_note_images.insert(src.clone());
+                            self.image_cache.get_dims_or_queue(
+                                src,
+                                self.sync_diagram_render,
+                                self.pending_image_requests,
+                                self.active_note_images,
+                            )
+                        };
+                        let max_w = inner_w.max(24.0);
+                        let (box_rect, img_rect) = if let Some((iw, ih)) = natural {
+                            let aspect = ih.max(1) as f32 / iw.max(1) as f32;
+                            let base_w = width.unwrap_or(iw as f32).clamp(24.0, max_w);
+                            let (mut tw, mut th) = (base_w, (base_w * aspect).max(18.0));
+                            if th > MAX_TABLE_IMG_HEIGHT {
+                                let s = MAX_TABLE_IMG_HEIGHT / th;
+                                tw = (tw * s).max(16.0);
+                                th = MAX_TABLE_IMG_HEIGHT;
+                            }
+                            let rr = Rect::new(0.0, cy + 2.0, tw, th);
+                            (rr, Some(rr))
+                        } else {
+                            let pw = width
+                                .unwrap_or_else(|| inner_w.min(180.0))
+                                .clamp(72.0, max_w);
+                            let rr = Rect::new(0.0, cy + 2.0, pw, 48.0);
+                            (rr, None)
+                        };
+                        cy = box_rect.bottom() + 4.0;
+                        let (cap_x, cap_base) = if let Some(cap) = caption
+                            && !cap.is_empty()
+                        {
+                            let cm = frame.metrics(Font::ui(11.5));
+                            let base = cy + (16.0 - cm.ascent - cm.descent) * 0.5 + cm.ascent;
+                            cy += 16.0;
+                            (2.0, base)
+                        } else {
+                            (0.0, cy)
+                        };
+                        cell_images.push((
+                            box_rect,
+                            img_rect,
+                            src.clone(),
+                            caption.clone(),
+                            cap_x,
+                            cap_base,
+                        ));
+                        continue;
                     }
                     let font = if is_header {
                         Font::ui(13.0).weight(FontWeight::SEMIBOLD)
                     } else {
                         Font::ui(13.0)
+                    };
+                    let mut ictx = InlineLayoutCtx {
+                        math_cache: self.math_cache,
+                        image_cache: self.image_cache,
+                        active_note_images: self.active_note_images,
+                        pending_image_requests: self.pending_image_requests,
+                        sync_image_load: self.sync_diagram_render,
+                        allow_remote_images: self.allow_remote_images,
+                        dark: self.dark,
+                        dpr: self.dpr,
+                        block_id: b.id,
+                        editing_eq_preview: self.editing_eq_preview,
+                        editing_caret: self.editing_caret,
+                        max_inline_img_h: MAX_TABLE_INLINE_IMG_HEIGHT,
                     };
                     let bl = wrap_rich_text(
                         frame,
@@ -9308,12 +10052,12 @@ impl<'a> LayoutCtx<'a> {
                         false,
                         false,
                         is_header,
-                        None,
+                        Some(&mut ictx),
                     );
                     cy = bl.last().map_or(cy + 19.0, |l| l.y + l.h);
                     cell_lines.extend(bl);
                 }
-                if cell_lines.is_empty() {
+                if cell_lines.is_empty() && cell_images.is_empty() {
                     cy = 19.0;
                 }
                 let needed_h = (cy + pad_y * 2.0).max(min_row_h);
@@ -9329,6 +10073,7 @@ impl<'a> LayoutCtx<'a> {
                     first_block,
                     content_h: needed_h,
                     lines: cell_lines,
+                    images: cell_images,
                 });
             }
         }
@@ -9389,6 +10134,22 @@ impl<'a> LayoutCtx<'a> {
                 }
             }
             self.lines.extend(tc.lines);
+            for (box_rect, img_rect, url, caption, cap_x, cap_base) in tc.images {
+                self.decors.push(DrawDecor::ImageItem {
+                    box_rect: Rect::new(
+                        box_rect.x + dx,
+                        box_rect.y + dy,
+                        box_rect.w,
+                        box_rect.h,
+                    ),
+                    img_rect: img_rect
+                        .map(|ir| Rect::new(ir.x + dx, ir.y + dy, ir.w, ir.h)),
+                    url,
+                    caption,
+                    caption_x: cap_x + dx,
+                    caption_baseline: cap_base + dy,
+                });
+            }
             self.cells.push(CellHit {
                 rect: cell_rect,
                 table_id,
@@ -9454,7 +10215,7 @@ fn wrap_rich_text(
     is_todo_done: bool,
     is_muted: bool,
     is_header: bool,
-    mut math_ctx: Option<&mut MathLayoutCtx<'_>>,
+    mut inline_ctx: Option<&mut InlineLayoutCtx<'_>>,
 ) -> Vec<VisualLine> {
     let metrics = frame.metrics(base_font);
     let baseline_off = (line_h - metrics.ascent - metrics.descent) * 0.5 + metrics.ascent;
@@ -9495,7 +10256,7 @@ fn wrap_rich_text(
                         font,
                         marks,
                         max_w,
-                        math_ctx.as_deref_mut(),
+                        inline_ctx.as_deref_mut(),
                         &mut atoms,
                     );
                 }
@@ -9515,7 +10276,7 @@ fn wrap_rich_text(
                 font,
                 marks,
                 max_w,
-                math_ctx.as_deref_mut(),
+                inline_ctx.as_deref_mut(),
                 &mut atoms,
             );
         }
@@ -9539,15 +10300,20 @@ fn wrap_rich_text(
         finalize_line_stops(frame, start_x, segs);
         let mut above = metrics.ascent;
         let mut below = metrics.descent;
-        let mut has_math = false;
+        let mut has_tall_inline = false;
         for seg in segs.iter() {
             if let Some(ref eq) = seg.inline_math {
-                has_math = true;
+                has_tall_inline = true;
                 above = above.max(eq.baseline_y + 3.0);
                 below = below.max((eq.h - eq.baseline_y) + 3.0);
             }
+            if let Some(ref img) = seg.inline_image {
+                has_tall_inline = true;
+                above = above.max(img.baseline_y + 3.0);
+                below = below.max((img.h - img.baseline_y) + 3.0);
+            }
         }
-        let (actual_h, actual_base) = if has_math {
+        let (actual_h, actual_base) = if has_tall_inline {
             let h = (above + below + 2.0).max(line_h);
             let extra = (h - (above + below)).max(0.0) * 0.5;
             (h, *cur_y + extra + above)
@@ -9603,6 +10369,7 @@ fn wrap_rich_text(
                 is_ascii_word,
                 fg_override,
                 inline_math,
+                inline_image,
             } => {
                 let extra_pad = if code_pad { 6.0 } else { 0.0 };
                 let token_total_w = width + extra_pad;
@@ -9622,11 +10389,13 @@ fn wrap_rich_text(
                     has_content = false;
                 }
 
-                // 若单个超长单词自身宽于 max_w（且非行内公式），安全按字符切分
-                if inline_math.is_none() && token_total_w > max_w {
-                    for (ci, ch) in text.char_indices() {
+                // 若单个超长单词自身宽于 max_w（且非行内公式/行内图片），安全按字符切分
+                if inline_math.is_none() && inline_image.is_none() && token_total_w > max_w {
+                    let pairs: Vec<(usize, char)> = text.char_indices().collect();
+                    let chars: Vec<char> = pairs.iter().map(|&(_, c)| c).collect();
+                    let advs = frame.advances(font, &chars);
+                    for ((ci, ch), cw) in pairs.into_iter().zip(advs) {
                         let ch_str = &text[ci..ci + ch.len_utf8()];
-                        let cw = frame.measure_line(font, ch_str, TextDirection::Ltr);
                         if has_content && cur_x + cw + extra_pad > max_right {
                             flush_line(
                                 frame,
@@ -9651,6 +10420,7 @@ fn wrap_rich_text(
                             code_pad,
                             fg_override,
                             None,
+                            None,
                         );
                         line_byte_end = byte_start + ci + ch.len_utf8();
                         has_content = true;
@@ -9668,6 +10438,7 @@ fn wrap_rich_text(
                         code_pad,
                         fg_override,
                         inline_math,
+                        inline_image,
                     );
                     line_byte_end = byte_end;
                     has_content = true;
@@ -9749,6 +10520,7 @@ fn wrap_code_text(
                         is_ascii_word: false,
                         fg_override: fg,
                         inline_math: None,
+                        inline_image: None,
                     });
                 }
                 let nl_off = base_off + idx;
@@ -9773,6 +10545,7 @@ fn wrap_code_text(
                 is_ascii_word: false,
                 fg_override: fg,
                 inline_math: None,
+                inline_image: None,
             });
         }
     };
@@ -9849,9 +10622,11 @@ fn wrap_code_text(
             } => {
                 if has_content && cur_x + width > max_right {
                     // 按字符切分超长高亮片段
-                    for (ci, ch) in text.char_indices() {
+                    let pairs: Vec<(usize, char)> = text.char_indices().collect();
+                    let chars: Vec<char> = pairs.iter().map(|&(_, c)| c).collect();
+                    let advs = frame.advances(font, &chars);
+                    for ((ci, ch), cw) in pairs.into_iter().zip(advs) {
                         let ch_str = &text[ci..ci + ch.len_utf8()];
-                        let cw = frame.measure_line(font, ch_str, TextDirection::Ltr);
                         if has_content && cur_x + cw > max_right {
                             finalize_line_stops(frame, start_x, &mut cur_segs);
                             lines.push(VisualLine {
@@ -9886,6 +10661,7 @@ fn wrap_code_text(
                             false,
                             fg_override,
                             None,
+                            None,
                         );
                         line_byte_end = byte_start + ci + ch.len_utf8();
                         has_content = true;
@@ -9902,6 +10678,7 @@ fn wrap_code_text(
                         &marks,
                         false,
                         fg_override,
+                        None,
                         None,
                     );
                     line_byte_end = byte_end;
@@ -9947,6 +10724,7 @@ enum Atom {
         is_ascii_word: bool,
         fg_override: Option<Color>,
         inline_math: Option<InlineMathDraw>,
+        inline_image: Option<InlineImageDraw>,
     },
 }
 
@@ -9962,25 +10740,140 @@ fn push_tokens(
     font: Font,
     marks: &Marks,
     max_w: f32,
-    mut math_ctx: Option<&mut MathLayoutCtx<'_>>,
+    mut inline_ctx: Option<&mut InlineLayoutCtx<'_>>,
+    out: &mut Vec<Atom>,
+) {
+    if !marks.code
+        && s.contains("![")
+        && let Some(ictx) = inline_ctx.as_deref_mut()
+    {
+        let imgs = find_inline_markdown_images(s);
+        if !imgs.is_empty() {
+            let metrics = frame.metrics(font);
+            let mut cursor = 0usize;
+            for img in imgs {
+                if !is_renderable_image_url(img.url, ictx.allow_remote_images) {
+                    continue;
+                }
+                let abs_start = base_off + img.byte_start;
+                let abs_end = base_off + img.byte_end;
+                if ictx.editing_caret.is_some_and(|p| {
+                    p.block == ictx.block_id && p.offset > abs_start && p.offset < abs_end
+                }) {
+                    continue;
+                }
+                if img.byte_start > cursor {
+                    push_text_tokens(
+                        frame,
+                        &s[cursor..img.byte_start],
+                        base_off + cursor,
+                        font,
+                        marks,
+                        max_w,
+                        Some(ictx),
+                        out,
+                    );
+                }
+                let url_owned = img.url.to_string();
+                ictx.active_note_images.insert(url_owned.clone());
+                let natural = ictx.image_cache.get_dims_or_queue(
+                    &url_owned,
+                    ictx.sync_image_load,
+                    ictx.pending_image_requests,
+                    ictx.active_note_images,
+                );
+                let avail_w = max_w.max(24.0);
+                let (w, h) = if let Some((iw, ih)) = natural {
+                    let aspect = ih.max(1) as f32 / iw.max(1) as f32;
+                    let base_w = img.width_hint.unwrap_or(iw as f32).clamp(16.0, avail_w);
+                    let mut tw = base_w;
+                    let mut th = (tw * aspect).max(16.0);
+                    let max_h = ictx.max_inline_img_h.max(24.0);
+                    if th > max_h {
+                        let scale = max_h / th;
+                        tw = (tw * scale).max(16.0);
+                        th = max_h;
+                    }
+                    (tw, th)
+                } else if ictx.image_cache.is_pending(&url_owned) {
+                    (108.0_f32.min(max_w.max(48.0)), 22.0)
+                } else {
+                    (148.0_f32.min(max_w.max(48.0)), 22.0)
+                };
+                let text_h = (metrics.ascent + metrics.descent).max(10.0);
+                let baseline_y = if h <= text_h * 1.6 {
+                    (h + metrics.ascent - metrics.descent) * 0.5
+                } else {
+                    (h - metrics.descent).max(metrics.ascent)
+                };
+                out.push(Atom::Token {
+                    byte_start: abs_start,
+                    byte_end: abs_end,
+                    text: s[img.byte_start..img.byte_end].to_string(),
+                    font,
+                    marks: marks.clone(),
+                    code_pad: false,
+                    width: w,
+                    is_ascii_word: true,
+                    fg_override: None,
+                    inline_math: None,
+                    inline_image: Some(InlineImageDraw {
+                        url: url_owned,
+                        w,
+                        h,
+                        baseline_y,
+                    }),
+                });
+                cursor = img.byte_end;
+            }
+            if cursor < s.len() {
+                push_text_tokens(
+                    frame,
+                    &s[cursor..],
+                    base_off + cursor,
+                    font,
+                    marks,
+                    max_w,
+                    Some(ictx),
+                    out,
+                );
+            }
+            return;
+        }
+    }
+    push_text_tokens(frame, s, base_off, font, marks, max_w, inline_ctx, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_text_tokens(
+    frame: &mut Frame<'_>,
+    s: &str,
+    base_off: usize,
+    font: Font,
+    marks: &Marks,
+    max_w: f32,
+    mut inline_ctx: Option<&mut InlineLayoutCtx<'_>>,
     out: &mut Vec<Atom>,
 ) {
     let code_pad = marks.code;
-    let mut it = s.char_indices().peekable();
-    while let Some(&(start, ch)) = it.peek() {
+    let pairs: Vec<(usize, char)> = s.char_indices().collect();
+    if pairs.is_empty() {
+        return;
+    }
+    let chars: Vec<char> = pairs.iter().map(|&(_, c)| c).collect();
+    let advs = frame.advances(font, &chars);
+    let mut i = 0usize;
+    while i < pairs.len() {
+        let (start, ch) = pairs[i];
         if is_ascii_word_char(ch) {
-            it.next();
-            let mut end = start + ch.len_utf8();
-            while let Some(&(ni, nch)) = it.peek() {
-                if is_ascii_word_char(nch) {
-                    end = ni + nch.len_utf8();
-                    it.next();
-                } else {
-                    break;
-                }
+            let mut j = i + 1;
+            let mut width = advs[i];
+            while j < pairs.len() && is_ascii_word_char(pairs[j].1) {
+                width += advs[j];
+                j += 1;
             }
+            let end = pairs.get(j).map_or(s.len(), |&(b, _)| b);
             let slice = &s[start..end];
-            let width = frame.measure_line(font, slice, TextDirection::Ltr);
             out.push(Atom::Token {
                 byte_start: base_off + start,
                 byte_end: base_off + end,
@@ -9992,11 +10885,11 @@ fn push_tokens(
                 is_ascii_word: true,
                 fg_override: None,
                 inline_math: None,
+                inline_image: None,
             });
+            i = j;
         } else {
-            it.next();
             let end = start + ch.len_utf8();
-            let slice = &s[start..end];
             if ch == '\u{fffc}'
                 && let Some(eq_src) = marks.inline.as_ref().and_then(Inline::equation)
             {
@@ -10004,26 +10897,26 @@ fn push_tokens(
                 let mut inline_math = None;
                 let mut active_src = eq_src;
                 let mut width = None;
-                if let Some(mctx) = math_ctx.as_deref_mut() {
-                    let eq_pos = Pos::new(mctx.block_id, byte_pos);
-                    if let Some((p, draft)) = mctx.editing_eq_preview
+                if let Some(ictx) = inline_ctx.as_deref_mut() {
+                    let eq_pos = Pos::new(ictx.block_id, byte_pos);
+                    if let Some((p, draft)) = ictx.editing_eq_preview
                         && *p == eq_pos
                     {
                         active_src = draft.as_str();
                     }
-                    let fg_rgb = if mctx.dark {
+                    let fg_rgb = if ictx.dark {
                         [165, 180, 252]
                     } else {
                         [67, 56, 202]
                     };
                     let (ck, res) = get_or_render_math(
-                        mctx.cache,
+                        ictx.math_cache,
                         active_src,
                         false,
                         (font.size * 1.08).clamp(11.0, 28.0),
                         fg_rgb,
                         max_w.max(60.0),
-                        mctx.dpr,
+                        ictx.dpr,
                     );
                     if let Ok(mb) = res {
                         let w = mb.bitmap.logical_w;
@@ -10051,10 +10944,14 @@ fn push_tokens(
                     is_ascii_word: true,
                     fg_override: None,
                     inline_math,
+                    inline_image: None,
                 });
             } else {
-                let display = if ch == '\u{fffc}' { " " } else { slice };
-                let width = frame.measure_line(font, display, TextDirection::Ltr);
+                let (display, width) = if ch == '\u{fffc}' {
+                    (" ", frame.measure_line(font, " ", TextDirection::Ltr))
+                } else {
+                    (&s[start..end], advs[i])
+                };
                 out.push(Atom::Token {
                     byte_start: base_off + start,
                     byte_end: base_off + end,
@@ -10066,8 +10963,10 @@ fn push_tokens(
                     is_ascii_word: false,
                     fg_override: None,
                     inline_math: None,
+                    inline_image: None,
                 });
             }
+            i += 1;
         }
     }
 }
@@ -10085,10 +10984,12 @@ fn append_piece(
     code_pad: bool,
     fg_override: Option<Color>,
     inline_math: Option<InlineMathDraw>,
+    inline_image: Option<InlineImageDraw>,
 ) {
-    let is_eq = inline_math.is_some()
+    let is_atomic = inline_math.is_some()
+        || inline_image.is_some()
         || marks.inline.as_ref().and_then(Inline::equation).is_some();
-    if !is_eq
+    if !is_atomic
         && let Some(last) = segs.last_mut()
         && last.marks == *marks
         && last.font == font
@@ -10096,6 +10997,7 @@ fn append_piece(
         && last.code_pad == code_pad
         && last.fg_override == fg_override
         && last.inline_math.is_none()
+        && last.inline_image.is_none()
     {
         last.text.push_str(text);
         last.byte_end = byte_end;
@@ -10117,6 +11019,7 @@ fn append_piece(
         code_pad,
         fg_override,
         inline_math,
+        inline_image,
         stops: Vec::new(),
     });
     *cur_x = x + approx_w + left_pad;
@@ -10128,6 +11031,12 @@ fn finalize_line_stops(frame: &mut Frame<'_>, start_x: f32, segs: &mut [StyledSe
     for seg in segs {
         let pad = if seg.code_pad { 3.0 } else { 0.0 };
         seg.x = pen_x + pad;
+        if let Some(ref img) = seg.inline_image {
+            seg.w = img.w;
+            seg.stops = vec![(seg.byte_start, seg.x), (seg.byte_end, seg.x + img.w)];
+            pen_x = seg.x + seg.w + pad;
+            continue;
+        }
         if let Some(ref eq) = seg.inline_math {
             seg.w = eq.w;
             seg.stops = vec![(seg.byte_start, seg.x), (seg.byte_end, seg.x + eq.w)];
@@ -10637,4 +11546,189 @@ fn has_shift_for(shortcuts: &[Shortcut], key: Key) -> bool {
     shortcuts
         .iter()
         .any(|s| s.key == KeyCode::Named(key) && s.mods.shift)
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    #[test]
+    fn image_cache_enforces_byte_budget_and_wikilink_cache_filters_fast() {
+        let mut cache = ImageCache::default();
+        let chunk_bytes = 50 * 1024 * 1024;
+        cache.insert_rgba("a.png", 1024, 1024, vec![1u8; chunk_bytes]);
+        cache.insert_rgba("b.png", 1024, 1024, vec![2u8; chunk_bytes]);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_bytes, chunk_bytes * 2);
+
+        // 插入第 3 张 50 MiB 图片将超 128 MiB 预算，必须 LRU 淘汰最旧的 a.png
+        cache.insert_rgba("c.png", 1024, 1024, vec![3u8; chunk_bytes]);
+        assert!(!cache.entries.contains_key("a.png"));
+        assert!(cache.entries.contains_key("b.png"));
+        assert!(cache.entries.contains_key("c.png"));
+        assert!(cache.total_bytes <= MAX_IMG_CACHE_BYTES);
+
+        cache.clear_all();
+        assert_eq!(cache.total_bytes, 0);
+        assert_eq!(cache.ready_count(), 0);
+
+        let mut canvas = NoteCanvasState::new_from_note(
+            None,
+            "空",
+            "",
+            kejian_core::NoteFormat::Markdown,
+        );
+        let shared: Arc<Vec<(kejian_core::Id, String, String)>> = Arc::new(
+            (0..15_000usize)
+                .map(|i| {
+                    let t = if i == 14_500 {
+                        "刻简架构手册".to_string()
+                    } else {
+                        format!("第 {i} 卷笔记")
+                    };
+                    let low = t.to_lowercase();
+                    (uuid::Uuid::from_u128(0x5000_0000 + i as u128), t, low)
+                })
+                .collect(),
+        );
+        canvas.set_wikilink_candidates_shared(7, shared);
+        let first = canvas.filtered_wikilink_items("刻简架构");
+        assert_eq!(first.len(), 2); // 1 命中 + 1 新建兜底
+        assert_eq!(first[0].0, "刻简架构手册");
+        let second = canvas.filtered_wikilink_items("刻简架构");
+        assert_eq!(second, first);
+        let exact = canvas.filtered_wikilink_items("刻简架构手册");
+        assert_eq!(exact.len(), 1);
+        assert!(!exact[0].2);
+
+        // 多词中文 + 拼音 + 中拼混搜
+        canvas.set_wikilink_candidates(vec![
+            (uuid::Uuid::from_u128(1), "高级系统架构手册".into()),
+            (uuid::Uuid::from_u128(2), "草履虫分流配置教程".into()),
+        ]);
+        let multi = canvas.filtered_wikilink_items("系统 架构");
+        assert!(multi.iter().any(|it| it.0 == "高级系统架构手册" && !it.2));
+        let py = canvas.filtered_wikilink_items("clc");
+        assert!(py.iter().any(|it| it.0 == "草履虫分流配置教程" && !it.2));
+        let mixed = canvas.filtered_wikilink_items("clc 分流");
+        assert!(mixed.iter().any(|it| it.0 == "草履虫分流配置教程" && !it.2));
+    }
+
+    #[test]
+    fn paint_rev_never_collides_across_loading_images_and_note_switches() {
+        let id_a = uuid::Uuid::from_u128(0xaaaa);
+        let id_b = uuid::Uuid::from_u128(0xbbbb);
+        let mut canvas = NoteCanvasState::new_from_note(
+            Some(id_a),
+            "教程",
+            "正在加载笔记内容…",
+            kejian_core::NoteFormat::Markdown,
+        );
+        canvas.read_only = true;
+        let rev_loading = canvas.paint_rev(false);
+
+        // 1. 同 note_id、同 session.revision()=0、同 read_only=true，加载为真正文必须改变 paint_rev
+        canvas.sync_from_note(
+            Some(id_a),
+            "教程",
+            "# 正文标题\n\n真实内容段落",
+            kejian_core::NoteFormat::Markdown,
+        );
+        let rev_loaded = canvas.paint_rev(false);
+        assert_ne!(rev_loading, rev_loaded, "loading -> loaded must change paint_rev");
+
+        // 2. 连续两次图片解码完成（即便中间 layout_dirty 被 paint 清除）必须每次都改变 paint_rev
+        canvas.layout_dirty = false;
+        canvas.apply_decoded_image(
+            "/storage/local/org/notes/a.png".into(),
+            Some((1, 1, vec![255, 255, 255, 255])),
+        );
+        let rev_img1 = canvas.paint_rev(false);
+        assert_ne!(rev_loaded, rev_img1, "first decoded image must change paint_rev");
+
+        canvas.layout_dirty = false;
+        canvas.apply_decoded_image(
+            "/storage/local/org/notes/b.png".into(),
+            Some((1, 1, vec![0, 0, 0, 255])),
+        );
+        let rev_img2 = canvas.paint_rev(false);
+        assert_ne!(rev_img1, rev_img2, "second decoded image must change paint_rev");
+
+        // 3. 在两篇不同笔记之间切换必须改变 paint_rev
+        canvas.sync_from_note(
+            Some(id_b),
+            "另一篇",
+            "# 另一篇内容",
+            kejian_core::NoteFormat::Markdown,
+        );
+        let rev_b = canvas.paint_rev(false);
+        assert_ne!(rev_img2, rev_b, "switching note must change paint_rev");
+    }
+
+    #[test]
+    fn decode_image_bytes_decodes_webp_and_rejects_bad_inputs() {
+        use image::ImageEncoder;
+
+        // 无 Alpha WebP (RGB8)
+        let mut rgb = Vec::with_capacity(8 * 6 * 3);
+        for _ in 0..8 * 6 {
+            rgb.extend_from_slice(&[20, 140, 220]);
+        }
+        let mut webp_rgb = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp_rgb)
+            .write_image(&rgb, 8, 6, image::ExtendedColorType::Rgb8)
+            .expect("encode lossless rgb webp");
+        let dec_rgb = decode_image_bytes(&webp_rgb, None).expect("decode rgb webp");
+        assert_eq!((dec_rgb.width, dec_rgb.height), (8, 6));
+        assert_eq!(&dec_rgb.rgba[0..4], &[20, 140, 220, 255]);
+
+        // 含 Alpha WebP (RGBA8)
+        let mut rgba = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..4 * 4 {
+            rgba.extend_from_slice(&[230, 80, 40, 180]);
+        }
+        let mut webp_rgba = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp_rgba)
+            .write_image(&rgba, 4, 4, image::ExtendedColorType::Rgba8)
+            .expect("encode lossless rgba webp");
+        let dec_rgba = decode_image_bytes(&webp_rgba, Some("webp")).expect("decode rgba webp");
+        assert_eq!((dec_rgba.width, dec_rgba.height), (4, 4));
+        assert_eq!(&dec_rgba.rgba[0..4], &[230, 80, 40, 180]);
+
+        // 空字节与坏头必须返回 Err
+        assert!(decode_image_bytes(b"", Some("webp")).is_err());
+        assert!(decode_image_bytes(b"RIFF\x00\x00\x00\x00WEBPBAD!", Some("webp")).is_err());
+    }
+
+    #[test]
+    fn image_cache_keeps_pending_and_protected_entries_beyond_old_limit() {
+        let mut cache = ImageCache::default();
+        let mut protected = HashSet::new();
+        let mut pending = Vec::new();
+        for i in 0..80 {
+            let url = format!("/storage/local/org/notes/img-{i}.webp");
+            protected.insert(url.clone());
+            assert_eq!(cache.get_dims_or_queue(&url, false, &mut pending, &protected), None);
+        }
+        assert_eq!(pending.len(), 80);
+        for i in 0..80 {
+            let url = format!("/storage/local/org/notes/img-{i}.webp");
+            assert!(cache.is_pending(&url), "pending entry {url} must not be evicted");
+        }
+        // 解码前 40 张，其余 40 张 Pending 仍必须保持 Pending
+        for i in 0..40 {
+            let url = format!("/storage/local/org/notes/img-{i}.webp");
+            cache.apply_decoded(url, Some((16, 16, vec![9u8; 16 * 16 * 4])), &protected);
+        }
+        assert_eq!(cache.ready_count(), 40);
+        for i in 40..80 {
+            let url = format!("/storage/local/org/notes/img-{i}.webp");
+            assert!(cache.is_pending(&url));
+        }
+        // 清理未发送的 Pending 不应影响 Ready 条目
+        let unsent = "/storage/local/org/notes/img-79.webp";
+        cache.remove_if_pending(unsent);
+        assert!(!cache.is_pending(unsent));
+        assert_eq!(cache.ready_count(), 40);
+    }
 }

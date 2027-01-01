@@ -34,6 +34,7 @@ chrono.workspace = true
 chrono-tz.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
+sha2.workspace = true
 sea-orm.workspace = true
 tracing.workspace = true
 
