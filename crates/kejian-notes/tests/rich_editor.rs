@@ -967,3 +967,70 @@ fn siyuan_style_chinese_wikilink_slash_block_and_inline_shortcuts() {
     let gb3 = guard.current_block_id();
     assert!(matches!(guard.core().block(gb3).unwrap().kind, BlockKind::Todo { done: true }));
 }
+
+#[test]
+fn instant_chinese_todo_brackets_and_restore_on_backspace_delete() {
+    // 1. 无需空格：输入 `【` + `】` 即刻转为待办；紧随的习惯性空格被吞掉
+    let mut s = RichEditorSession::from_markdown("", "即时待办");
+    s.insert_text("【");
+    let b0 = s.current_block_id();
+    assert!(matches!(s.core().block(b0).unwrap().kind, BlockKind::Text));
+    s.insert_text("】");
+    assert!(matches!(s.core().block(b0).unwrap().kind, BlockKind::Todo { done: false }));
+    assert_eq!(s.core().block(b0).unwrap().text.text, "");
+    s.insert_text(" ");
+    assert_eq!(s.core().block(b0).unwrap().text.text, "");
+
+    // 2. 按 Backspace 恢复为普通文本 `【】` 并抑制二次误转；清空后可再次触发
+    s.backspace();
+    assert!(matches!(s.core().block(b0).unwrap().kind, BlockKind::Text));
+    assert_eq!(s.core().block(b0).unwrap().text.text, "【】");
+    assert_eq!(s.core().sel.head.offset, "【】".len());
+    s.insert_text(" ");
+    assert!(matches!(s.core().block(b0).unwrap().kind, BlockKind::Text));
+    // 删空后再输入 `【】` 仍能正常转换
+    for _ in 0..3 {
+        s.backspace();
+    }
+    assert_eq!(s.core().block(b0).unwrap().text.text, "");
+    s.insert_text("【】");
+    assert!(matches!(s.core().block(b0).unwrap().kind, BlockKind::Todo { done: false }));
+
+    // 3. IME 一次性提交 `【】买菜` 即刻转换并保留正文；光标回行首按 Delete 恢复 `【】买菜`
+    s.enter();
+    let b1 = s.current_block_id();
+    s.insert_text("【】买菜");
+    assert!(matches!(s.core().block(b1).unwrap().kind, BlockKind::Todo { done: false }));
+    assert_eq!(s.core().block(b1).unwrap().text.text, "买菜");
+    s.set_caret(Pos::new(b1, 0));
+    s.delete_forward();
+    assert!(matches!(s.core().block(b1).unwrap().kind, BlockKind::Text));
+    assert_eq!(s.core().block(b1).unwrap().text.text, "【】买菜");
+    assert_eq!(s.core().sel.head.offset, "【】".len());
+
+    // 4. `【x】` 与 `【X】` 无需空格直接转为已完成待办；Delete 还原 `【x】`
+    let b1_len = s.core().block(b1).unwrap().text.len();
+    s.set_caret(Pos::new(b1, b1_len));
+    s.enter();
+    let b2 = s.current_block_id();
+    s.insert_text("【x】");
+    assert!(matches!(s.core().block(b2).unwrap().kind, BlockKind::Todo { done: true }));
+    s.delete_forward();
+    assert!(matches!(s.core().block(b2).unwrap().kind, BlockKind::Text));
+    assert_eq!(s.core().block(b2).unwrap().text.text, "【x】");
+
+    // 5. 守卫：`【重要】`、`请看【】`、`【【目标】】` 不得误转为待办
+    s.enter();
+    let b3 = s.current_block_id();
+    s.insert_text("【重要】");
+    assert!(matches!(s.core().block(b3).unwrap().kind, BlockKind::Text));
+    s.enter();
+    let b4 = s.current_block_id();
+    s.insert_text("请看【】");
+    assert!(matches!(s.core().block(b4).unwrap().kind, BlockKind::Text));
+    s.enter();
+    let b5 = s.current_block_id();
+    s.insert_text("【【目标】】");
+    assert!(matches!(s.core().block(b5).unwrap().kind, BlockKind::Text));
+    assert_eq!(s.core().block(b5).unwrap().text.text, "[[目标]]");
+}

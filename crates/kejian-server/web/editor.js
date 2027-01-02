@@ -1940,13 +1940,52 @@
       convertBlockType(state, block, "ordered", { text: rest, focusEnd: false });
       return true;
     }
-    if (before === "[] " || before === "[ ] " || before === "【】 " || before === "【 】 ") {
-      convertBlockType(state, block, "todo", { checked: false, text: rest, focusEnd: false });
-      return true;
-    }
-    if (before === "[x] " || before === "[X] " || before === "【x】 " || before === "【X】 ") {
-      convertBlockType(state, block, "todo", { checked: true, text: rest, focusEnd: false });
-      return true;
+    var todoSuppressed = block.dataset.todoSuppressed === "1";
+    var todoPatterns = [
+      { raw: "【】", checked: false },
+      { raw: "【 】", checked: false },
+      { raw: "【x】", checked: true },
+      { raw: "【X】", checked: true }
+    ];
+    if (!todoSuppressed) {
+      for (var tpi = 0; tpi < todoPatterns.length; tpi++) {
+        var tp = todoPatterns[tpi];
+        if (before.indexOf(tp.raw) === 0) {
+          var afterRaw = before.slice(tp.raw.length);
+          var hasSp = afterRaw === " ";
+          var afterNoSp = afterRaw.indexOf(" ") === 0 ? afterRaw.slice(1) : afterRaw;
+          var hasImmediateText = afterNoSp.length > 0;
+          var nextTodoText = (hasSp ? "" : afterNoSp) + rest;
+          var todoBlk = convertBlockType(state, block, "todo", {
+            checked: tp.checked,
+            text: nextTodoText,
+            focusEnd: false
+          });
+          if (todoBlk) {
+            todoBlk.dataset.todoShortcutRaw = tp.raw;
+            todoBlk.dataset.todoConsumeSpace = (!hasSp && !hasImmediateText) ? "1" : "0";
+            var todoEd = todoBlk.querySelector(".wysiwyg-block-content");
+            if (todoEd && afterNoSp.length > 0) {
+              setCaretOffsetIn(todoEd, afterNoSp.length);
+            }
+          }
+          return true;
+        }
+      }
+      var enTodo = before.match(/^(\[(?: |x|X)?\]) $/);
+      if (enTodo) {
+        var enChecked = enTodo[1].toLowerCase() === "[x]";
+        var enBlk = convertBlockType(state, block, "todo", {
+          checked: enChecked,
+          text: rest,
+          focusEnd: false
+        });
+        if (enBlk) {
+          enBlk.dataset.todoShortcutRaw = enTodo[1];
+          enBlk.dataset.todoConsumeSpace = "0";
+        }
+        return true;
+      }
     }
     if (before === "> " || before === "＞ " || before === "》 ") {
       convertBlockType(state, block, "quote", { text: rest, focusEnd: false });
@@ -2691,7 +2730,28 @@
     }, true);
   }
 
+  function tryRestoreTodoBrackets(state, block, ed, ev) {
+    if (!block || (block.dataset.blockType || "p") !== "todo") return false;
+    var raw = block.dataset.todoShortcutRaw || "";
+    if (!raw) return false;
+    var sel = window.getSelection();
+    if (!sel || !sel.rangeCount || !sel.isCollapsed) return false;
+    if (getCaretOffsetIn(ed) !== 0) return false;
+    ev.preventDefault();
+    var restored = convertBlockType(state, block, "p", {
+      text: raw + (ed.textContent || ""),
+      focusEnd: false
+    });
+    if (restored) {
+      restored.dataset.todoSuppressed = "1";
+      var rEd = restored.querySelector(".wysiwyg-block-content");
+      if (rEd) setCaretOffsetIn(rEd, raw.length);
+    }
+    return true;
+  }
+
   function handleBackspaceKey(state, block, ed, ev) {
+    if (tryRestoreTodoBrackets(state, block, ed, ev)) return;
     var type = block.dataset.blockType || "p";
     if (type === "table" || type === "image") return;
 
@@ -3279,6 +3339,20 @@
       if (!block) return;
 
       if (target.classList && target.classList.contains("wysiwyg-block-content")) {
+        if ((block.dataset.blockType || "p") === "p" && block.dataset.todoSuppressed === "1" && !(target.textContent || "")) {
+          delete block.dataset.todoSuppressed;
+        }
+        if ((block.dataset.blockType || "p") === "todo" && block.dataset.todoConsumeSpace === "1") {
+          var tVal = (target.textContent || "").replace(/[\u00a0\u3000]/g, " ");
+          block.dataset.todoConsumeSpace = "0";
+          if (tVal === " ") {
+            target.textContent = "";
+            setCaretOffsetIn(target, 0);
+            pushUndo(state, false);
+            scheduleSync(state);
+            return;
+          }
+        }
         if (checkBlockPrefixShortcut(state, block, target)) return;
         if (checkInlineShortcut(state, target)) {
           pushUndo(state, true);
@@ -3541,6 +3615,11 @@
 
       if (ev.key === "Backspace") {
         handleBackspaceKey(state, block, ed, ev);
+        return;
+      }
+
+      if (ev.key === "Delete") {
+        if (tryRestoreTodoBrackets(state, block, ed, ev)) return;
         return;
       }
 

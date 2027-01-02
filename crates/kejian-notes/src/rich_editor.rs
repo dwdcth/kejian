@@ -671,12 +671,23 @@ fn looks_like_inline_markdown(text: &str) -> bool {
     false
 }
 
+/// 记录刚由 `【】` / `[]` 等快捷语法转换而成的待办块，
+/// 供紧接其后的 `Backspace` / `Delete` 还原原始括号，以及吞掉习惯性尾随空格。
+#[derive(Clone, Debug)]
+struct TodoShortcutOrigin {
+    block: BlockId,
+    raw: String,
+    consume_next_space: bool,
+}
+
 /// 富文本块编辑会话（封装 `fdl_core::editor::core::Core` 与 D13 锚点旁表）。
 pub struct RichEditorSession {
     core: Core,
     anchors: HashMap<BlockId, String>,
     revision: u64,
     brush: Option<Brush>,
+    todo_shortcut_origin: Option<TodoShortcutOrigin>,
+    suppressed_todo_block: Option<BlockId>,
 }
 
 impl RichEditorSession {
@@ -744,6 +755,8 @@ impl RichEditorSession {
             anchors,
             revision: 0,
             brush: None,
+            todo_shortcut_origin: None,
+            suppressed_todo_block: None,
         }
     }
 
@@ -959,8 +972,38 @@ impl RichEditorSession {
         if s.is_empty() {
             return;
         }
+        // 清理已失效的待办抑制标记（移到其他块，或原块文本已清空）
+        if let Some(sup_id) = self.suppressed_todo_block {
+            let cur_id = self.core.sel.head.block;
+            let empty_now = self
+                .core
+                .text_of(sup_id)
+                .is_none_or(|t| t.text.is_empty());
+            if cur_id != sup_id || empty_now {
+                self.suppressed_todo_block = None;
+            }
+        }
+        // 紧接即时 `【】` 转换后的习惯性单个空格直接吞掉，避免待办文本开头多出空格，同时保留退格还原括号
+        if let Some(origin) = self.todo_shortcut_origin.as_mut() {
+            if origin.consume_next_space {
+                let p = self.core.sel.head;
+                let still_todo_start = self.core.sel.is_collapsed()
+                    && p.block == origin.block
+                    && p.offset == 0
+                    && matches!(self.core.kind_of(p.block), Some(BlockKind::Todo { .. }));
+                if still_todo_start && (s == " " || s == "\u{3000}") {
+                    origin.consume_next_space = false;
+                    self.bump();
+                    return;
+                }
+                origin.consume_next_space = false;
+            } else if s != "\u{200b}" && self.core.sel.head.block != origin.block {
+                self.todo_shortcut_origin = None;
+            }
+        }
         let had_dollar = s.contains('$');
         let had_space = s.contains(' ') || s.contains('\u{3000}');
+        let had_close_cjk_bracket = s.contains('】');
         let had_cjk_inline = s.chars().any(|c| {
             matches!(
                 c,
@@ -970,11 +1013,15 @@ impl RichEditorSession {
         let had_md_trigger =
             had_space || had_cjk_inline || s.chars().any(|c| matches!(c, '*' | '`' | '~' | '_' | '$'));
         self.core.insert_text(s);
-        if had_space {
-            let block_converted = self.try_chinese_block_shortcut()
-                || (s.contains(' ') && self.core.markdown_block_shortcut());
-            if !block_converted && s.contains(' ') {
-                self.core.autolink();
+        if had_close_cjk_bracket || had_space {
+            let todo_instant = self.try_chinese_todo_instant(had_close_cjk_bracket);
+            if !todo_instant && had_space {
+                let todo_suppressed = self.suppressed_todo_block == Some(self.core.sel.head.block);
+                let block_converted = self.try_chinese_block_shortcut()
+                    || (!todo_suppressed && s.contains(' ') && self.core.markdown_block_shortcut());
+                if !block_converted && s.contains(' ') {
+                    self.core.autolink();
+                }
             }
         }
         let in_unclosed_math = !had_dollar && self.is_caret_in_unclosed_math();
@@ -1002,6 +1049,91 @@ impl RichEditorSession {
             }
         }
         self.bump();
+    }
+
+    /// 即时识别行首中文待办括号 `【】` / `【 】` / `【x】` / `【X】`（无需再按空格）：
+    /// - 精确输入 `【】`：立即转为待办，并记录 `consume_next_space = true` 以吞掉习惯性尾随空格；
+    /// - 携带尾随空格 `【】 ` 或 IME 一次提交 `【】买菜` / `【】 买菜`：同样立即转换并保留后续文字。
+    fn try_chinese_todo_instant(&mut self, allow_with_trailing_text: bool) -> bool {
+        if !self.core.typing.md_shortcuts || !self.core.sel.is_collapsed() {
+            return false;
+        }
+        let p = self.core.sel.head;
+        if p.block == TITLE
+            || self.core.is_code(p.block)
+            || self.suppressed_todo_block == Some(p.block)
+            || !matches!(self.core.kind_of(p.block), Some(BlockKind::Text))
+        {
+            return false;
+        }
+        let Some(t) = self.core.text_of(p.block) else {
+            return false;
+        };
+        let end = t.text.floor_char_boundary(p.offset.min(t.len()));
+        let prefix = &t.text[..end];
+        const PATS: &[(&str, bool)] = &[
+            ("【】", false),
+            ("【 】", false),
+            ("【x】", true),
+            ("【X】", true),
+        ];
+        for &(raw, done) in PATS {
+            let Some(rest) = prefix.strip_prefix(raw) else {
+                continue;
+            };
+            let (strip_len, consume_next_space) = if rest.is_empty() {
+                (raw.len(), true)
+            } else if rest == " " || rest == "\u{3000}" {
+                (raw.len() + rest.len(), false)
+            } else if allow_with_trailing_text {
+                let sp_len = if let Some(after_sp) = rest.strip_prefix(' ') {
+                    let _ = after_sp;
+                    ' '.len_utf8()
+                } else if rest.starts_with('\u{3000}') {
+                    '\u{3000}'.len_utf8()
+                } else {
+                    0
+                };
+                (raw.len() + sp_len, false)
+            } else {
+                continue;
+            };
+            self.core.replace_in_block(p.block, 0..strip_len, "");
+            self.core.turn_into(&[p.block], BlockKind::Todo { done });
+            let next_off = end.saturating_sub(strip_len);
+            self.core.sel = Selection::caret(Pos::new(p.block, next_off));
+            self.todo_shortcut_origin = Some(TodoShortcutOrigin {
+                block: p.block,
+                raw: raw.to_string(),
+                consume_next_space,
+            });
+            return true;
+        }
+        false
+    }
+
+    /// 紧跟在由括号快捷转换而成的待办行首按 `Backspace` / `Delete` 时，还原为普通文本并恢复原括号。
+    fn try_restore_todo_brackets(&mut self) -> bool {
+        if !self.core.sel.is_collapsed() {
+            return false;
+        }
+        let p = self.core.sel.head;
+        if p.offset != 0 || !matches!(self.core.kind_of(p.block), Some(BlockKind::Todo { .. })) {
+            return false;
+        }
+        let matches_origin = self
+            .todo_shortcut_origin
+            .as_ref()
+            .is_some_and(|o| o.block == p.block);
+        if !matches_origin {
+            return false;
+        }
+        let origin = self.todo_shortcut_origin.take().expect("checked");
+        self.core.turn_into(&[p.block], BlockKind::Text);
+        self.core.replace_in_block(p.block, 0..0, &origin.raw);
+        self.core.sel = Selection::caret(Pos::new(p.block, origin.raw.len()));
+        self.suppressed_todo_block = Some(p.block);
+        true
     }
 
     /// 思源风格中文块级快捷语法（无需切换英文输入法；支持半角/全角空格触发）。
@@ -1074,8 +1206,16 @@ impl RichEditorSession {
         }
 
         let target_kind: Option<BlockKind> = match body {
-            "【】" | "【 】" | "[]" | "[ ]" => Some(BlockKind::Todo { done: false }),
-            "【x】" | "【X】" | "[x]" | "[X]" => Some(BlockKind::Todo { done: true }),
+            "【】" | "【 】" | "[]" | "[ ]"
+                if self.suppressed_todo_block != Some(p.block) =>
+            {
+                Some(BlockKind::Todo { done: false })
+            }
+            "【x】" | "【X】" | "[x]" | "[X]"
+                if self.suppressed_todo_block != Some(p.block) =>
+            {
+                Some(BlockKind::Todo { done: true })
+            }
             "》" | "＞" | ">" if !in_cell && !in_quote => Some(BlockKind::Quote),
             "－" | "—" | "——" | "＊" | "＋" => Some(BlockKind::Bullet),
             _ => None,
@@ -1112,9 +1252,17 @@ impl RichEditorSession {
         let Some(kind) = target_kind else {
             return false;
         };
+        let todo_raw = matches!(kind, BlockKind::Todo { .. }).then(|| body.to_string());
         self.core.replace_in_block(p.block, 0..end, "");
         self.core.turn_into(&[p.block], kind);
         self.core.sel = Selection::caret(Pos::new(p.block, 0));
+        if let Some(raw) = todo_raw {
+            self.todo_shortcut_origin = Some(TodoShortcutOrigin {
+                block: p.block,
+                raw,
+                consume_next_space: false,
+            });
+        }
         true
     }
 
@@ -1416,6 +1564,7 @@ impl RichEditorSession {
     }
 
     pub fn enter(&mut self) {
+        self.todo_shortcut_origin = None;
         if self.core.equation_on_leave() {
             self.bump();
         }
@@ -2106,18 +2255,30 @@ impl RichEditorSession {
     }
 
     pub fn backspace(&mut self) {
+        if self.try_restore_todo_brackets() {
+            self.bump();
+            return;
+        }
         self.core.backspace();
         self.ensure_body_caret();
         self.bump();
     }
 
     pub fn delete_forward(&mut self) {
+        if self.try_restore_todo_brackets() {
+            self.bump();
+            return;
+        }
         self.core.delete_forward();
         self.ensure_body_caret();
         self.bump();
     }
 
     pub fn delete_word_back(&mut self) {
+        if self.try_restore_todo_brackets() {
+            self.bump();
+            return;
+        }
         self.core.delete_word_back();
         self.ensure_body_caret();
         self.bump();

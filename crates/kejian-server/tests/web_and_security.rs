@@ -2425,6 +2425,11 @@ async fn web_reports_percent_encodes_metric_links_and_assets_have_pinyin_and_dar
             "editor.js SLASH_COMMANDS missing pinyin initial {initial:?}"
         );
     }
+    assert!(
+        editor_js.contains("tryRestoreTodoBrackets")
+            && editor_js.contains("ev.key === \"Delete\""),
+        "editor.js must restore todo brackets on Backspace/Delete"
+    );
     let app_css = include_str!("../web/app.css");
     assert!(app_css.contains(r#":root:not([data-theme="light"])"#));
     assert!(app_css.contains(r#":root[data-theme="dark"]"#));
