@@ -672,12 +672,14 @@ fn looks_like_inline_markdown(text: &str) -> bool {
 }
 
 /// 记录刚由 `【】` / `[]` 等快捷语法转换而成的待办块，
-/// 供紧接其后的 `Backspace` / `Delete` 还原原始括号，以及吞掉习惯性尾随空格。
+/// 供紧接其后的 `Backspace` / `Delete` 还原原始括号、吞掉习惯性尾随空格，
+/// 以及支持行首连按 `[` 升格为 `【【` 双链。
 #[derive(Clone, Debug)]
 struct TodoShortcutOrigin {
     block: BlockId,
     raw: String,
     consume_next_space: bool,
+    pristine: bool,
 }
 
 /// 富文本块编辑会话（封装 `fdl_core::editor::core::Core` 与 D13 锚点旁表）。
@@ -688,6 +690,8 @@ pub struct RichEditorSession {
     brush: Option<Brush>,
     todo_shortcut_origin: Option<TodoShortcutOrigin>,
     suppressed_todo_block: Option<BlockId>,
+    /// macOS 中文输入法自动配对 `【】` / `【【】】` 后紧随的单个合成 `Left` 键抑制窗口。
+    consume_auto_pair_left_at: Option<(BlockId, usize, std::time::Instant)>,
 }
 
 impl RichEditorSession {
@@ -757,6 +761,7 @@ impl RichEditorSession {
             brush: None,
             todo_shortcut_origin: None,
             suppressed_todo_block: None,
+            consume_auto_pair_left_at: None,
         }
     }
 
@@ -983,6 +988,35 @@ impl RichEditorSession {
                 self.suppressed_todo_block = None;
             }
         }
+        // 行首刚由 `【】` 即时转为待办且尚未输入正文时，再次输入 `【` 或 `【】` 视为双链升格 `【【` / `【【|】】`
+        if (s == "【" || s == "【】")
+            && self.core.sel.is_collapsed()
+            && self.core.sel.head.offset == 0
+            && self.todo_shortcut_origin.as_ref().is_some_and(|o| {
+                o.block == self.core.sel.head.block && o.raw == "【】" && o.pristine
+            })
+            && matches!(
+                self.core.kind_of(self.core.sel.head.block),
+                Some(BlockKind::Todo { .. })
+            )
+            && self
+                .core
+                .text_of(self.core.sel.head.block)
+                .is_some_and(|t| t.text.is_empty())
+        {
+            let bid = self.core.sel.head.block;
+            self.todo_shortcut_origin = None;
+            self.core.turn_into(&[bid], BlockKind::Text);
+            let full = if s == "【】" { "【【】】" } else { "【【" };
+            self.core.replace_in_block(bid, 0..0, full);
+            let caret_off = "【【".len();
+            self.core.sel = Selection::caret(Pos::new(bid, caret_off));
+            self.suppressed_todo_block = Some(bid);
+            self.consume_auto_pair_left_at = (s == "【】")
+                .then(|| (bid, caret_off, std::time::Instant::now()));
+            self.bump();
+            return;
+        }
         // 紧接即时 `【】` 转换后的习惯性单个空格直接吞掉，避免待办文本开头多出空格，同时保留退格还原括号
         if let Some(origin) = self.todo_shortcut_origin.as_mut() {
             if origin.consume_next_space {
@@ -997,9 +1031,19 @@ impl RichEditorSession {
                     return;
                 }
                 origin.consume_next_space = false;
-            } else if s != "\u{200b}" && self.core.sel.head.block != origin.block {
-                self.todo_shortcut_origin = None;
+                origin.pristine = false;
+                self.consume_auto_pair_left_at = None;
+            } else {
+                if s != "\u{200b}" {
+                    origin.pristine = false;
+                    self.consume_auto_pair_left_at = None;
+                }
+                if s != "\u{200b}" && self.core.sel.head.block != origin.block {
+                    self.todo_shortcut_origin = None;
+                }
             }
+        } else if s != "\u{200b}" {
+            self.consume_auto_pair_left_at = None;
         }
         let had_dollar = s.contains('$');
         let had_space = s.contains(' ') || s.contains('\u{3000}');
@@ -1016,9 +1060,28 @@ impl RichEditorSession {
         if had_close_cjk_bracket || had_space {
             let todo_instant = self.try_chinese_todo_instant(had_close_cjk_bracket);
             if !todo_instant && had_space {
-                let todo_suppressed = self.suppressed_todo_block == Some(self.core.sel.head.block);
+                let todo_prefix_suppressed =
+                    self.suppressed_todo_block == Some(self.core.sel.head.block)
+                        && self.core.text_of(self.core.sel.head.block).is_some_and(|t| {
+                            let end = t
+                                .text
+                                .floor_char_boundary(self.core.sel.head.offset.min(t.len()));
+                            matches!(
+                                &t.text[..end],
+                                "[] "
+                                    | "[ ] "
+                                    | "[x] "
+                                    | "[X] "
+                                    | "【】 "
+                                    | "【 】 "
+                                    | "【x】 "
+                                    | "【X】 "
+                            )
+                        });
                 let block_converted = self.try_chinese_block_shortcut()
-                    || (!todo_suppressed && s.contains(' ') && self.core.markdown_block_shortcut());
+                    || (!todo_prefix_suppressed
+                        && s.contains(' ')
+                        && self.core.markdown_block_shortcut());
                 if !block_converted && s.contains(' ') {
                     self.core.autolink();
                 }
@@ -1102,18 +1165,24 @@ impl RichEditorSession {
             self.core.turn_into(&[p.block], BlockKind::Todo { done });
             let next_off = end.saturating_sub(strip_len);
             self.core.sel = Selection::caret(Pos::new(p.block, next_off));
+            let pristine = end == strip_len;
             self.todo_shortcut_origin = Some(TodoShortcutOrigin {
                 block: p.block,
                 raw: raw.to_string(),
                 consume_next_space,
+                pristine,
             });
+            self.consume_auto_pair_left_at = (raw == "【】" && consume_next_space)
+                .then(|| (p.block, 0, std::time::Instant::now()));
             return true;
         }
         false
     }
 
     /// 紧跟在由括号快捷转换而成的待办行首按 `Backspace` / `Delete` 时，还原为普通文本并恢复原括号。
-    fn try_restore_todo_brackets(&mut self) -> bool {
+    /// 当 `is_forward_delete` 为 `true`（`Delete` 键）时，仅在待办行仍为空或未编辑（`pristine`）时还原，
+    /// 避免用户输入正文后回到行首按 `Delete` 误撤销待办格式。
+    fn try_restore_todo_brackets(&mut self, is_forward_delete: bool) -> bool {
         if !self.core.sel.is_collapsed() {
             return false;
         }
@@ -1121,14 +1190,15 @@ impl RichEditorSession {
         if p.offset != 0 || !matches!(self.core.kind_of(p.block), Some(BlockKind::Todo { .. })) {
             return false;
         }
-        let matches_origin = self
-            .todo_shortcut_origin
-            .as_ref()
-            .is_some_and(|o| o.block == p.block);
-        if !matches_origin {
+        let is_empty = self.core.text_of(p.block).is_some_and(|t| t.text.is_empty());
+        let allowed = self.todo_shortcut_origin.as_ref().is_some_and(|o| {
+            o.block == p.block && (!is_forward_delete || is_empty || o.pristine)
+        });
+        if !allowed {
             return false;
         }
         let origin = self.todo_shortcut_origin.take().expect("checked");
+        self.consume_auto_pair_left_at = None;
         self.core.turn_into(&[p.block], BlockKind::Text);
         self.core.replace_in_block(p.block, 0..0, &origin.raw);
         self.core.sel = Selection::caret(Pos::new(p.block, origin.raw.len()));
@@ -1261,7 +1331,9 @@ impl RichEditorSession {
                 block: p.block,
                 raw,
                 consume_next_space: false,
+                pristine: true,
             });
+            self.consume_auto_pair_left_at = None;
         }
         true
     }
@@ -1565,6 +1637,7 @@ impl RichEditorSession {
 
     pub fn enter(&mut self) {
         self.todo_shortcut_origin = None;
+        self.consume_auto_pair_left_at = None;
         if self.core.equation_on_leave() {
             self.bump();
         }
@@ -2255,7 +2328,7 @@ impl RichEditorSession {
     }
 
     pub fn backspace(&mut self) {
-        if self.try_restore_todo_brackets() {
+        if self.try_restore_todo_brackets(false) {
             self.bump();
             return;
         }
@@ -2265,7 +2338,7 @@ impl RichEditorSession {
     }
 
     pub fn delete_forward(&mut self) {
-        if self.try_restore_todo_brackets() {
+        if self.try_restore_todo_brackets(true) {
             self.bump();
             return;
         }
@@ -2275,7 +2348,7 @@ impl RichEditorSession {
     }
 
     pub fn delete_word_back(&mut self) {
-        if self.try_restore_todo_brackets() {
+        if self.try_restore_todo_brackets(false) {
             self.bump();
             return;
         }
@@ -2383,6 +2456,9 @@ impl RichEditorSession {
         if id == TITLE {
             return;
         }
+        self.todo_shortcut_origin = None;
+        self.suppressed_todo_block = None;
+        self.consume_auto_pair_left_at = None;
         if matches!(kind, RichBlockKind::Divider) {
             self.core.sel = Selection::caret(Pos::new(id, self.core.len_of(id)));
             let div_id = self
@@ -2743,6 +2819,13 @@ impl RichEditorSession {
     }
 
     pub fn set_caret(&mut self, pos: Pos) {
+        self.consume_auto_pair_left_at = None;
+        if let Some(origin) = self.todo_shortcut_origin.as_mut() {
+            origin.consume_next_space = false;
+            if pos.block != origin.block {
+                self.todo_shortcut_origin = None;
+            }
+        }
         self.apply_head(pos, false);
         if self.core.equation_on_leave() {
             self.bump();
@@ -2770,6 +2853,15 @@ impl RichEditorSession {
     }
 
     pub fn move_caret_left(&mut self, extend: bool) {
+        if !extend
+            && self.core.sel.is_collapsed()
+            && let Some((bid, off, ts)) = self.consume_auto_pair_left_at.take()
+            && self.core.sel.head == Pos::new(bid, off)
+            && ts.elapsed() <= std::time::Duration::from_millis(250)
+        {
+            // 吞掉 macOS/中文输入法自动配对 `【】` / `【【】】` 后紧随的单个合成左移键，避免光标错位
+            return;
+        }
         if !extend && !self.core.sel.is_collapsed() {
             let start = self.core.ordered().0;
             self.apply_head(start, false);
@@ -2816,6 +2908,7 @@ impl RichEditorSession {
     }
 
     pub fn move_caret_right(&mut self, extend: bool) {
+        self.consume_auto_pair_left_at = None;
         if !extend && !self.core.sel.is_collapsed() {
             let end = self.core.ordered().1;
             self.apply_head(end, false);
@@ -2913,6 +3006,9 @@ impl RichEditorSession {
     pub fn undo(&mut self) -> bool {
         let changed = self.core.undo();
         if changed {
+            self.todo_shortcut_origin = None;
+            self.suppressed_todo_block = None;
+            self.consume_auto_pair_left_at = None;
             self.core.pending_marks = None;
             self.ensure_body_caret();
             self.bump();
@@ -2923,6 +3019,9 @@ impl RichEditorSession {
     pub fn redo(&mut self) -> bool {
         let changed = self.core.redo();
         if changed {
+            self.todo_shortcut_origin = None;
+            self.suppressed_todo_block = None;
+            self.consume_auto_pair_left_at = None;
             self.core.pending_marks = None;
             self.ensure_body_caret();
             self.bump();

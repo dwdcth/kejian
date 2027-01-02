@@ -2427,8 +2427,13 @@ async fn web_reports_percent_encodes_metric_links_and_assets_have_pinyin_and_dar
     }
     assert!(
         editor_js.contains("tryRestoreTodoBrackets")
-            && editor_js.contains("ev.key === \"Delete\""),
-        "editor.js must restore todo brackets on Backspace/Delete"
+            && editor_js.contains("serializeInlineChildren(ed)")
+            && editor_js.contains("todoPristine")
+            && editor_js.contains("todoConsumeLeftOffset")
+            && editor_js.contains("ev.key === \"Delete\"")
+            && editor_js.contains("todoConsumeLeftUntil")
+            && editor_js.contains("ev.key === \"ArrowLeft\""),
+        "editor.js must restore todo brackets cleanly, preserve inline markup, escalate double-bracket wikilinks, and swallow auto-pair ArrowLeft"
     );
     let app_css = include_str!("../web/app.css");
     assert!(app_css.contains(r#":root:not([data-theme="light"])"#));

@@ -1964,6 +1964,11 @@
           if (todoBlk) {
             todoBlk.dataset.todoShortcutRaw = tp.raw;
             todoBlk.dataset.todoConsumeSpace = (!hasSp && !hasImmediateText) ? "1" : "0";
+            todoBlk.dataset.todoPristine = hasImmediateText ? "0" : "1";
+            if (tp.raw === "【】" && !hasSp && !hasImmediateText) {
+              todoBlk.dataset.todoConsumeLeftUntil = String(Date.now() + 250);
+              todoBlk.dataset.todoConsumeLeftOffset = "0";
+            }
             var todoEd = todoBlk.querySelector(".wysiwyg-block-content");
             if (todoEd && afterNoSp.length > 0) {
               setCaretOffsetIn(todoEd, afterNoSp.length);
@@ -2730,16 +2735,19 @@
     }, true);
   }
 
-  function tryRestoreTodoBrackets(state, block, ed, ev) {
+  function tryRestoreTodoBrackets(state, block, ed, ev, isForwardDelete) {
     if (!block || (block.dataset.blockType || "p") !== "todo") return false;
     var raw = block.dataset.todoShortcutRaw || "";
     if (!raw) return false;
     var sel = window.getSelection();
     if (!sel || !sel.rangeCount || !sel.isCollapsed) return false;
     if (getCaretOffsetIn(ed) !== 0) return false;
+    var isEmpty = !(ed.textContent || "");
+    if (isForwardDelete && !isEmpty && block.dataset.todoPristine !== "1") return false;
     ev.preventDefault();
+    var bodyRich = serializeInlineChildren(ed);
     var restored = convertBlockType(state, block, "p", {
-      text: raw + (ed.textContent || ""),
+      text: raw + bodyRich,
       focusEnd: false
     });
     if (restored) {
@@ -2751,7 +2759,7 @@
   }
 
   function handleBackspaceKey(state, block, ed, ev) {
-    if (tryRestoreTodoBrackets(state, block, ed, ev)) return;
+    if (tryRestoreTodoBrackets(state, block, ed, ev, false)) return;
     var type = block.dataset.blockType || "p";
     if (type === "table" || type === "image") return;
 
@@ -3319,7 +3327,28 @@
       var ed = ev.target && ev.target.isContentEditable ? ev.target : null;
       if (ed) {
         var block = getBlockFromNode(state, ed);
-        if (block && !checkBlockPrefixShortcut(state, block, ed)) {
+        if (block) {
+          if ((block.dataset.blockType || "p") === "todo" && block.dataset.todoShortcutRaw === "【】" && block.dataset.todoPristine === "1") {
+            var ceTxt = ed.textContent || "";
+            if (ceTxt === "【" || ceTxt === "【】") {
+              var ceFull = ceTxt === "【】" ? "【【】】" : "【【";
+              var ceRestored = convertBlockType(state, block, "p", { text: ceFull, focusEnd: false });
+              if (ceRestored) {
+                ceRestored.dataset.todoSuppressed = "1";
+                if (ceTxt === "【】") {
+                  ceRestored.dataset.todoConsumeLeftUntil = String(Date.now() + 250);
+                  ceRestored.dataset.todoConsumeLeftOffset = "2";
+                }
+                var ceEd = ceRestored.querySelector(".wysiwyg-block-content");
+                if (ceEd) {
+                  setCaretOffsetIn(ceEd, 2);
+                  maybeTriggerWikiMenu();
+                }
+              }
+              return;
+            }
+          }
+          if (checkBlockPrefixShortcut(state, block, ed)) return;
           if (checkInlineShortcut(state, ed)) {
             pushUndo(state, true);
             scheduleSync(state);
@@ -3342,6 +3371,26 @@
         if ((block.dataset.blockType || "p") === "p" && block.dataset.todoSuppressed === "1" && !(target.textContent || "")) {
           delete block.dataset.todoSuppressed;
         }
+        if ((block.dataset.blockType || "p") === "todo" && block.dataset.todoShortcutRaw === "【】" && block.dataset.todoPristine === "1") {
+          var rawTodoTxt = target.textContent || "";
+          if (rawTodoTxt === "【" || rawTodoTxt === "【】") {
+            var escFull = rawTodoTxt === "【】" ? "【【】】" : "【【";
+            var escRestored = convertBlockType(state, block, "p", { text: escFull, focusEnd: false });
+            if (escRestored) {
+              escRestored.dataset.todoSuppressed = "1";
+              if (rawTodoTxt === "【】") {
+                escRestored.dataset.todoConsumeLeftUntil = String(Date.now() + 250);
+                escRestored.dataset.todoConsumeLeftOffset = "2";
+              }
+              var escEd = escRestored.querySelector(".wysiwyg-block-content");
+              if (escEd) {
+                setCaretOffsetIn(escEd, 2);
+                maybeTriggerWikiMenu();
+              }
+            }
+            return;
+          }
+        }
         if ((block.dataset.blockType || "p") === "todo" && block.dataset.todoConsumeSpace === "1") {
           var tVal = (target.textContent || "").replace(/[\u00a0\u3000]/g, " ");
           block.dataset.todoConsumeSpace = "0";
@@ -3351,6 +3400,15 @@
             pushUndo(state, false);
             scheduleSync(state);
             return;
+          }
+          block.dataset.todoPristine = "0";
+          delete block.dataset.todoConsumeLeftUntil;
+          delete block.dataset.todoConsumeLeftOffset;
+        } else if ((block.dataset.blockType || "p") === "todo") {
+          if (target.textContent || "") block.dataset.todoPristine = "0";
+          if (block.dataset.todoConsumeLeftUntil) {
+            delete block.dataset.todoConsumeLeftUntil;
+            delete block.dataset.todoConsumeLeftOffset;
           }
         }
         if (checkBlockPrefixShortcut(state, block, target)) return;
@@ -3619,7 +3677,22 @@
       }
 
       if (ev.key === "Delete") {
-        if (tryRestoreTodoBrackets(state, block, ed, ev)) return;
+        if (tryRestoreTodoBrackets(state, block, ed, ev, true)) return;
+        return;
+      }
+
+      if (ev.key === "ArrowLeft") {
+        if (block.dataset.todoConsumeLeftUntil) {
+          var leftUntil = Number(block.dataset.todoConsumeLeftUntil) || 0;
+          var expectedOff = Number(block.dataset.todoConsumeLeftOffset || "0");
+          delete block.dataset.todoConsumeLeftUntil;
+          delete block.dataset.todoConsumeLeftOffset;
+          var lSel = window.getSelection();
+          if (Date.now() <= leftUntil && lSel && lSel.rangeCount && lSel.isCollapsed && getCaretOffsetIn(ed) === expectedOff) {
+            ev.preventDefault();
+            return;
+          }
+        }
         return;
       }
 

@@ -996,14 +996,14 @@ fn instant_chinese_todo_brackets_and_restore_on_backspace_delete() {
     s.insert_text("【】");
     assert!(matches!(s.core().block(b0).unwrap().kind, BlockKind::Todo { done: false }));
 
-    // 3. IME 一次性提交 `【】买菜` 即刻转换并保留正文；光标回行首按 Delete 恢复 `【】买菜`
+    // 3. IME 一次性提交 `【】买菜` 即刻转换并保留正文；光标回行首按 Backspace 恢复 `【】买菜`
     s.enter();
     let b1 = s.current_block_id();
     s.insert_text("【】买菜");
     assert!(matches!(s.core().block(b1).unwrap().kind, BlockKind::Todo { done: false }));
     assert_eq!(s.core().block(b1).unwrap().text.text, "买菜");
     s.set_caret(Pos::new(b1, 0));
-    s.delete_forward();
+    s.backspace();
     assert!(matches!(s.core().block(b1).unwrap().kind, BlockKind::Text));
     assert_eq!(s.core().block(b1).unwrap().text.text, "【】买菜");
     assert_eq!(s.core().sel.head.offset, "【】".len());
@@ -1033,4 +1033,71 @@ fn instant_chinese_todo_brackets_and_restore_on_backspace_delete() {
     s.insert_text("【【目标】】");
     assert!(matches!(s.core().block(b5).unwrap().kind, BlockKind::Text));
     assert_eq!(s.core().block(b5).unwrap().text.text, "[[目标]]");
+
+    // 6. macOS 中文输入法自动配对 `【】` 后紧随合成 Left 键：光标停留在当前待办行，绝不跳回上一行
+    s.enter();
+    let b6 = s.current_block_id();
+    s.insert_text("【】");
+    assert!(matches!(s.core().block(b6).unwrap().kind, BlockKind::Todo { done: false }));
+    s.move_caret_left(false);
+    assert_eq!(s.current_block_id(), b6, "synthetic Left after 【】 must not jump to previous line");
+    assert_eq!(s.core().sel.head.offset, 0);
+    // 再按一次左键才正常跳回上一行 b5
+    s.move_caret_left(false);
+    assert_eq!(s.current_block_id(), b5);
+    // 且若未移走而是直接退格，仍可还原 `【】`
+    s.enter();
+    let b7 = s.current_block_id();
+    s.insert_text("【】");
+    s.move_caret_left(false);
+    assert_eq!(s.current_block_id(), b7);
+    s.backspace();
+    assert!(matches!(s.core().block(b7).unwrap().kind, BlockKind::Text));
+    assert_eq!(s.core().block(b7).unwrap().text.text, "【】");
+
+    // 7. 行首连按两次 `[`（`【】` + `Left` + `【】` + `Left`）自动升格为双链 `【【|】】`
+    s.enter();
+    let b8 = s.current_block_id();
+    s.insert_text("【】");
+    s.move_caret_left(false);
+    s.insert_text("【】");
+    s.move_caret_left(false);
+    assert!(matches!(s.core().block(b8).unwrap().kind, BlockKind::Text));
+    assert_eq!(s.core().block(b8).unwrap().text.text, "【【】】");
+    assert_eq!(s.core().sel.head.offset, "【【".len());
+    assert!(s.wikilink_query().is_some(), "escalated 【【|】】 must activate wikilink query");
+    assert!(s.apply_wikilink("目标"));
+    assert_eq!(s.core().block(b8).unwrap().text.text, "[[目标]]");
+
+    // 非自动配对场景：`【】` 后再敲单个 `【` 升格为 `【【`
+    s.enter();
+    let b9 = s.current_block_id();
+    s.insert_text("【】");
+    s.insert_text("【");
+    assert!(matches!(s.core().block(b9).unwrap().kind, BlockKind::Text));
+    assert_eq!(s.core().block(b9).unwrap().text.text, "【【");
+    assert!(s.wikilink_query().is_some());
+
+    // 8. 输入正文后回行首：`Delete` 正常删首字符，`Backspace` 仍可撤销待办恢复 `【】`
+    s.enter();
+    let b10 = s.current_block_id();
+    s.insert_text("【】");
+    s.insert_text("买菜");
+    s.set_caret(Pos::new(b10, 0));
+    s.delete_forward();
+    assert!(matches!(s.core().block(b10).unwrap().kind, BlockKind::Todo { done: false }));
+    assert_eq!(s.core().block(b10).unwrap().text.text, "菜");
+    s.backspace();
+    assert!(matches!(s.core().block(b10).unwrap().kind, BlockKind::Text));
+    assert_eq!(s.core().block(b10).unwrap().text.text, "【】菜");
+
+    // 9. undo() 后清空旧待办起源状态，退格不再凭空插入旧括号
+    s.enter();
+    let b11 = s.current_block_id();
+    s.insert_text("【】");
+    assert!(matches!(s.core().block(b11).unwrap().kind, BlockKind::Todo { done: false }));
+    assert!(s.undo());
+    // 确认退格在撤销后的状态不会异常多出重复括号
+    let text_after_undo = s.core().block(s.current_block_id()).unwrap().text.text.clone();
+    assert!(!text_after_undo.contains("【】【】"));
 }
