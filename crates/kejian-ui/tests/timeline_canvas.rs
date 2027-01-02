@@ -882,6 +882,31 @@ fn focus_minute_centers_current_time_and_handles_panoramic_and_edges() {
 }
 
 #[test]
+fn ensure_minute_visible_keeps_daytime_and_jumps_outside_or_near_edges() {
+    // 默认 07:30..19:00（450..1140）
+    let mut canvas = TimelineCanvasState::default();
+    canvas.ensure_minute_visible(600.0); // 10:00 舒适区内 → 不动
+    assert!((canvas.view_start_min - 450.0).abs() < 1e-3);
+    assert!((canvas.view_span_min - 690.0).abs() < 1e-3);
+
+    // 22:04（1324）位于视口外 → 定位至日末包含 22:04（750..1440）
+    canvas.ensure_minute_visible(22.0 * 60.0 + 4.0);
+    assert!((canvas.view_start_min - 750.0).abs() < 1e-3);
+    assert!((canvas.view_start_min + canvas.view_span_min - 1440.0).abs() < 1e-3);
+
+    // 凌晨 01:30（90）位于视口外 → 定位至日初（0..690）
+    canvas.ensure_minute_visible(90.0);
+    assert!((canvas.view_start_min - 0.0).abs() < 1e-3);
+    assert!((canvas.view_span_min - 690.0).abs() < 1e-3);
+
+    // 贴近默认底边 18:30（1110 > 1140 - 60）→ 居中显示 18:30
+    let mut edge_canvas = TimelineCanvasState::default();
+    edge_canvas.ensure_minute_visible(1110.0);
+    let mid = edge_canvas.view_start_min + edge_canvas.view_span_min * 0.5;
+    assert!((mid - 1095.0).abs() <= 15.5, "expected near-edge jump to center 18:30, mid={mid}");
+}
+
+#[test]
 fn worker_links_note_todos_and_task_notes_into_task_vm() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let db_path = tmp.path().join("note_task_links.sqlite");

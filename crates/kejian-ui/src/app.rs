@@ -398,6 +398,13 @@ impl KejianApp {
         let selected_report_idx = (!snap.report_rows.is_empty()).then_some(0);
         let mut initial_sync_progress = crate::state::SyncProgressVm::default();
         initial_sync_progress.sync_from_status(&snap.sync_status);
+        let now_local = chrono::Local::now();
+        let mut timeline_canvas = crate::timeline_canvas::TimelineCanvasState::default();
+        if !headless_demo {
+            use chrono::Timelike;
+            timeline_canvas
+                .ensure_minute_visible((now_local.hour() * 60 + now_local.minute()) as f32);
+        }
 
         Self {
             tx_msg,
@@ -446,8 +453,8 @@ impl KejianApp {
             notes_sidebar_mode: crate::state::NotesSidebarMode::Tree,
             notes_tag_filter: None,
             timeline_range: TimelineRange::Day,
-            timeline_anchor_date: chrono::Local::now().date_naive(),
-            timeline_canvas: crate::timeline_canvas::TimelineCanvasState::default(),
+            timeline_anchor_date: now_local.date_naive(),
+            timeline_canvas,
             settings_sub_tab: SettingsSubTab::ImportExport,
 
             snap,
@@ -2442,7 +2449,11 @@ impl KejianApp {
     }
 
     pub fn timeline_jump_today(&mut self) {
-        self.timeline_anchor_date = chrono::Local::now().date_naive();
+        use chrono::Timelike;
+        let now = chrono::Local::now();
+        self.timeline_anchor_date = now.date_naive();
+        self.timeline_canvas
+            .focus_minute((now.hour() * 60 + now.minute()) as f32);
     }
 
     pub fn open_create_time_record_modal_with_mode(
@@ -7187,6 +7198,12 @@ impl App for KejianApp {
             crate::platform::set_dock_visible(true);
             if !app.windows().contains(&Window::MAIN) {
                 opened_this_tick = true;
+                let now_local = chrono::Local::now();
+                if self.timeline_anchor_date == now_local.date_naive() {
+                    use chrono::Timelike;
+                    self.timeline_canvas
+                        .ensure_minute_visible((now_local.hour() * 60 + now_local.minute()) as f32);
+                }
                 app.open_window(Window::MAIN, self.main_window_options());
                 if std::mem::take(&mut self.revisions_evicted_on_close) {
                     self.send_cmd(WorkerCmd::RefreshSnapshot);
@@ -8967,6 +8984,26 @@ mod tests {
         assert_eq!(
             opts.spare_surface_idle_timeout,
             Some(std::time::Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn timeline_jump_today_focuses_current_local_minute() {
+        use chrono::Timelike;
+        let mut app = KejianApp::for_demo(crate::state::Tab::Timeline, false);
+        // 先故意移到远离当前时刻的位置
+        app.timeline_canvas.view_start_min = 0.0;
+        app.timeline_canvas.view_span_min = 240.0;
+        let before = chrono::Local::now();
+        app.timeline_jump_today();
+        let after = chrono::Local::now();
+        assert_eq!(app.timeline_anchor_date, after.date_naive());
+        let now_m = (before.hour() * 60 + before.minute()) as f32;
+        let end_m = app.timeline_canvas.view_start_min + app.timeline_canvas.view_span_min;
+        assert!(
+            now_m >= app.timeline_canvas.view_start_min - 1.0 && now_m <= end_m + 1.0,
+            "current minute {now_m} not visible in [{}, {end_m}]",
+            app.timeline_canvas.view_start_min
         );
     }
 }

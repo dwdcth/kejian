@@ -142,6 +142,10 @@
   function initTimelineDrag() {
     var canvas = document.getElementById("timeline-canvas");
     if (!canvas) return;
+    var nowLine = canvas.querySelector(".tl-now-line");
+    if (nowLine && !window.location.hash && nowLine.scrollIntoView) {
+      nowLine.scrollIntoView({ block: "center", behavior: "instant" });
+    }
     var dayStr = canvas.getAttribute("data-day") || "";
     var dragState = null;
 

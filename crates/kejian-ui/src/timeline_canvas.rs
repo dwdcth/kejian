@@ -312,6 +312,21 @@ impl TimelineCanvasState {
         self.view_start_min = (target - span * 0.5).clamp(0.0, MAX_VIEW_SPAN_MIN - span);
     }
 
+    /// 若 `target_min` 落在当前视口外或过于贴近上下边缘，则将其居中定位；
+    /// 若已处于视口舒适区内，则保持用户当前视图不动。
+    pub fn ensure_minute_visible(&mut self, target_min: f32) {
+        if !target_min.is_finite() {
+            return;
+        }
+        let target = target_min.clamp(0.0, MAX_VIEW_SPAN_MIN);
+        let margin = (self.view_span_min * 0.12).min(60.0);
+        let vis_start = self.view_start_min + margin;
+        let vis_end = self.view_start_min + self.view_span_min - margin;
+        if target < vis_start || target > vis_end {
+            self.focus_minute(target);
+        }
+    }
+
     /// 围绕画布纵向比例 `anchor_y_frac`（0..=1）平滑缩放时间范围。
     pub fn zoom_around(&mut self, factor: f32, anchor_y_frac: f32) {
         if !factor.is_finite() || factor <= 0.0 {
