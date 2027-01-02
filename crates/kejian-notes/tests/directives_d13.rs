@@ -447,3 +447,23 @@ fn two_clients_same_line_get_distinct_anchors_and_merge_by_anchor() {
     assert_eq!(out_r.updated, 0);
     assert_eq!(sink_r.total_calls(), 0);
 }
+
+#[test]
+fn chinese_fullwidth_brackets_and_at_time_directives() {
+    let md = "\
+- 【】 中文待办
+- 【 】 全角空格待办
+- 【x】 已完成中文待办
+- ＠time 09:00-10:00 晨会";
+    let d = parse_note_directives(md, &test_syntax());
+    assert_eq!(d.len(), 4);
+    assert!(matches!(d[0].kind, DirectiveKind::Task { done: false }));
+    assert_eq!(d[0].text.title, "中文待办");
+    assert!(matches!(d[1].kind, DirectiveKind::Task { done: false }));
+    assert_eq!(d[1].text.title, "全角空格待办");
+    assert!(matches!(d[2].kind, DirectiveKind::Task { done: true }));
+    assert_eq!(d[2].text.title, "已完成中文待办");
+    assert!(matches!(d[3].kind, DirectiveKind::TimeEntry));
+    assert_eq!(d[3].text.title, "晨会");
+    assert!(d[3].text.time.is_some());
+}

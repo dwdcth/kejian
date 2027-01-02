@@ -763,3 +763,142 @@ fn multi_column_nested_add_delete_set_count_and_exit_container() {
     assert!(reloaded.to_docxml().contains("<grid>"));
     assert!(reloaded.to_docxml().contains("末栏待迁移内容"));
 }
+
+#[test]
+fn siyuan_style_chinese_wikilink_slash_block_and_inline_shortcuts() {
+    // 1. 双链触发：[[ / 【【 / 【[ / （（，以及单 【 不触发
+    let mut s = RichEditorSession::from_markdown("", "中文双链");
+    s.insert_text("【重要】");
+    assert!(s.wikilink_query().is_none(), "single 【 must not trigger wikilink");
+
+    s.enter();
+    s.insert_text("【【");
+    assert_eq!(s.wikilink_query().map(|(_, _, q)| q), Some(String::new()));
+    s.insert_text("刻简");
+    assert_eq!(s.wikilink_query().map(|(_, _, q)| q), Some("刻简".to_string()));
+    // 模拟 IME 自动配对尾随 】】
+    let head = s.core().sel.head;
+    s.core_mut().replace_in_block(head.block, head.offset..head.offset, "】】");
+    s.core_mut().sel = Selection::caret(head);
+    assert!(s.apply_wikilink("刻简架构"));
+    assert_eq!(s.core().block(head.block).unwrap().text.text, "[[刻简架构]]");
+
+    // 完整手打 【【目标】】 与 （（目标）） 自动归一化为 [[目标]]
+    s.enter();
+    s.insert_text("【【研发周报】】");
+    let b_wl1 = s.current_block_id();
+    assert_eq!(s.core().block(b_wl1).unwrap().text.text, "[[研发周报]]");
+
+    s.enter();
+    s.insert_text("（（季度复盘））");
+    let b_wl2 = s.current_block_id();
+    assert_eq!(s.core().block(b_wl2).unwrap().text.text, "[[季度复盘]]");
+
+    // 2. 斜杠菜单中文触发（、 / ／）+ 正文顿号不误触 + 拼音过滤
+    let mut sl = RichEditorSession::from_markdown("", "斜杠中文");
+    sl.insert_text("苹果、香蕉");
+    assert!(sl.slash_query().is_none(), "inline 苹果、香蕉 must not trigger slash");
+
+    sl.enter();
+    sl.insert_text("、bt");
+    assert_eq!(sl.slash_query().map(|(_, _, q)| q), Some("bt".to_string()));
+    let bt_hits = slash_items("bt");
+    assert!(
+        bt_hits.iter().any(|i| i.label.contains("标题")),
+        "expected pinyin bt -> 标题, got {bt_hits:?}"
+    );
+    let dm_hits = slash_items("dm");
+    assert!(
+        dm_hits.iter().any(|i| i.cmd == SlashCommand::Code),
+        "expected pinyin dm -> Code, got {dm_hits:?}"
+    );
+
+    sl.enter();
+    sl.insert_text("空格 ／");
+    assert_eq!(sl.slash_query().map(|(_, _, q)| q), Some(String::new()));
+
+    // 3. 中文块级快捷（＃ / 【】 / 【x】 / 》 / 1、 / ···rust / ——— / ￥￥ / 全角空格）
+    let mut bk = RichEditorSession::from_markdown("", "中文块");
+    bk.insert_text("＃ ");
+    assert_eq!(bk.active_block_kind(), Some(RichBlockKind::Heading(1)));
+
+    bk.enter();
+    bk.insert_text("【】\u{3000}");
+    assert!(matches!(bk.core().kind_of(bk.current_block_id()), Some(BlockKind::Todo { done: false })));
+
+    bk.enter();
+    bk.insert_text("【x】 ");
+    assert!(matches!(bk.core().kind_of(bk.current_block_id()), Some(BlockKind::Todo { done: true })));
+
+    bk.enter();
+    bk.insert_text("》 ");
+    assert_eq!(bk.active_block_kind(), Some(RichBlockKind::Quote));
+
+    bk.enter();
+    bk.insert_text("1、 ");
+    assert!(matches!(bk.core().kind_of(bk.current_block_id()), Some(BlockKind::Ordered { .. })));
+
+    bk.enter();
+    bk.insert_text("···rust ");
+    assert!(matches!(bk.core().kind_of(bk.current_block_id()), Some(BlockKind::Code { lang, .. }) if lang.eq_ignore_ascii_case("rust")));
+
+    // 4. Enter 触发代码块、分割线、块级公式
+    let mut en = RichEditorSession::from_markdown("", "回车块");
+    en.insert_text("···py");
+    en.enter();
+    assert!(matches!(en.core().kind_of(en.current_block_id()), Some(BlockKind::Code { lang, .. }) if lang.eq_ignore_ascii_case("python")));
+
+    let mut dv = RichEditorSession::from_markdown("", "分割线");
+    dv.insert_text("———");
+    dv.enter();
+    assert!(dv.doc().blocks.iter().any(|b| matches!(b.kind, BlockKind::Divider)));
+
+    let mut eq = RichEditorSession::from_markdown("", "公式块");
+    eq.insert_text("￥￥");
+    eq.enter();
+    let eq_id = eq.current_block_id();
+    assert!(eq.core().text_of(eq_id).unwrap().spans().any(|(_, m)| m.inline.is_some()));
+
+    // 5. 中文行内快捷（＊＊粗体＊＊、～～删除线～～、··代码··、｀代码｀、＝＝高亮＝＝、￥公式￥）
+    let mut inl = RichEditorSession::from_markdown("", "行内中文");
+    inl.insert_text("＊＊加粗＊＊");
+    let b0 = inl.current_block_id();
+    assert!(inl.core().block(b0).unwrap().text.runs.iter().any(|r| r.marks.bold));
+
+    inl.enter();
+    inl.insert_text("～～删除～～");
+    let b1 = inl.current_block_id();
+    assert!(inl.core().block(b1).unwrap().text.runs.iter().any(|r| r.marks.strike));
+
+    inl.enter();
+    inl.insert_text("··let x··");
+    let b2 = inl.current_block_id();
+    assert!(inl.core().block(b2).unwrap().text.runs.iter().any(|r| r.marks.code));
+
+    inl.enter();
+    inl.insert_text("｀fn foo｀");
+    let b3 = inl.current_block_id();
+    assert!(inl.core().block(b3).unwrap().text.runs.iter().any(|r| r.marks.code));
+
+    inl.enter();
+    inl.insert_text("＝＝重点＝＝");
+    let b4 = inl.current_block_id();
+    assert!(inl.core().block(b4).unwrap().text.runs.iter().any(|r| r.marks.bg_color.is_some()));
+
+    inl.enter();
+    for ch in "￥a+b￥".chars() {
+        inl.insert_text(&ch.to_string());
+    }
+    let b5 = inl.current_block_id();
+    assert!(inl.core().block(b5).unwrap().text.spans().any(|(_, m)| {
+        m.inline.as_ref().and_then(kejian_notes::fdl_core::model::Inline::equation) == Some("a+b")
+    }));
+
+    // 保护规则：约翰·史密斯 与 ￥100 不得误触
+    inl.enter();
+    inl.insert_text("约翰·史密斯 ￥100");
+    let b6 = inl.current_block_id();
+    let t6 = inl.core().block(b6).unwrap();
+    assert_eq!(t6.text.text, "约翰·史密斯 ￥100");
+    assert!(t6.text.runs.iter().all(|r| !r.marks.code && r.marks.inline.is_none()));
+}

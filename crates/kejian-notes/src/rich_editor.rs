@@ -356,12 +356,13 @@ const SLASH_ITEMS: &[SlashItem] = &[
     },
 ];
 
-/// 按中英文标签、快捷前缀与关键词大小写不敏感过滤斜杠命令。
+/// 按中英文标签、快捷前缀、关键词与拼音大小写不敏感过滤斜杠命令。
 pub fn slash_items(query: &str) -> Vec<SlashItem> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return SLASH_ITEMS.to_vec();
     }
+    let is_ascii_alpha = q.chars().all(|c| c.is_ascii_alphabetic());
     SLASH_ITEMS
         .iter()
         .copied()
@@ -369,6 +370,12 @@ pub fn slash_items(query: &str) -> Vec<SlashItem> {
             item.label.to_lowercase().contains(&q)
                 || item.shortcut.to_lowercase().contains(&q)
                 || item.keywords.to_lowercase().contains(&q)
+                || (is_ascii_alpha
+                    && (fdl_core::spell::matches(item.label, &q)
+                        || item
+                            .keywords
+                            .split_whitespace()
+                            .any(|kw| !kw.is_ascii() && fdl_core::spell::matches(kw, &q))))
         })
         .collect()
 }
@@ -953,26 +960,304 @@ impl RichEditorSession {
             return;
         }
         let had_dollar = s.contains('$');
-        let had_md_trigger = s.chars().any(|c| matches!(c, '*' | '`' | '~' | '_' | '$' | ' '));
+        let had_space = s.contains(' ') || s.contains('\u{3000}');
+        let had_cjk_inline = s.chars().any(|c| {
+            matches!(
+                c,
+                '＊' | '～' | '｀' | '·' | '＝' | '=' | '￥' | '¥' | '】' | '）' | ']' | ')'
+            )
+        });
+        let had_md_trigger =
+            had_space || had_cjk_inline || s.chars().any(|c| matches!(c, '*' | '`' | '~' | '_' | '$'));
         self.core.insert_text(s);
-        if s.contains(' ') {
-            self.core.markdown_block_shortcut();
-            self.core.autolink();
+        if had_space {
+            let block_converted = self.try_chinese_block_shortcut()
+                || (s.contains(' ') && self.core.markdown_block_shortcut());
+            if !block_converted && s.contains(' ') {
+                self.core.autolink();
+            }
         }
         let in_unclosed_math = !had_dollar && self.is_caret_in_unclosed_math();
-        let has_emph_delim = s.chars().any(|c| matches!(c, '*' | '_' | '~'));
+        let has_emph_delim = s
+            .chars()
+            .any(|c| matches!(c, '*' | '_' | '~' | '＊' | '～'));
         if had_md_trigger || in_unclosed_math {
-            let converted = if in_unclosed_math && has_emph_delim && !s.contains('`') {
+            let converted = if had_cjk_inline && self.try_normalize_chinese_wikilink_at_caret() {
+                true
+            } else if in_unclosed_math && has_emph_delim && !s.contains('`') {
                 // 在未闭合 `$...$` 内输入 `*`/`_`/`~` 时跳过行内格式快捷转换，防止破坏公式
                 false
+            } else if self.core.markdown_inline_shortcut() {
+                true
+            } else if had_cjk_inline {
+                self.try_chinese_inline_shortcut()
             } else {
-                self.core.markdown_inline_shortcut()
+                false
             };
             if had_dollar && !converted {
                 self.try_convert_inline_equation_at_caret();
             }
         }
         self.bump();
+    }
+
+    /// 思源风格中文块级快捷语法（无需切换英文输入法；支持半角/全角空格触发）。
+    fn try_chinese_block_shortcut(&mut self) -> bool {
+        if !self.core.typing.md_shortcuts || !self.core.sel.is_collapsed() {
+            return false;
+        }
+        let p = self.core.sel.head;
+        if p.block == TITLE || self.core.is_code(p.block) || self.core.text_of(p.block).is_none() {
+            return false;
+        }
+        let cur_kind = match self.core.kind_of(p.block) {
+            Some(k) => k.clone(),
+            None => return false,
+        };
+        let in_cell = self.core.is_in_table(p.block);
+        let in_quote = self
+            .core
+            .parent_of(p.block)
+            .is_some_and(|par| matches!(par.kind, BlockKind::Quote));
+        let in_callout = self
+            .core
+            .parent_of(p.block)
+            .is_some_and(|par| matches!(par.kind, BlockKind::Callout { .. }));
+        let Some(t) = self.core.text_of(p.block) else {
+            return false;
+        };
+        let end = t.text.floor_char_boundary(p.offset.min(t.len()));
+        let prefix = &t.text[..end];
+        let body = match prefix
+            .strip_suffix(' ')
+            .or_else(|| prefix.strip_suffix('\u{3000}'))
+        {
+            Some(b) => b,
+            None => return false,
+        };
+
+        // 分割线：——— / －－－ / ＊＊＊
+        if !in_callout && matches!(body, "———" | "－－－" | "＊＊＊") {
+            let tail = self.core.text_of(p.block).unwrap().slice(end..t.len());
+            self.core.replace_in_block(p.block, 0..t.len(), "");
+            self.turn_current_into(RichBlockKind::Divider);
+            if !tail.is_empty() {
+                let next_id = self.current_block_id();
+                if let Some(nt) = self.core.text_mut(next_id) {
+                    *nt = tail;
+                }
+            }
+            return true;
+        }
+
+        // 代码块：···lang / ｀｀｀lang
+        if !in_callout
+            && let Some(lang) = body
+                .strip_prefix("···")
+                .or_else(|| body.strip_prefix("｀｀｀"))
+            && !lang.contains(char::is_whitespace)
+        {
+            let resolved = fdl_core::lang::resolve(lang.trim());
+            self.core.replace_in_block(p.block, 0..end, "");
+            if let Some(b) = self.core.block_mut(p.block) {
+                b.text = RichText::plain(b.text.text.clone());
+            }
+            self.core.turn_into(&[p.block], BlockKind::code(resolved));
+            self.core.sel = Selection::caret(Pos::new(p.block, 0));
+            return true;
+        }
+
+        let target_kind: Option<BlockKind> = match body {
+            "【】" | "【 】" | "[]" | "[ ]" => Some(BlockKind::Todo { done: false }),
+            "【x】" | "【X】" | "[x]" | "[X]" => Some(BlockKind::Todo { done: true }),
+            "》" | "＞" | ">" if !in_cell && !in_quote => Some(BlockKind::Quote),
+            "－" | "—" | "——" | "＊" | "＋" => Some(BlockKind::Bullet),
+            _ => None,
+        };
+        let target_kind = target_kind.or_else(|| {
+            // 标题：＃..＃＃＃＃＃＃（支持与 # 混写）
+            if !body.is_empty() && body.chars().all(|c| c == '#' || c == '＃') {
+                let level = body.chars().count();
+                if (1..=6).contains(&level) {
+                    let lvl = level as u8;
+                    if !matches!(cur_kind, BlockKind::Heading { level: l, .. } if l == lvl) {
+                        return Some(BlockKind::Heading {
+                            level: lvl,
+                            seq_auto: false,
+                        });
+                    }
+                }
+                return None;
+            }
+            // 有序列表：1、 / 1。 / 1．
+            let num = body
+                .strip_suffix('、')
+                .or_else(|| body.strip_suffix('。'))
+                .or_else(|| body.strip_suffix('．'))?;
+            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                let n: u32 = num.parse().ok()?;
+                return Some(BlockKind::Ordered {
+                    seq: (n != 1).then_some(n),
+                });
+            }
+            None
+        });
+
+        let Some(kind) = target_kind else {
+            return false;
+        };
+        self.core.replace_in_block(p.block, 0..end, "");
+        self.core.turn_into(&[p.block], kind);
+        self.core.sel = Selection::caret(Pos::new(p.block, 0));
+        true
+    }
+
+    /// 完整输入 `【【目标】】` 或 `（（目标））` 时原地转为规范双链 `[[目标]]`。
+    fn try_normalize_chinese_wikilink_at_caret(&mut self) -> bool {
+        let p = self.core.sel.head;
+        if !self.core.sel.is_collapsed() || p.block == TITLE || self.core.is_code(p.block) {
+            return false;
+        }
+        let Some(t) = self.core.text_of(p.block) else {
+            return false;
+        };
+        let end = t.text.floor_char_boundary(p.offset.min(t.len()));
+        let before = &t.text[..end];
+        for (open_pat, close_pat) in [("【【", "】】"), ("（（", "））")] {
+            if let Some(inner_end_rel) = before.strip_suffix(close_pat)
+                && let Some(open_rel) = inner_end_rel.rfind(open_pat)
+            {
+                let inner = &inner_end_rel[open_rel + open_pat.len()..];
+                if !inner.trim().is_empty()
+                    && !inner.contains('\n')
+                    && !inner.contains(close_pat)
+                    && inner.chars().count() <= 64
+                {
+                    let replacement = format!("[[{}]]", inner.trim());
+                    let next_off = open_rel + replacement.len();
+                    self.core.replace_in_block(p.block, open_rel..end, &replacement);
+                    self.core.sel = Selection::caret(Pos::new(p.block, next_off));
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 中文全角行内快捷语法：`＊＊粗体＊＊`、`～～删除线～～`、`｀代码｀`、`··代码··`、`==高亮==` / `＝＝高亮＝＝`、`￥公式￥`。
+    fn try_chinese_inline_shortcut(&mut self) -> bool {
+        if !self.core.typing.md_shortcuts || !self.core.sel.is_collapsed() {
+            return false;
+        }
+        let p = self.core.sel.head;
+        if p.block == TITLE || self.core.is_code(p.block) {
+            return false;
+        }
+        let Some(t) = self.core.text_of(p.block) else {
+            return false;
+        };
+        let end = t.text.floor_char_boundary(p.offset.min(t.len()));
+        let line_start = t.text[..end].rfind('\n').map_or(0, |i| i + 1);
+        let before = &t.text[line_start..end];
+        let after = &t.text[end..];
+
+        // 1. 中文人民币符号行内公式：￥expr￥ / ¥expr¥（严格保护 ￥100 金额）
+        for delim in ["￥", "¥"] {
+            if let Some(inner_before) = before.strip_suffix(delim)
+                && let Some(open_rel) = inner_before.rfind(delim)
+            {
+                let abs_open = line_start + open_rel;
+                let inner = &inner_before[open_rel + delim.len()..];
+                let is_pure_num = inner
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | ','));
+                if !inner.trim().is_empty()
+                    && !inner.starts_with(char::is_whitespace)
+                    && !is_pure_num
+                    && !fdl_core::paste::is_money(inner)
+                    && !inner.contains(fdl_core::model::EQUATION)
+                    && math_boundary(before[..open_rel].chars().next_back())
+                    && math_boundary(after.chars().next())
+                {
+                    let clean_src = fdl_core::paste::markdown_equation_source(inner);
+                    self.core.replace_in_block(p.block, abs_open..end, "");
+                    let _ = self.core.insert_equation(&clean_src);
+                    self.core.pending_marks = None;
+                    return true;
+                }
+            }
+        }
+
+        // 2. 格式化规则
+        type Setter = fn(&mut Marks);
+        let rules: [(&str, Setter, bool); 6] = [
+            ("＊＊", |m| m.bold = true, false),
+            ("～～", |m| m.strike = true, false),
+            ("··", |m| m.code = true, true),
+            ("｀", |m| m.code = true, true),
+            ("＝＝", |m| m.bg_color = Some(ColorName("yellow".into())), false),
+            ("==", |m| m.bg_color = Some(ColorName("yellow".into())), false),
+        ];
+
+        for (delim, set, is_code_delim) in rules {
+            let Some(inner_before) = before.strip_suffix(delim) else {
+                continue;
+            };
+            let Some(open_rel) = inner_before.rfind(delim) else {
+                continue;
+            };
+            let abs_open = line_start + open_rel;
+            let inner = &inner_before[open_rel + delim.len()..];
+            if inner.is_empty()
+                || inner.starts_with(char::is_whitespace)
+                || inner.starts_with(delim)
+                || inner.ends_with(delim)
+            {
+                continue;
+            }
+            if before[..open_rel].ends_with(delim) {
+                continue;
+            }
+            if !is_code_delim
+                && t.slice(abs_open..end - delim.len())
+                    .runs
+                    .iter()
+                    .any(|r| r.marks.code)
+            {
+                continue;
+            }
+            let mut core_inner = t.slice(abs_open + delim.len()..end - delim.len());
+            if core_inner.runs.iter().all(|r| {
+                let mut m = r.marks.clone();
+                set(&mut m);
+                m == r.marks
+            }) {
+                continue;
+            }
+            let len = core_inner.len();
+            core_inner.update_marks(0..len, set);
+            self.core.replace_in_block(p.block, abs_open..end, "");
+            let cur_p = self.core.sel.head;
+            if let Some(tm) = self.core.text_mut(cur_p.block) {
+                tm.replace(cur_p.offset..cur_p.offset, &core_inner);
+            }
+            let new_end = cur_p.offset + len;
+            self.core.sel = Selection::caret(Pos::new(cur_p.block, new_end));
+            let mut m = self
+                .core
+                .text_of(cur_p.block)
+                .map(|tt| tt.marks_at(new_end))
+                .unwrap_or_default();
+            m.bold = false;
+            m.italic = false;
+            m.underline = false;
+            m.strike = false;
+            m.code = false;
+            m.bg_color = None;
+            self.core.pending_marks = Some(m);
+            return true;
+        }
+        false
     }
 
     /// 判断当前光标前（同行、排除行内代码与 `\$`）是否存在未闭合的 `$` 数学定界符。
@@ -1125,12 +1410,70 @@ impl RichEditorSession {
         if self.core.equation_on_leave() {
             self.bump();
         }
+        if self.try_chinese_enter_shortcut() {
+            self.bump();
+            return;
+        }
         if self.core.markdown_display_equation().is_none()
             && !self.core.markdown_enter_shortcut()
         {
             self.core.enter();
         }
         self.bump();
+    }
+
+    /// 中文 Enter 触发块级快捷：`￥￥`/`¥¥` 公式块、`···lang`/`｀｀｀lang` 代码块、`———`/`－－－`/`＊＊＊` 分割线。
+    fn try_chinese_enter_shortcut(&mut self) -> bool {
+        if !self.core.typing.md_shortcuts || !self.core.sel.is_collapsed() {
+            return false;
+        }
+        let p = self.core.sel.head;
+        if p.block == TITLE
+            || self.core.is_code(p.block)
+            || self.core.is_in_table(p.block)
+            || self
+                .core
+                .parent_of(p.block)
+                .is_some_and(|par| matches!(par.kind, BlockKind::Callout { .. }))
+        {
+            return false;
+        }
+        let Some(t) = self.core.text_of(p.block) else {
+            return false;
+        };
+        let end = t.text.floor_char_boundary(p.offset.min(t.len()));
+        if end != t.len() {
+            return false;
+        }
+        let text = t.text.as_str();
+        if matches!(text, "￥￥" | "¥¥") {
+            self.core.replace_in_block(p.block, 0..end, "");
+            let _ = self.core.insert_equation("");
+            if let Some(b) = self.core.block_mut(p.block) {
+                b.align = Align::Center;
+            }
+            return true;
+        }
+        if matches!(text, "———" | "－－－" | "＊＊＊") {
+            self.core.replace_in_block(p.block, 0..end, "");
+            self.turn_current_into(RichBlockKind::Divider);
+            return true;
+        }
+        if let Some(lang) = text
+            .strip_prefix("···")
+            .or_else(|| text.strip_prefix("｀｀｀"))
+            && !lang.contains(char::is_whitespace)
+        {
+            let resolved = fdl_core::lang::resolve(lang.trim());
+            self.core.replace_in_block(p.block, 0..end, "");
+            if let Some(b) = self.core.block_mut(p.block) {
+                b.text = RichText::plain("");
+            }
+            self.core.turn_into(&[p.block], BlockKind::code(resolved));
+            self.core.sel = Selection::caret(Pos::new(p.block, 0));
+            return true;
+        }
+        false
     }
 
     /// 块内软换行（Shift+Enter）。
@@ -2448,8 +2791,9 @@ impl RichEditorSession {
 
     // ---- 斜杠菜单 ----
 
-    /// 若当前处于折叠光标且非代码块内、行首或空白后输入了 `/<query>`
-    /// （中间无空白且长度 <= 24 字符），返回 `(block_id, slash_byte_offset, query)`。
+    /// 若当前处于折叠光标且非代码块内、行首或空白后输入了 `/<query>`、
+    /// `、<query>`（中文顿号）或 `／<query>`（全角斜杠）
+    /// （中间无空白且长度 <= 24 字符），返回 `(block_id, trigger_byte_offset, query)`。
     pub fn slash_query(&self) -> Option<(BlockId, usize, String)> {
         if !self.core.sel.is_collapsed()
             || self.core.in_block_mode()
@@ -2464,7 +2808,10 @@ impl RichEditorSession {
         let t = self.core.text_of(p.block)?;
         let end = t.text.floor_char_boundary(p.offset.min(t.len()));
         let before = &t.text[..end];
-        let slash_at = before.rfind('/')?;
+        let (slash_at, trigger_ch) = before
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| matches!(c, '/' | '、' | '／'))?;
         if !before[..slash_at]
             .chars()
             .next_back()
@@ -2472,8 +2819,10 @@ impl RichEditorSession {
         {
             return None;
         }
-        let query = &before[slash_at + 1..];
-        if query.chars().any(char::is_whitespace) || query.chars().count() > 24 {
+        let query = &before[slash_at + trigger_ch.len_utf8()..];
+        if query.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '、' | '／'))
+            || query.chars().count() > 24
+        {
             return None;
         }
         Some((p.block, slash_at, query.to_string()))
@@ -2672,8 +3021,9 @@ impl RichEditorSession {
 
     // ---- 思源对齐：双链补全 / 块折叠 / 块属性 / 大纲统计 / 文内查找 ----
 
-    /// 若当前处于折叠光标且非代码块内、光标前存在未闭合的 `[[<query>`
-    /// （中间无 `]]` 与换行且长度 <= 64 字符），返回 `(block_id, open_byte_offset, query)`。
+    /// 若当前处于折叠光标且非代码块内、光标前存在未闭合的双链触发前缀：
+    /// `[[`、`【【`、`【[`、`[【`、`（（`（思源风格中文支持；单 `【` 不触发），
+    /// 返回 `(block_id, open_byte_offset, query)`。
     pub fn wikilink_query(&self) -> Option<(BlockId, usize, String)> {
         if !self.core.sel.is_collapsed()
             || self.core.in_block_mode()
@@ -2688,21 +3038,59 @@ impl RichEditorSession {
         let t = self.core.text_of(p.block)?;
         let end = t.text.floor_char_boundary(p.offset.min(t.len()));
         let before = &t.text[..end];
-        let open_at = before.rfind("[[")?;
-        let query = &before[open_at + 2..];
-        if query.contains("]]") || query.contains('\n') || query.chars().count() > 64 {
+        const TRIGGERS: [(&str, &str); 5] = [
+            ("[[", "]]"),
+            ("【【", "】】"),
+            ("【[", "】]"),
+            ("[【", "]】"),
+            ("（（", "））"),
+        ];
+        let (open_at, open_pat, close_pat) = TRIGGERS
+            .iter()
+            .filter_map(|&(op, cl)| before.rfind(op).map(|idx| (idx, op, cl)))
+            .max_by_key(|&(idx, _, _)| idx)?;
+        let query = &before[open_at + open_pat.len()..];
+        if query.contains(close_pat)
+            || query.contains("]]")
+            || query.contains("】】")
+            || query.contains("））")
+            || query.contains('\n')
+            || query.chars().count() > 64
+        {
             return None;
         }
         Some((p.block, open_at, query.to_string()))
     }
 
-    /// 用 `[[target_title]]` 替换当前未闭合的 `[[<query>` 并把光标放在 `]]` 之后。
+    /// 用 `[[target_title]]` 替换当前未闭合的 `[[`/`【【`/`（（` 查询，
+    /// 同时消费光标紧随其后的 IME 自动配对闭合括号，并将光标放在 `]]` 之后。
     pub fn apply_wikilink(&mut self, target_title: &str) -> bool {
         let Some((bid, open_at, _)) = self.wikilink_query() else {
             return false;
         };
-        let end = self.core.sel.head.offset.min(self.core.len_of(bid));
-        let clean = target_title.replace(['[', ']', '\n', '\r'], "").trim().to_string();
+        let mut end = self.core.sel.head.offset.min(self.core.len_of(bid));
+        if let Some(t) = self.core.text_of(bid) {
+            let open_slice = &t.text[open_at..end];
+            let tail = &t.text[end..];
+            let trailing_consume: &[&str] = if open_slice.starts_with("【【") {
+                &["】】", "】"]
+            } else if open_slice.starts_with("（（") {
+                &["））", "）"]
+            } else if open_slice.starts_with("【[") {
+                &["]】", "】]", "】", "]"]
+            } else if open_slice.starts_with("[【") {
+                &["】]", "]】", "]", "】"]
+            } else {
+                &["]]", "]"]
+            };
+            if let Some(matched) = trailing_consume.iter().find(|&&c| tail.starts_with(c)) {
+                end += matched.len();
+            }
+        }
+        let clean = target_title
+            .replace(['[', ']', '【', '】', '\n', '\r'], "")
+            .trim()
+            .to_string();
         if clean.is_empty() {
             return false;
         }

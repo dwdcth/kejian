@@ -28,20 +28,40 @@ pub struct TimelineData {
     pub today_wall_secs: i64,
 }
 
-fn clamp_day_minutes(start: NaiveDateTime, end: NaiveDateTime, day: NaiveDate) -> Option<(i32, i32)> {
-    let day_start = day.and_hms_opt(0, 0, 0)?;
-    let day_end = day.and_hms_opt(23, 59, 59)?;
-    if end <= day_start || start >= day_end {
+fn clamp_day_minutes(
+    start_utc: NaiveDateTime,
+    end_utc: NaiveDateTime,
+    day: NaiveDate,
+    tz_offset: chrono::FixedOffset,
+) -> Option<(i32, i32)> {
+    let day_start = day.and_hms_opt(0, 0, 0)? - tz_offset;
+    let day_end = (day + chrono::Duration::days(1)).and_hms_opt(0, 0, 0)? - tz_offset;
+    if end_utc <= day_start || start_utc >= day_end {
         return None;
     }
-    let s = start.max(day_start);
-    let e = end.min(day_end);
-    let s_min = (s.hour() * 60 + s.minute()) as i32;
-    let e_min = ((e.hour() * 60 + e.minute()) as i32).max(s_min + 15).min(24 * 60);
-    Some((s_min, e_min - s_min))
+    let s_loc = start_utc.max(day_start) + tz_offset;
+    let e_loc = end_utc.min(day_end) + tz_offset;
+    let s_min = if s_loc.date() < day {
+        0
+    } else {
+        (s_loc.hour() * 60 + s_loc.minute()) as i32
+    };
+    let e_min = if e_loc.date() > day {
+        24 * 60
+    } else {
+        ((e_loc.hour() * 60 + e_loc.minute()) as i32)
+            .max(s_min + 15)
+            .min(24 * 60)
+    };
+    Some((s_min, (e_min - s_min).max(15)))
 }
 
 pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
+    let user_tz: chrono_tz::Tz = ctx.user.timezone.parse().unwrap_or(chrono_tz::UTC);
+    let tz_offset = {
+        use chrono::Offset;
+        chrono::TimeZone::offset_from_utc_datetime(&user_tz, &ctx.now_utc.naive_utc()).fix()
+    };
     let proj_meta: HashMap<Uuid, (&str, Option<u32>)> = data
         .projects
         .iter()
@@ -69,7 +89,7 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
     let mut blocks: Vec<BlockItem> = Vec::new();
     for e in &data.entries {
         let end = e.end_.unwrap_or(now_naive);
-        if let Some((sm, dur)) = clamp_day_minutes(e.start, end, data.day) {
+        if let Some((sm, dur)) = clamp_day_minutes(e.start, end, data.day, tz_offset) {
             let (pname, pcol) = e
                 .project_id
                 .and_then(|pid| proj_meta.get(&pid).copied())
@@ -104,7 +124,7 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
     }
     for t in &data.tasks {
         if let (Some(ss), Some(se)) = (t.scheduled_start, t.scheduled_end)
-            && let Some((sm, dur)) = clamp_day_minutes(ss.naive_utc(), se.naive_utc(), data.day)
+            && let Some((sm, dur)) = clamp_day_minutes(ss.naive_utc(), se.naive_utc(), data.day, tz_offset)
         {
             let pcol = t
                 .project_id
@@ -136,7 +156,7 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
         }
     }
     for f in &data.fixed {
-        if let Some((sm, dur)) = clamp_day_minutes(f.start.naive_utc(), f.end.naive_utc(), data.day)
+        if let Some((sm, dur)) = clamp_day_minutes(f.start.naive_utc(), f.end.naive_utc(), data.day, tz_offset)
         {
             let tags = extract_inline_tags(&f.title);
             let color_rgb = resolve_block_color(
@@ -219,8 +239,9 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
         ));
     }
 
-    let now_line = if data.day == now_naive.date() {
-        let nm = (now_naive.hour() * 60 + now_naive.minute()) as f64;
+    let now_loc = now_naive + tz_offset;
+    let now_line = if data.day == now_loc.date() {
+        let nm = (now_loc.hour() * 60 + now_loc.minute()) as f64;
         let top = (nm / 60.0) * PX_PER_HOUR;
         format!("<div class=\"tl-now-line\" style=\"top:{top:.1}px\" title=\"当前时刻\"></div>")
     } else {
@@ -235,8 +256,14 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
   <span class="muted">并行泳道：{max_lane}</span>
   <span class="spacer"></span>
   <form method="post" action="/web/timers/start" class="inline-form">
-    <input type="text" name="description" placeholder="开始新计时器…" style="width:180px">
-    <button type="submit" class="btn btn-primary btn-sm">▶ 开始计时</button>
+    <input type="text" name="description" placeholder="开始新计时器或补录…" style="width:180px">
+    <label class="muted" style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;white-space:nowrap">
+      <input type="checkbox" name="auto_timer" value="1" checked> 自动计时
+    </label>
+    <input type="hidden" name="date" value="{day_str}">
+    <input type="time" name="start_time" title="非自动计时时的开始时间" style="width:82px">
+    <input type="time" name="end_time" title="非自动计时时的结束时间" style="width:82px">
+    <button type="submit" class="btn btn-primary btn-sm">▶ 添加</button>
   </form>
 </div>
 <div class="timeline-board">

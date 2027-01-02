@@ -312,19 +312,53 @@ async fn render_tab_inner_themed(
 
     match ctx.tab {
         ViewTab::Timeline => {
+            let user_tz: chrono_tz::Tz = ctx
+                .user
+                .timezone
+                .parse()
+                .unwrap_or(chrono_tz::UTC);
+            let tz_offset = {
+                use chrono::Offset;
+                chrono::TimeZone::offset_from_utc_datetime(&user_tz, &ctx.now_utc.naive_utc()).fix()
+            };
+            let backend = KejianBackend::new(state.db.clone(), &state.device_id);
+            let _ = backend
+                .rollover_overnight_timers(org_id, ctx.member.id, tz_offset, ctx.now_utc)
+                .await;
             let day = q
                 .get("day")
                 .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-                .unwrap_or_else(|| ctx.now_utc.naive_utc().date());
-            let day_start = day.and_hms_opt(0, 0, 0).unwrap();
-            let day_end = day.and_hms_opt(23, 59, 59).unwrap();
+                .unwrap_or_else(|| (ctx.now_utc.naive_utc() + tz_offset).date());
+            let day_start_utc = day.and_hms_opt(0, 0, 0).unwrap() - tz_offset;
+            let day_end_utc = (day + chrono::Duration::days(1)).and_hms_opt(0, 0, 0).unwrap() - tz_offset;
+            let mut te_cond = sea_orm::Condition::all()
+                .add(kejian_core::entities::time_entries::Column::OrganizationId.eq(org_id))
+                .add(kejian_core::entities::time_entries::Column::DeletedAt.is_null())
+                .add(kejian_core::entities::time_entries::Column::Start.lt(day_end_utc))
+                .add(
+                    sea_orm::Condition::any()
+                        .add(kejian_core::entities::time_entries::Column::End.is_null())
+                        .add(kejian_core::entities::time_entries::Column::End.gt(day_start_utc)),
+                );
+            if !ctx.has_perm("time-entries:view:all") {
+                te_cond = te_cond
+                    .add(kejian_core::entities::time_entries::Column::MemberId.eq(ctx.member.id));
+            }
+            let entries = {
+                use sea_orm::QuerySelect;
+                kejian_core::entities::time_entries::Entity::find()
+                    .filter(te_cond)
+                    .order_by_desc(kejian_core::entities::time_entries::Column::Start)
+                    .limit(500)
+                    .all(&state.db)
+                    .await?
+            };
             let filter = TimeEntryFilter {
                 member_id: (!ctx.has_perm("time-entries:view:all")).then_some(ctx.member.id),
-                start: Some(Utc.from_utc_datetime(&day_start)),
-                end: Some(Utc.from_utc_datetime(&day_end)),
+                start: Some(Utc.from_utc_datetime(&day_start_utc)),
+                end: Some(Utc.from_utc_datetime(&day_end_utc)),
                 ..Default::default()
             };
-            let entries = repos.list_time_entries(org_id, &filter, 500, 0).await?;
             let (tasks_list, _) = repos
                 .task_list_page(org_id, None, false, "all", None, None, 500, 0)
                 .await?;
@@ -336,11 +370,20 @@ async fn render_tab_inner_themed(
                 .filter(fixed_events::Column::DeletedAt.is_null())
                 .all(&state.db)
                 .await?;
-            let week_start =
-                WeekdayEnum::from_value(&ctx.user.week_start).unwrap_or(WeekdayEnum::Monday);
-            let dual = KejianBackend::new(state.db.clone(), &state.device_id)
-                .aggregate_dual(org_id, &filter, None, None, &ctx.user.timezone, week_start, false)
-                .await?;
+            let now_naive = ctx.now_utc.naive_utc();
+            let mut day_raw_ivs = Vec::new();
+            let mut day_cum = 0i64;
+            for e in &entries {
+                let (s, en) = e.interval_at(now_naive);
+                let cs = s.max(day_start_utc);
+                let ce = en.min(day_end_utc);
+                if ce > cs {
+                    day_cum += (ce - cs).num_seconds().max(0);
+                    day_raw_ivs.push((cs, ce));
+                }
+            }
+            let day_wall = kejian_core::aggregation::wall_clock_seconds(&day_raw_ivs);
+            let _ = filter;
             let color_prefs = settings::Entity::find()
                 .filter(settings::Column::Key.eq(kejian_core::timeline_colors::TIMELINE_COLOR_PREFS_KEY))
                 .filter(settings::Column::Scope.eq("synced"))
@@ -359,8 +402,8 @@ async fn render_tab_inner_themed(
                     fixed,
                     projects: projects_list,
                     color_prefs,
-                    today_cumulative_secs: dual.task_cumulative_seconds,
-                    today_wall_secs: dual.wall_clock_seconds,
+                    today_cumulative_secs: day_cum,
+                    today_wall_secs: day_wall,
                 },
             ))
         }
@@ -580,6 +623,19 @@ async fn render_tab_inner_themed(
             ))
         }
         ViewTab::Reports => {
+            let user_tz: chrono_tz::Tz = ctx
+                .user
+                .timezone
+                .parse()
+                .unwrap_or(chrono_tz::UTC);
+            let tz_offset = {
+                use chrono::Offset;
+                chrono::TimeZone::offset_from_utc_datetime(&user_tz, &ctx.now_utc.naive_utc()).fix()
+            };
+            let backend = KejianBackend::new(state.db.clone(), &state.device_id);
+            let _ = backend
+                .rollover_overnight_timers(org_id, ctx.member.id, tz_offset, ctx.now_utc)
+                .await;
             let group = q
                 .get("group")
                 .cloned()
@@ -587,6 +643,10 @@ async fn render_tab_inner_themed(
             let sub_group = q.get("sub_group").cloned().unwrap_or_default();
             let start_s = q.get("start").cloned().unwrap_or_default();
             let end_s = q.get("end").cloned().unwrap_or_default();
+            let metric = q
+                .get("metric")
+                .map(|s| kejian_core::aggregation::HeatmapMetric::from_str_lossy(s))
+                .unwrap_or_default();
             let start_dt = NaiveDate::parse_from_str(&start_s, "%Y-%m-%d")
                 .ok()
                 .and_then(|d| d.and_hms_opt(0, 0, 0))
@@ -606,10 +666,106 @@ async fn render_tab_inner_themed(
             let show_rate = ctx.has_perm("billing") || ctx.org.employees_can_see_billable_rates;
             let week_start =
                 WeekdayEnum::from_value(&ctx.user.week_start).unwrap_or(WeekdayEnum::Monday);
-            let dual = KejianBackend::new(state.db.clone(), &state.device_id)
+            let dual = backend
                 .aggregate_dual(org_id, &filter, g1, g2, &ctx.user.timezone, week_start, show_rate)
                 .await?;
             let (saved, _) = repos.report_list_page(org_id, 100, 0).await?;
+
+            // 近 53 周 GitHub 风格活动热力图
+            let today_local = (ctx.now_utc.naive_utc() + tz_offset).date();
+            let hm_start_utc = (today_local - chrono::Duration::days(53 * 7))
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                - tz_offset;
+            let now_naive = ctx.now_utc.naive_utc();
+            let mut hm_te_cond = sea_orm::Condition::all()
+                .add(kejian_core::entities::time_entries::Column::OrganizationId.eq(org_id))
+                .add(kejian_core::entities::time_entries::Column::DeletedAt.is_null())
+                .add(
+                    sea_orm::Condition::any()
+                        .add(kejian_core::entities::time_entries::Column::End.is_null())
+                        .add(kejian_core::entities::time_entries::Column::End.gte(hm_start_utc)),
+                );
+            if !ctx.has_perm("time-entries:view:all") {
+                hm_te_cond = hm_te_cond
+                    .add(kejian_core::entities::time_entries::Column::MemberId.eq(ctx.member.id));
+            }
+            let hm_entries = kejian_core::entities::time_entries::Entity::find()
+                .filter(hm_te_cond)
+                .all(&state.db)
+                .await
+                .unwrap_or_default();
+            let hm_time_ivs: Vec<(chrono::NaiveDateTime, chrono::NaiveDateTime)> = hm_entries
+                .iter()
+                .map(|e| e.interval_at(now_naive))
+                .collect();
+            let hm_notes: Vec<(Uuid, Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>)> = {
+                use sea_orm::QuerySelect;
+                notes::Entity::find()
+                    .select_only()
+                    .column(notes::Column::Id)
+                    .column(notes::Column::CreatedAt)
+                    .column(notes::Column::UpdatedAt)
+                    .filter(notes::Column::OrganizationId.eq(org_id))
+                    .filter(notes::Column::DeletedAt.is_null())
+                    .filter(notes::Column::Format.ne("folder"))
+                    .into_tuple()
+                    .all(&state.db)
+                    .await
+                    .unwrap_or_default()
+            };
+            let hm_revs: Vec<(Uuid, Option<chrono::NaiveDateTime>)> = {
+                use sea_orm::QuerySelect;
+                kejian_core::entities::note_revisions::Entity::find()
+                    .select_only()
+                    .column(kejian_core::entities::note_revisions::Column::NoteId)
+                    .column(kejian_core::entities::note_revisions::Column::CreatedAt)
+                    .filter(kejian_core::entities::note_revisions::Column::OrganizationId.eq(org_id))
+                    .filter(kejian_core::entities::note_revisions::Column::DeletedAt.is_null())
+                    .filter(kejian_core::entities::note_revisions::Column::CreatedAt.gte(hm_start_utc))
+                    .into_tuple()
+                    .all(&state.db)
+                    .await
+                    .unwrap_or_default()
+            };
+            let mut hm_note_events = Vec::with_capacity(hm_notes.len() * 2 + hm_revs.len());
+            for (nid, ca, ua) in hm_notes {
+                if let Some(d) = ca {
+                    hm_note_events.push(((d + tz_offset).date(), nid));
+                }
+                if let Some(d) = ua {
+                    hm_note_events.push(((d + tz_offset).date(), nid));
+                }
+            }
+            for (nid, ca) in hm_revs {
+                if let Some(d) = ca {
+                    hm_note_events.push(((d + tz_offset).date(), nid));
+                }
+            }
+            let hm_tasks = kejian_core::entities::tasks::Entity::find()
+                .filter(kejian_core::entities::tasks::Column::OrganizationId.eq(org_id))
+                .filter(kejian_core::entities::tasks::Column::DeletedAt.is_null())
+                .filter(kejian_core::entities::tasks::Column::Status.eq("done"))
+                .all(&state.db)
+                .await
+                .unwrap_or_default();
+            let hm_task_dates: Vec<NaiveDate> = hm_tasks
+                .iter()
+                .filter_map(|t| {
+                    t.done_at
+                        .map(|d| (d + tz_offset).date())
+                        .or_else(|| t.updated_at.map(|d| (d + tz_offset).date()))
+                })
+                .collect();
+            let heatmap = kejian_core::aggregation::build_activity_heatmap(
+                today_local,
+                53,
+                &hm_time_ivs,
+                &hm_note_events,
+                &hm_task_dates,
+                tz_offset,
+            );
+
             Ok(views::reports::render(
                 ctx,
                 &views::reports::ReportsData {
@@ -617,6 +773,8 @@ async fn render_tab_inner_themed(
                     sub_group,
                     start: start_s,
                     end: end_s,
+                    metric,
+                    heatmap,
                     dual,
                     saved,
                     currency_symbol: kejian_core::permissions::currency_symbol(&ctx.org.currency),
@@ -917,6 +1075,10 @@ async fn web_quick_capture(
 struct TimerStartForm {
     task_id: Option<String>,
     description: Option<String>,
+    auto_timer: Option<String>,
+    date: Option<String>,
+    start_time: Option<String>,
+    end_time: Option<String>,
 }
 
 async fn web_timer_start(
@@ -929,14 +1091,66 @@ async fn web_timer_start(
         .task_id
         .as_deref()
         .and_then(|s| Uuid::parse_str(s.trim()).ok());
-    let _ = KejianBackend::new(state.db.clone(), &state.device_id)
+    let backend = KejianBackend::new(state.db.clone(), &state.device_id);
+    let desc = f.description.as_deref().unwrap_or("");
+    let has_manual_bounds = f
+        .start_time
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && f.end_time.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let auto_timer = if f.auto_timer.is_some() {
+        !matches!(
+            f.auto_timer.as_deref().map(str::trim),
+            Some("0" | "false" | "off")
+        )
+    } else {
+        !has_manual_bounds
+    };
+    if !auto_timer && has_manual_bounds {
+        let day = f
+            .date
+            .as_deref()
+            .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+            .unwrap_or_else(|| Utc::now().naive_utc().date());
+        let parse_t = |s: &str| {
+            chrono::NaiveTime::parse_from_str(s.trim(), "%H:%M")
+                .or_else(|_| chrono::NaiveTime::parse_from_str(s.trim(), "%H:%M:%S"))
+                .ok()
+        };
+        if let (Some(st), Some(et)) = (
+            f.start_time.as_deref().and_then(parse_t),
+            f.end_time.as_deref().and_then(parse_t),
+        ) {
+            let s_utc = Utc.from_utc_datetime(&day.and_time(st));
+            let mut e_utc = Utc.from_utc_datetime(&day.and_time(et));
+            if e_utc <= s_utc {
+                e_utc += chrono::Duration::days(1);
+            }
+            let _ = backend
+                .create_time_entry(
+                    org.id,
+                    auth.user.id,
+                    member.id,
+                    None,
+                    task_id,
+                    desc,
+                    true,
+                    Vec::new(),
+                    s_utc,
+                    Some(e_utc),
+                )
+                .await?;
+            return Ok(Redirect::to(&format!("/web/timeline?day={day}")));
+        }
+    }
+    let _ = backend
         .start_timer(
             org.id,
             auth.user.id,
             member.id,
             None,
             task_id,
-            f.description.as_deref().unwrap_or(""),
+            desc,
             Utc::now(),
             Vec::new(),
         )

@@ -180,11 +180,11 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             open_colors_modal = Some((TimelineColorTab::Tags, None));
                         }
                         if ui
-                            .button("补录")
+                            .button("新建计时")
                             .outline()
                             .small()
                             .icon(IconName::Plus)
-                            .tooltip("智能填补当前空隙补录工时 (N)")
+                            .tooltip("新建时间记录（默认自动计时，可取消勾选改为补录）(N)")
                             .clicked()
                         {
                             open_gap_create = true;
@@ -755,7 +755,12 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
         let date = app.timeline_anchor_date;
         let now_opt = (date == today).then_some(now_min_actual);
         let (s, e) = find_gap_around(&app.snap.timeline_blocks, date, now_min_actual, now_opt);
-        app.open_create_time_record_modal(date, s, e, false);
+        app.open_create_time_record_modal_with_mode(
+            date,
+            s,
+            e,
+            crate::state::TimeRecordMode::StartNow,
+        );
     }
     if let Some(new_name) = tl_create_proj_req {
         let _ = app.create_project_inline(&new_name);
@@ -839,6 +844,7 @@ pub fn render_workbench_pane(app: &mut KejianApp, ui: &mut Ui<'_>, layout: Adapt
     let mut hover_preview: Option<(usize, i32, i32, String)> = None;
     let mut ac_complete_timer: Option<(kejian_core::Id, Option<kejian_core::Id>)> = None;
     let mut ac_stop_timer: Option<kejian_core::Id> = None;
+    let mut ac_reset_timer_now: Option<kejian_core::Id> = None;
     let mut ac_start_next: Option<crate::state::TaskVm> = None;
     let mut ac_schedule_next: Option<crate::state::TaskVm> = None;
     let mut ac_checkin_habit: Option<kejian_core::Id> = None;
@@ -1069,6 +1075,16 @@ pub fn render_workbench_pane(app: &mut KejianApp, ui: &mut Ui<'_>, layout: Adapt
                         {
                             ac_complete_timer = Some((rt.id, running_task_id));
                         }
+                        if rt.started_hhmm == "00:00"
+                            && ui
+                                .button("重设为现在")
+                                .outline()
+                                .small()
+                                .tooltip("该计时从 00:00 自动延续；点击将起点重置为当前时刻以跳过夜间时段")
+                                .clicked()
+                        {
+                            ac_reset_timer_now = Some(rt.id);
+                        }
                         if ui
                             .button("停止")
                             .outline()
@@ -1208,13 +1224,20 @@ pub fn render_workbench_pane(app: &mut KejianApp, ui: &mut Ui<'_>, layout: Adapt
         let date = app.timeline_anchor_date;
         let now_opt = (date == today).then_some(now_min_actual);
         let (s, e) = find_gap_around(&app.snap.timeline_blocks, date, now_min_actual, now_opt);
-        app.open_create_time_record_modal(date, s, e, false);
+        app.open_create_time_record_modal_with_mode(
+            date,
+            s,
+            e,
+            crate::state::TimeRecordMode::StartNow,
+        );
     }
     if let Some((entry_id, tid_opt)) = ac_complete_timer {
         app.stop_timer(entry_id);
         if let Some(tid) = tid_opt {
             app.set_task_status(tid, kejian_core::TaskStatus::Done);
         }
+    } else if let Some(entry_id) = ac_reset_timer_now {
+        app.reset_timer_start_to_now(entry_id);
     } else if let Some(entry_id) = ac_stop_timer {
         app.stop_timer(entry_id);
     } else if let Some(hid) = ac_checkin_habit {
@@ -1319,7 +1342,7 @@ fn dispatch_canvas_and_ctx_actions(
             TimelineCtxAction::CreateGap { date, min } => {
                 let now_opt = (date == today).then_some(now_min_actual);
                 let (s, e) = find_gap_around(&app.snap.timeline_blocks, date, min, now_opt);
-                app.open_create_time_record_modal(date, s, e, false);
+                app.open_create_time_record_modal(date, s, e, date == today);
             }
             TimelineCtxAction::StartBackdated { date, min } => {
                 let title = app
@@ -1485,6 +1508,7 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
     let warning = t.warning;
 
     let mut stop_id = None;
+    let mut reset_now_id = None;
     let mut stop_all = false;
     let mut resume_id = None;
     let mut edit_id = None;
@@ -1611,6 +1635,11 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             ctx_menu_active = true;
                             if ui.menu_item("编辑该记录…").clicked() {
                                 edit_id = Some(timer.id);
+                            }
+                            if timer.started_hhmm == "00:00"
+                                && ui.menu_item("将起点调整为现在").clicked()
+                            {
+                                reset_now_id = Some(timer.id);
                             }
                             if ui.menu_item("停止该计时器").clicked() {
                                 stop_id = Some(timer.id);
@@ -1840,6 +1869,8 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
     }
     if stop_all {
         app.stop_all_timers();
+    } else if let Some(id) = reset_now_id {
+        app.reset_timer_start_to_now(id);
     } else if let Some(id) = stop_id {
         app.stop_timer(id);
     }

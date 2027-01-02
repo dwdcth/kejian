@@ -287,3 +287,147 @@ async fn solidtime_cumulative_and_fill_gaps_parity() {
     let sat = Utc.with_ymd_and_hms(2026, 12, 26, 0, 0, 0).unwrap();
     assert_eq!(sat.weekday().num_days_from_monday(), 5);
 }
+
+#[tokio::test]
+async fn overnight_rollover_splits_yesterday_and_continues_today_idempotently() {
+    let db = test_db().await;
+    let s = seed(&db, "overnight@example.test").await;
+    let b = KejianBackend::new(db.clone(), "dev-test");
+    let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+
+    // 昨日 15:00 +08:00 = 2026-12-25 07:00 UTC
+    b.start_timer(
+        s.org_id,
+        s.user_id,
+        s.member_id,
+        None,
+        None,
+        "汉火语言",
+        ts("2026-12-25T07:00:00Z"),
+        vec![],
+    )
+    .await
+    .unwrap();
+    // 3 天前遗忘未关的陈旧计时（2026-12-23 10:00 +08:00 = 02:00 UTC）
+    b.start_timer(
+        s.org_id,
+        s.user_id,
+        s.member_id,
+        None,
+        None,
+        "陈旧计时",
+        ts("2026-12-23T02:00:00Z"),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    // 当前时刻：2026-12-26 10:00 +08:00 = 2026-12-26 02:00 UTC
+    let now = ts("2026-12-26T02:00:00Z");
+    let out1 = b
+        .rollover_overnight_timers(s.org_id, s.member_id, offset, now)
+        .await
+        .unwrap();
+    assert_eq!(out1.rolled_over_titles, vec!["汉火语言"]);
+    assert_eq!(out1.capped_stale_titles, vec!["陈旧计时"]);
+
+    // 二次调用完全幂等
+    let out2 = b
+        .rollover_overnight_timers(s.org_id, s.member_id, offset, now)
+        .await
+        .unwrap();
+    assert!(out2.rolled_over_titles.is_empty());
+    assert!(out2.capped_stale_titles.is_empty());
+
+    let running = b
+        .repos()
+        .running_entries_of_member(s.org_id, s.member_id)
+        .await
+        .unwrap();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].description, "汉火语言");
+    // 今日 00:00 +08:00 = 2026-12-25 16:00 UTC
+    assert_eq!(
+        running[0].start,
+        ts("2026-12-25T16:00:00Z").naive_utc()
+    );
+}
+
+#[tokio::test]
+async fn cross_midnight_dual_aggregation_splits_by_local_day() {
+    let db = test_db().await;
+    let s = seed(&db, "crossday@example.test").await;
+    let b = KejianBackend::new(db, "dev-test");
+
+    // 东八区 2026-12-25 22:00 -> 2026-12-26 02:00（跨 00:00 共 4h，每天各 2h）
+    b.create_time_entry(
+        s.org_id,
+        s.user_id,
+        s.member_id,
+        None,
+        None,
+        "夜班",
+        false,
+        vec![],
+        ts("2026-12-25T14:00:00Z"),
+        Some(ts("2026-12-25T18:00:00Z")),
+    )
+    .await
+    .unwrap();
+
+    let dual = b
+        .aggregate_dual(
+            s.org_id,
+            &TimeEntryFilter::default(),
+            Some(AggType::Day),
+            None,
+            "Asia/Shanghai",
+            WeekdayEnum::Monday,
+            false,
+        )
+        .await
+        .unwrap();
+    let buckets = dual.grouped_data.unwrap();
+    assert_eq!(buckets.len(), 2);
+    assert_eq!(buckets[0].key.as_deref(), Some("2026-12-25"));
+    assert_eq!(buckets[0].wall_clock_seconds, 2 * 3600);
+    assert_eq!(buckets[1].key.as_deref(), Some("2026-12-26"));
+    assert_eq!(buckets[1].wall_clock_seconds, 2 * 3600);
+}
+
+#[test]
+fn activity_heatmap_splits_metrics_and_computes_streaks() {
+    use chrono::NaiveDate;
+    use kejian_core::aggregation::{build_activity_heatmap, ActivityHeatmap, HeatmapMetric};
+
+    let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+    let yesterday = today - Duration::days(1);
+    let note1 = uuid::Uuid::new_v4();
+
+    // 跨午夜工时：昨天 23:00 -> 今天 01:00（各 60 分钟）
+    let s = yesterday.and_hms_opt(23, 0, 0).unwrap() - offset;
+    let e = today.and_hms_opt(1, 0, 0).unwrap() - offset;
+    let hm = build_activity_heatmap(
+        today,
+        4,
+        &[(s, e)],
+        &[(today, note1), (today, note1)], // 同日同笔记去重为 1
+        &[today, today],                   // 2 个完成任务
+        offset,
+    );
+    let d_y = hm.find_day(yesterday).unwrap();
+    let d_t = hm.find_day(today).unwrap();
+    assert_eq!(d_y.time_minutes, 60);
+    assert_eq!(d_y.note_count, 0);
+    assert_eq!(d_t.time_minutes, 60);
+    assert_eq!(d_t.note_count, 1);
+    assert_eq!(d_t.task_done_count, 2);
+    assert_eq!(ActivityHeatmap::metric_value(d_t, HeatmapMetric::Combined), 2 + 2 + 4);
+    assert_eq!(hm.summary_for(HeatmapMetric::Time).current_streak, 2);
+    assert_eq!(hm.summary_for(HeatmapMetric::Notes).active_days, 1);
+    assert_eq!(hm.summary_for(HeatmapMetric::Tasks).active_days, 1);
+    assert_eq!(hm.total_tasks_done, 2);
+    assert_eq!(hm.total_notes, 1);
+    assert_eq!(hm.total_time_minutes, 120);
+}

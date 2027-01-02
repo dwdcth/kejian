@@ -798,6 +798,14 @@ fn render_help_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                         help_row(ui, "^top / !top / ^置顶", "置顶添加到清单顶部（备注框支持 Ctrl/⌘+Enter 提交）");
                         help_row(ui, "@time 09:00-10:30", "直接记录工时区间（笔记与顶栏通用）");
                         divider_h(ui, t.border);
+                        ui.text("笔记中文快捷输入（思源风格）").text_sm().font_semibold();
+                        help_row(ui, "【【 / （（ / [[", "触发双链补全（手打完整【【笔记】】或（（笔记））自动转双链）");
+                        help_row(ui, "、 / ／ / /", "行首或空格后触发斜杠命令菜单，支持拼音搜索（如 、bt 标题）");
+                        help_row(ui, "【】  / 【x】  + 空格", "中文输入法直接创建未完成 / 已完成待办");
+                        help_row(ui, "＃  / 》  / 1、  + 空格", "标题 / 引用 / 有序列表（兼容全角空格）");
+                        help_row(ui, "··· / ｀｀｀ / ———", "代码块 / 分割线（空格或 Enter 触发）；￥￥+Enter 块级公式");
+                        help_row(ui, "＊＊粗体＊＊ · ～～删除线～～ · ··代码··", "中文标点行内格式；＝＝高亮＝＝ 荧光标记；￥a+b￥ 行内公式");
+                        divider_h(ui, t.border);
                         help_row(ui, "⌘/Ctrl+K / ⌘/Ctrl+P", "打开全局命令与笔记快速切换面板");
                         help_row(ui, "⌘/Ctrl+L", "聚焦工作台快速录入（或打开 ⌘K 录入）");
                         help_row(ui, "工作台 · 拖拽任务行", "拖到右侧时间轴（今日或明日列）直接创建计划块");
@@ -1553,8 +1561,51 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
 
                 divider_h(ui, border);
 
-                // ── 2. 时间（对齐 TimeTagger 三态模式 + 行级 +/- 步进 + 时长反算结束时间）──
+                // ── 2. 时间（默认勾选自动开始计时 + 对齐 TimeTagger 三态模式 + 行级 +/- 步进 + 时长反算结束时间）──
                 ui.column().w_fill().gap(8).children(|ui| {
+                    if !locked_completed {
+                        let mut auto_timer = app.time_record_modal.is_running();
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(8)
+                            .children(|ui| {
+                                if ui.checkbox(&mut auto_timer, "自动开始计时").changed() {
+                                    if auto_timer {
+                                        let today = chrono::Local::now().date_naive();
+                                        let now_m = (chrono::Local::now().hour() * 60
+                                            + chrono::Local::now().minute())
+                                            as i32;
+                                        let picked_date = chrono::NaiveDate::parse_from_str(
+                                            app.time_record_modal.date_str.trim(),
+                                            "%Y-%m-%d",
+                                        )
+                                        .ok();
+                                        let picked_start =
+                                            parse_hhmm(&app.time_record_modal.start_hhmm);
+                                        app.time_record_modal.mode =
+                                            match (picked_date, picked_start) {
+                                                (Some(d), Some(sm))
+                                                    if d == today && sm < now_m - 5 =>
+                                                {
+                                                    TimeRecordMode::StartedEarlier
+                                                }
+                                                _ => TimeRecordMode::StartNow,
+                                            };
+                                    } else {
+                                        app.time_record_modal.mode = TimeRecordMode::AlreadyDone;
+                                    }
+                                }
+                                ui.text(if auto_timer {
+                                    "保存后立即计时"
+                                } else {
+                                    "按起止时间补录"
+                                })
+                                .text_sm()
+                                .muted();
+                            });
+                    }
                     ui.row()
                         .w_fill()
                         .items_center()
@@ -1889,15 +1940,25 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             if ui.button("取消").ghost().small().clicked() {
                                 cancel_now = true;
                             }
+                            let primary_label = if is_edit {
+                                "保存"
+                            } else if app.time_record_modal.is_running() {
+                                "开始计时"
+                            } else {
+                                "创建补录"
+                            };
+                            let primary_icon = if is_edit {
+                                IconName::Save
+                            } else if app.time_record_modal.is_running() {
+                                IconName::Play
+                            } else {
+                                IconName::Plus
+                            };
                             if ui
-                                .button(if is_edit { "保存" } else { "创建" })
+                                .button(primary_label)
                                 .primary()
                                 .small()
-                                .icon(if is_edit {
-                                    IconName::Save
-                                } else {
-                                    IconName::Plus
-                                })
+                                .icon(primary_icon)
                                 .clicked()
                             {
                                 save_now = true;

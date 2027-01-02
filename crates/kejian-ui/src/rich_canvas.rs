@@ -7085,7 +7085,7 @@ fn paint_slash_overlay(
     let hdr_font = Font::ui(11.5).weight(FontWeight::SEMIBOLD);
     let hint_font = Font::mono(10.5);
     let hdr_text = if slash.query.is_empty() {
-        "/ 插入块或命令".to_string()
+        "/ 或 、 插入块或命令".to_string()
     } else {
         format!("/{}", slash.query)
     };
@@ -7252,7 +7252,7 @@ fn paint_wikilink_overlay(
 
     let hdr_font = Font::ui(11.5).weight(FontWeight::SEMIBOLD);
     let hdr_text = if wl.query.is_empty() {
-        "[[ 链接到笔记".to_string()
+        "[[ 或 【【 链接到笔记".to_string()
     } else {
         format!("[[{}]]", wl.query)
     };

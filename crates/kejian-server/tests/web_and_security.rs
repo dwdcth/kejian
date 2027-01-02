@@ -2217,3 +2217,47 @@ async fn render_rich_endpoint_auth_csrf_limits_and_xss_safety() {
         .unwrap();
     assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[tokio::test]
+async fn web_reports_heatmap_and_timeline_auto_timer_checkbox() {
+    let app_ctx = setup_app().await;
+    let (_user, _org, token) =
+        create_user_with_token(&app_ctx.state.db, "Heatmap User", "hm@example.test").await;
+    let app = build_router(app_ctx.state.clone());
+
+    for metric in ["combined", "time", "notes", "tasks"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/web/reports?metric={metric}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = body_text(resp).await;
+        assert!(html.contains("活动热力图（近一年）"), "missing heatmap card for {metric}");
+        assert!(
+            html.contains(&format!(r#"data-metric="{metric}""#)),
+            "missing data-metric={metric}"
+        );
+        assert!(html.contains("heatmap-cell"));
+    }
+
+    let tl_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/web/timeline")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tl_resp.status(), StatusCode::OK);
+    let tl_html = body_text(tl_resp).await;
+    assert!(tl_html.contains(r#"name="auto_timer" value="1" checked"#));
+}

@@ -1914,12 +1914,12 @@
     var type = block.dataset.blockType || "p";
     if (type !== "p" && type !== "bullet") return false;
     var caret = getCaretOffsetIn(ed);
-    var fullText = (ed.textContent || "").replace(/\u00a0/g, " ");
+    var fullText = (ed.textContent || "").replace(/[\u00a0\u3000]/g, " ");
     var before = fullText.slice(0, caret);
     var rest = fullText.slice(caret);
 
     if (type === "bullet") {
-      var teMatch = before.match(/^@time\s+(\S+)\s$/);
+      var teMatch = before.match(/^[@＠]time\s+(\S+)\s$/);
       if (teMatch) {
         convertBlockType(state, block, "time_entry", { spanToken: teMatch[1], text: rest, focusEnd: false });
         return true;
@@ -1928,28 +1928,36 @@
     }
 
     var m;
-    if ((m = before.match(/^(#{1,4}) $/))) {
+    if ((m = before.match(/^([#＃]{1,4}) $/))) {
       convertBlockType(state, block, "h" + m[1].length, { text: rest, focusEnd: false });
       return true;
     }
-    if (before === "- " || before === "* ") {
+    if (before === "- " || before === "* " || before === "－ " || before === "— " || before === "—— " || before === "＊ " || before === "＋ ") {
       convertBlockType(state, block, "bullet", { text: rest, focusEnd: false });
       return true;
     }
-    if (before === "1. ") {
+    if (/^\d+[.。、．] $/.test(before)) {
       convertBlockType(state, block, "ordered", { text: rest, focusEnd: false });
       return true;
     }
-    if (before === "[] " || before === "[ ] ") {
+    if (before === "[] " || before === "[ ] " || before === "【】 " || before === "【 】 ") {
       convertBlockType(state, block, "todo", { checked: false, text: rest, focusEnd: false });
       return true;
     }
-    if (before === "[x] " || before === "[X] ") {
+    if (before === "[x] " || before === "[X] " || before === "【x】 " || before === "【X】 ") {
       convertBlockType(state, block, "todo", { checked: true, text: rest, focusEnd: false });
       return true;
     }
-    if (before === "> ") {
+    if (before === "> " || before === "＞ " || before === "》 ") {
       convertBlockType(state, block, "quote", { text: rest, focusEnd: false });
+      return true;
+    }
+    if (before === "--- " || before === "——— " || before === "－－－ " || before === "＊＊＊ ") {
+      convertBlockType(state, block, "divider", { text: "" });
+      return true;
+    }
+    if ((m = before.match(/^(?:```|···|｀｀｀)([^\s]*)\s$/))) {
+      convertBlockType(state, block, "code", { lang: m[1] || "", text: rest, focusEnd: false });
       return true;
     }
     return false;
@@ -1965,10 +1973,34 @@
     var off = sel.anchorOffset;
     var txt = node.nodeValue || "";
     var before = txt.slice(0, off);
+
+    /* 完整手打 【【目标】】 或 （（目标）） 自动归一化为 [[目标]] */
+    var wlMatch = before.match(/(?:【【([^】\n]{1,64})】】|（（([^）\n]{1,64})））)$/);
+    if (wlMatch) {
+      var wlTitle = (wlMatch[1] || wlMatch[2] || "").trim();
+      if (wlTitle) {
+        var wlIns = "[[" + wlTitle + "]]";
+        var wlStart = off - wlMatch[0].length;
+        node.nodeValue = txt.slice(0, wlStart) + wlIns + txt.slice(off);
+        var wlR = document.createRange();
+        wlR.setStart(node, wlStart + wlIns.length);
+        wlR.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(wlR);
+        return true;
+      }
+    }
+
     var rules = [
       { re: /\*\*([^*\n]+)\*\*$/, tag: "strong", cls: "" },
+      { re: /＊＊([^＊\n]+)＊＊$/, tag: "strong", cls: "" },
       { re: /~~([^~\n]+)~~$/, tag: "del", cls: "" },
+      { re: /～～([^～\n]+)～～$/, tag: "del", cls: "" },
+      { re: /==([^=\n]+)==$/, tag: "mark", cls: "" },
+      { re: /＝＝([^＝\n]+)＝＝$/, tag: "mark", cls: "" },
       { re: /`([^`\n]+)`$/, tag: "code", cls: "wysiwyg-inline-code" },
+      { re: /｀([^｀\n]+)｀$/, tag: "code", cls: "wysiwyg-inline-code" },
+      { re: /··([^·\n]+)··$/, tag: "code", cls: "wysiwyg-inline-code" },
       { re: /(^|[^*])\*([^*\s][^*\n]*)\*$/, tag: "em", cls: "", leadGroup: true }
     ];
 
@@ -2145,7 +2177,7 @@
     }
     var off = sel.anchorOffset;
     var before = (node.nodeValue || "").slice(0, off);
-    var m = before.match(/(?:^|\s)\/([^\s/]{0,20})$/);
+    var m = before.match(/(?:^|\s)[\/、／]([^\s\/、／]{0,20})$/);
     if (!m) {
       state.slash.classList.add("hidden");
       state.slashState = null;
@@ -2919,7 +2951,7 @@
       var done = state.canvas.querySelectorAll("[data-block-type='todo'][data-checked='true']");
       state.statusBar.textContent =
         "字数 " + txt.length + " · 块 " + blocks.length + " · 待办 " + done.length + "/" + todos.length +
-        " · 快捷：/ 命令 · [[ 双链 · Ctrl+1/2/3/0";
+        " · 快捷：/ 或 、 命令 · [[ 或 【【 双链 · Ctrl+1/2/3/0";
     }
 
     function hideWikiMenu() {
@@ -2936,6 +2968,21 @@
       var raw = ws.node.textContent || "";
       var before = raw.slice(0, ws.openAt);
       var after = raw.slice(ws.caretAt);
+      var openSlice = raw.slice(ws.openAt, ws.caretAt);
+      var trailing = ["】】", "】", "））", "）", "]]", "]"];
+      if (openSlice.indexOf("【") === 0) {
+        trailing = ["】】", "】]", "]】", "】", "]"];
+      } else if (openSlice.indexOf("（") === 0) {
+        trailing = ["））", "）"];
+      } else if (openSlice.indexOf("[【") === 0) {
+        trailing = ["】]", "]】", "]", "】"];
+      }
+      for (var ti = 0; ti < trailing.length; ti++) {
+        if (after.indexOf(trailing[ti]) === 0) {
+          after = after.slice(trailing[ti].length);
+          break;
+        }
+      }
       var ins = "[[" + title + "]]";
       ws.node.textContent = before + ins + after;
       var sel = window.getSelection();
@@ -3012,13 +3059,36 @@
         return;
       }
       var before = (node.textContent || "").slice(0, r.startOffset);
-      var openAt = before.lastIndexOf("[[");
+      var triggers = [
+        ["[[", "]]"],
+        ["【【", "】】"],
+        ["【[", "】]"],
+        ["[【", "]】"],
+        ["（（", "））"]
+      ];
+      var openAt = -1;
+      var openPat = "";
+      var closePat = "";
+      for (var ti = 0; ti < triggers.length; ti++) {
+        var idx = before.lastIndexOf(triggers[ti][0]);
+        if (idx > openAt) {
+          openAt = idx;
+          openPat = triggers[ti][0];
+          closePat = triggers[ti][1];
+        }
+      }
       if (openAt === -1) {
         hideWikiMenu();
         return;
       }
-      var q = before.slice(openAt + 2);
-      if (q.indexOf("]]") !== -1 || q.length > 48) {
+      var q = before.slice(openAt + openPat.length);
+      if (
+        q.indexOf(closePat) !== -1 ||
+        q.indexOf("]]") !== -1 ||
+        q.indexOf("】】") !== -1 ||
+        q.indexOf("））") !== -1 ||
+        q.length > 48
+      ) {
         hideWikiMenu();
         return;
       }

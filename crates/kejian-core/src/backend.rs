@@ -47,6 +47,15 @@ pub struct KejianBackend {
     device_id: String,
 }
 
+/// 跨 00:00 过夜计时自动结转结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OvernightRolloverOutcome {
+    /// 昨日跨 00:00 已自动切分并延续到今日的任务标题。
+    pub rolled_over_titles: Vec<String>,
+    /// 多日前遗忘未关、已截断至当日 24:00 的任务标题。
+    pub capped_stale_titles: Vec<String>,
+}
+
 impl KejianBackend {
     pub fn new(db: DatabaseConnection, device_id: &str) -> Self {
         KejianBackend {
@@ -195,6 +204,112 @@ impl KejianBackend {
         recalc_spent_time_on(&txn, updated.project_id, updated.task_id).await?;
         txn.commit().await?;
         Ok(updated)
+    }
+
+    /// 幂等结转跨本地 00:00 的运行中计时器：
+    /// - 对昨日开始的运行中记录：将其 `end_` 结账至昨日 24:00（即今日 00:00 UTC），
+    ///   并在同一事务中创建今日 00:00 起无缝延续的新运行中记录；
+    /// - 对更早（多日前）遗忘未关的运行中记录：仅截断至其开始当日 24:00，不伪造中间空天。
+    /// 天然兼容严格互斥与并行模式；重复调用幂等安全。
+    pub async fn rollover_overnight_timers(
+        &self,
+        organization_id: Uuid,
+        member_id: Uuid,
+        tz: chrono::FixedOffset,
+        now_utc: DateTime<Utc>,
+    ) -> KejianResult<OvernightRolloverOutcome> {
+        let running = self
+            .repos()
+            .running_entries_of_member(organization_id, member_id)
+            .await?;
+        if running.is_empty() {
+            return Ok(OvernightRolloverOutcome::default());
+        }
+        let today_local = (now_utc.naive_utc() + tz).date();
+        let now_naive = now_utc.naive_utc();
+        let mut outcome = OvernightRolloverOutcome::default();
+
+        let overdue: Vec<time_entries::Model> = running
+            .into_iter()
+            .filter(|e| (e.start + tz).date() < today_local)
+            .collect();
+        if overdue.is_empty() {
+            return Ok(outcome);
+        }
+
+        let txn = self.db.begin().await?;
+        for entry in overdue {
+            let start_local_date = (entry.start + tz).date();
+            let next_day = start_local_date + chrono::Duration::days(1);
+            let cutoff_utc = next_day
+                .and_hms_opt(0, 0, 0)
+                .expect("00:00:00 valid")
+                - tz;
+            let title = if entry.description.trim().is_empty() {
+                "计时任务".to_string()
+            } else {
+                entry.description.trim().to_string()
+            };
+            let proj_id = entry.project_id;
+            let task_id = entry.task_id;
+            let client_id = entry.client_id;
+            let user_id = entry.user_id;
+            let mem_id = entry.member_id;
+            let org_id = entry.organization_id;
+            let billable = entry.billable;
+            let billable_rate = entry.billable_rate;
+            let type_ = entry.type_.clone();
+            let tags_json = entry.tags.clone();
+            let desc = entry.description.clone();
+            let color = entry.color.clone();
+            let next_ver = entry.sync_version + 1;
+
+            let mut old_am: time_entries::ActiveModel = entry.into();
+            old_am = old_am.reset_all();
+            old_am.end_ = Set(Some(cutoff_utc));
+            old_am.updated_at = Set(Some(now_naive));
+            old_am.sync_seq = Set(0);
+            old_am.sync_version = Set(next_ver);
+            old_am.last_modified_by = Set(Some(user_id));
+            old_am.last_device_id = Set(Some(self.device_id.clone()));
+            old_am.update(&txn).await?;
+            recalc_spent_time_on(&txn, proj_id, task_id).await?;
+
+            if next_day == today_local {
+                let new_am = time_entries::ActiveModel {
+                    id: Set(Uuid::new_v4()),
+                    description: Set(desc),
+                    start: Set(cutoff_utc),
+                    end_: Set(None),
+                    billable_rate: Set(billable_rate),
+                    billable: Set(billable),
+                    type_: Set(type_),
+                    tags: Set(tags_json),
+                    user_id: Set(user_id),
+                    member_id: Set(mem_id),
+                    is_imported: Set(false),
+                    still_active_email_sent_at: Set(None),
+                    created_at: Set(Some(now_naive)),
+                    updated_at: Set(Some(now_naive)),
+                    organization_id: Set(org_id),
+                    project_id: Set(proj_id),
+                    client_id: Set(client_id),
+                    task_id: Set(task_id),
+                    color: Set(color),
+                    sync_seq: Set(0),
+                    sync_version: Set(1),
+                    deleted_at: Set(None),
+                    last_modified_by: Set(Some(user_id)),
+                    last_device_id: Set(Some(self.device_id.clone())),
+                };
+                new_am.insert(&txn).await?;
+                outcome.rolled_over_titles.push(title);
+            } else {
+                outcome.capped_stale_titles.push(title);
+            }
+        }
+        txn.commit().await?;
+        Ok(outcome)
     }
 
     /// 成员的运行中计时器（并行模式可多个）+ 时间轴 lane 归并。

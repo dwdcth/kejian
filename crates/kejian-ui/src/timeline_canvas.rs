@@ -1042,7 +1042,7 @@ impl TimelineCanvasState {
                     date,
                     start_min: s,
                     end_min: e,
-                    running: false,
+                    running: date == today,
                 });
             }
             return actions;
@@ -1267,7 +1267,7 @@ impl TimelineCanvasState {
                                 date,
                                 start_min: cur_start,
                                 end_min: cur_end,
-                                running: false,
+                                running: date == today,
                             });
                         }
                     }

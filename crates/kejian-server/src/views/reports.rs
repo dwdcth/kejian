@@ -1,6 +1,6 @@
 //! `reports` 视图：12 分组键、双口径（任务累计 / 去重墙钟）、计费金额、CSV/ZIP 导出链接与共享报表。
 
-use kejian_core::aggregation::DualAggregatedEntry;
+use kejian_core::aggregation::{ActivityHeatmap, DualAggregatedEntry, HeatmapMetric};
 use kejian_core::entities::reports;
 
 use crate::html::{Html, badge, card, data_table, esc, fmt_cost_cents, fmt_duration_secs, kpi_card, select_option};
@@ -26,9 +26,119 @@ pub struct ReportsData {
     pub sub_group: String,
     pub start: String,
     pub end: String,
+    pub metric: HeatmapMetric,
+    pub heatmap: ActivityHeatmap,
     pub dual: DualAggregatedEntry,
     pub saved: Vec<reports::Model>,
     pub currency_symbol: String,
+}
+
+fn render_heatmap_card(data: &ReportsData) -> String {
+    let metric = data.metric;
+    let summary = data.heatmap.summary_for(metric);
+    let levels = data.heatmap.levels_for(metric);
+    let weeks = data.heatmap.weeks().max(1);
+    let metric_str = metric.as_str();
+
+    let mut tabs = String::new();
+    for (m, lbl) in [
+        (HeatmapMetric::Combined, "综合"),
+        (HeatmapMetric::Time, "工时"),
+        (HeatmapMetric::Notes, "笔记"),
+        (HeatmapMetric::Tasks, "任务"),
+    ] {
+        let active_cls = if m == metric { " btn-primary" } else { "" };
+        let href = format!(
+            "/web/reports?metric={}&group={}&sub_group={}&start={}&end={}",
+            m.as_str(),
+            esc(&data.group),
+            esc(&data.sub_group),
+            esc(&data.start),
+            esc(&data.end),
+        );
+        tabs.push_str(&format!(
+            r#"<a href="{href}" class="btn btn-sm{active_cls}">{lbl}</a>"#
+        ));
+    }
+
+    let mut cells = String::new();
+    let mut month_labels = String::new();
+    let mut last_month = 0u32;
+    let mut last_month_col = -4i32;
+    use chrono::Datelike;
+    for col in 0..weeks {
+        if let Some(first_day) = data.heatmap.days.get(col * 7) {
+            let m = first_day.date.month();
+            if m != last_month {
+                if (col as i32) - last_month_col >= 4 {
+                    month_labels.push_str(&format!(
+                        "<span class=\"heatmap-month\" style=\"grid-column:{}\">{}月</span>",
+                        col + 1,
+                        m
+                    ));
+                    last_month_col = col as i32;
+                }
+                last_month = m;
+            }
+        }
+    }
+    for (idx, day) in data.heatmap.days.iter().enumerate() {
+        let col = (idx / 7) + 1;
+        let row = (idx % 7) + 1;
+        let lvl = levels.get(idx).copied().unwrap_or(0);
+        let tip = format!(
+            "{} · 工时 {}h {}m · 笔记 {} 篇 · 完成任务 {} 项",
+            day.date.format("%Y-%m-%d"),
+            day.time_minutes / 60,
+            day.time_minutes % 60,
+            day.note_count,
+            day.task_done_count
+        );
+        cells.push_str(&format!(
+            "<span class=\"heatmap-cell\" data-level=\"{lvl}\" style=\"grid-column:{col};grid-row:{row}\" title=\"{}\"></span>",
+            esc(&tip)
+        ));
+    }
+
+    let total_hrs = data.heatmap.total_time_minutes as f64 / 60.0;
+    let body = Html(format!(
+        r#"<div class="heatmap-head">
+  <div class="heatmap-summary muted">活跃 <strong>{active}</strong> 天 · 当前连续 <strong>{cur}</strong> 天 · 最长连续 <strong>{longest}</strong> 天</div>
+  <div class="heatmap-tabs">{tabs}</div>
+</div>
+<div class="heatmap-wrap" data-metric="{metric_str}">
+  <div class="heatmap-months" style="grid-template-columns:repeat({weeks},12px)">{month_labels}</div>
+  <div class="heatmap-body">
+    <div class="heatmap-weekdays"><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span></span></div>
+    <div class="heatmap-grid" style="grid-template-columns:repeat({weeks},12px)">{cells}</div>
+  </div>
+</div>
+<div class="heatmap-foot">
+  <span class="muted">近一年：工时 {total_hrs:.1}h · 活跃笔记 {tn} 篇次 · 完成任务 {tt} 项</span>
+  <div class="heatmap-legend" data-metric="{metric_str}">
+    <span class="muted">少</span>
+    <span class="heatmap-cell" data-level="0"></span>
+    <span class="heatmap-cell" data-level="1"></span>
+    <span class="heatmap-cell" data-level="2"></span>
+    <span class="heatmap-cell" data-level="3"></span>
+    <span class="heatmap-cell" data-level="4"></span>
+    <span class="muted">多</span>
+  </div>
+</div>"#,
+        active = summary.active_days,
+        cur = summary.current_streak,
+        longest = summary.longest_streak,
+        tn = data.heatmap.total_notes,
+        tt = data.heatmap.total_tasks_done,
+    ));
+
+    card(
+        "活动热力图（近一年）",
+        Some("支持综合 / 工时 / 笔记 / 任务分开或合并统计"),
+        None,
+        &body,
+    )
+    .0
 }
 
 pub fn render(_ctx: &ShellCtx, data: &ReportsData) -> (Html, Html) {
@@ -91,12 +201,14 @@ pub fn render(_ctx: &ShellCtx, data: &ReportsData) -> (Html, Html) {
     }
     let table = data_table(&["分组键", "任务累计", "去重墙钟", "金额"], &rows);
 
-    let main_html = card(
+    let heatmap_html = render_heatmap_card(data);
+    let report_card = card(
         "工时双口径聚合报表",
         Some("支持全部 12 种分组键与累计/墙钟并行口径"),
         None,
         &Html(format!("{filter_form}{kpis}{}", table.0)),
     );
+    let main_html = Html(format!("<div class=\"stack-md\">{heatmap_html}{}</div>", report_card.0));
 
     // —— 右栏：已保存报表与公开分享 ——
     let mut saved_html = String::new();

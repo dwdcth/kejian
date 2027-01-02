@@ -56,14 +56,13 @@ fn week_start_date(date: NaiveDate, week_start: WeekdayEnum) -> NaiveDate {
     date - Duration::days(delta)
 }
 
-fn group_key(
+fn bucket_key_for_date(
     group: AggType,
+    local: NaiveDate,
     entry: &TimeEntry,
     tag: Option<&Uuid>,
-    tz: &Tz,
     week_start: WeekdayEnum,
 ) -> Option<String> {
-    let local = tz.from_utc_datetime(&entry.start).date_naive();
     match group {
         AggType::Day => Some(local.format("%Y-%m-%d").to_string()),
         AggType::Week => Some(
@@ -84,7 +83,80 @@ fn group_key(
     }
 }
 
-/// PHP getAggregatedTimeEntries（任务累计口径）。
+fn is_time_group(g: Option<AggType>) -> bool {
+    matches!(
+        g,
+        Some(AggType::Day | AggType::Week | AggType::Month | AggType::Year)
+    )
+}
+
+/// 将 UTC 区间 `[start_utc, end_utc)` 按指定时区的本地 00:00 切分为逐日片段
+/// `(local_date, slice_start_utc_naive, slice_end_utc_naive)`。
+/// 跨 DST 边界时采用 `.earliest()` 安全换算，并限制最大循环天数以防异常脏数据死循环。
+pub fn split_interval_by_local_day(
+    start_utc: NaiveDateTime,
+    end_utc: NaiveDateTime,
+    tz: &Tz,
+) -> Vec<(NaiveDate, NaiveDateTime, NaiveDateTime)> {
+    if end_utc <= start_utc {
+        return Vec::new();
+    }
+    const MAX_DAYS: usize = 3660;
+    let mut out = Vec::new();
+    let mut cur = start_utc;
+    while cur < end_utc && out.len() < MAX_DAYS {
+        let local_date = tz.from_utc_datetime(&cur).date_naive();
+        let next_date = local_date + Duration::days(1);
+        let next_midnight_local = next_date.and_hms_opt(0, 0, 0).expect("00:00:00 valid");
+        let next_midnight_utc = tz
+            .from_local_datetime(&next_midnight_local)
+            .earliest()
+            .map(|dt| dt.naive_utc())
+            .filter(|&dt| dt > cur)
+            .unwrap_or_else(|| cur + Duration::days(1));
+        let slice_end = end_utc.min(next_midnight_utc);
+        if slice_end > cur {
+            out.push((local_date, cur, slice_end));
+        }
+        if slice_end <= cur {
+            break;
+        }
+        cur = slice_end;
+    }
+    out
+}
+
+/// 将 UTC 区间 `[start_utc, end_utc)` 按固定时区偏移（如 `chrono::Local`）切分为逐日片段
+/// `(local_date, slice_start_utc_naive, slice_end_utc_naive)`。
+pub fn split_interval_by_fixed_offset(
+    start_utc: NaiveDateTime,
+    end_utc: NaiveDateTime,
+    offset: chrono::FixedOffset,
+) -> Vec<(NaiveDate, NaiveDateTime, NaiveDateTime)> {
+    if end_utc <= start_utc {
+        return Vec::new();
+    }
+    const MAX_DAYS: usize = 3660;
+    let mut out = Vec::new();
+    let mut cur = start_utc;
+    while cur < end_utc && out.len() < MAX_DAYS {
+        let local_date = (cur + offset).date();
+        let next_date = local_date + Duration::days(1);
+        let next_midnight_utc =
+            next_date.and_hms_opt(0, 0, 0).expect("00:00:00 valid") - offset;
+        let slice_end = end_utc.min(next_midnight_utc);
+        if slice_end > cur {
+            out.push((local_date, cur, slice_end));
+        }
+        if slice_end <= cur {
+            break;
+        }
+        cur = slice_end;
+    }
+    out
+}
+
+/// PHP getAggregatedTimeEntries（任务累计口径；按时间分组时自动按本地 00:00 切分跨日区间）。
 #[allow(clippy::too_many_arguments)]
 pub fn get_aggregated_time_entries(
     entries: &[TimeEntry],
@@ -99,11 +171,20 @@ pub fn get_aggregated_time_entries(
     show_billable_rate: bool,
 ) -> AggregatedEntry {
     let tz: Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
+    let split_by_day = is_time_group(group1) || is_time_group(group2);
 
     let mut rows: Vec<Row> = Vec::new();
     for entry in entries {
         let end_value = entry.end_.unwrap_or_else(|| now.naive_utc());
-        let seconds = (end_value - entry.start).num_seconds().max(0);
+        let total_secs = (end_value - entry.start).num_seconds().max(0);
+        let slices: Vec<(NaiveDate, i64)> = if split_by_day && end_value > entry.start {
+            split_interval_by_local_day(entry.start, end_value, &tz)
+                .into_iter()
+                .map(|(d, ss, se)| (d, (se - ss).num_seconds().max(0)))
+                .collect()
+        } else {
+            vec![(tz.from_utc_datetime(&entry.start).date_naive(), total_secs)]
+        };
         let tag_expanded = group1 == Some(AggType::Tag) || group2 == Some(AggType::Tag);
         let tags: Vec<Option<Uuid>> = if tag_expanded {
             let ids = entry.tags_uuids();
@@ -115,13 +196,19 @@ pub fn get_aggregated_time_entries(
         } else {
             vec![None]
         };
-        for tag in tags {
-            rows.push(Row {
-                group1: group1.and_then(|g| group_key(g, entry, tag.as_ref(), &tz, week_start)),
-                group2: group2.and_then(|g| group_key(g, entry, tag.as_ref(), &tz, week_start)),
-                seconds,
-                rate: entry.billable_rate,
-            });
+        for (local_date, seconds) in slices {
+            for tag in &tags {
+                rows.push(Row {
+                    group1: group1.and_then(|g| {
+                        bucket_key_for_date(g, local_date, entry, tag.as_ref(), week_start)
+                    }),
+                    group2: group2.and_then(|g| {
+                        bucket_key_for_date(g, local_date, entry, tag.as_ref(), week_start)
+                    }),
+                    seconds,
+                    rate: entry.billable_rate,
+                });
+            }
         }
     }
 
@@ -307,6 +394,7 @@ pub fn get_dual_aggregated_time_entries(
     show_billable_rate: bool,
 ) -> DualAggregatedEntry {
     let tz: Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
+    let split_by_day = is_time_group(group1) || is_time_group(group2);
     let cost_of = |seconds: i64, rate: Option<i32>| -> i64 {
         let rate = rate.unwrap_or(0) as f64;
         (seconds as f64 * rate / 3600.0).round() as i64
@@ -320,6 +408,15 @@ pub fn get_dual_aggregated_time_entries(
         } else {
             (entry.start, end_value)
         };
+        let slices: Vec<(NaiveDate, (NaiveDateTime, NaiveDateTime))> =
+            if split_by_day && e > s {
+                split_interval_by_local_day(s, e, &tz)
+                    .into_iter()
+                    .map(|(d, ss, se)| (d, (ss, se)))
+                    .collect()
+            } else {
+                vec![(tz.from_utc_datetime(&s).date_naive(), (s, e))]
+            };
         let tag_expanded = group1 == Some(AggType::Tag) || group2 == Some(AggType::Tag);
         let tags: Vec<Option<Uuid>> = if tag_expanded {
             let ids = entry.tags_uuids();
@@ -331,13 +428,19 @@ pub fn get_dual_aggregated_time_entries(
         } else {
             vec![None]
         };
-        for tag in tags {
-            rows.push(DualRow {
-                group1: group1.and_then(|g| group_key(g, entry, tag.as_ref(), &tz, week_start)),
-                group2: group2.and_then(|g| group_key(g, entry, tag.as_ref(), &tz, week_start)),
-                interval: (s, e),
-                rate: entry.billable_rate,
-            });
+        for (local_date, iv) in slices {
+            for tag in &tags {
+                rows.push(DualRow {
+                    group1: group1.and_then(|g| {
+                        bucket_key_for_date(g, local_date, entry, tag.as_ref(), week_start)
+                    }),
+                    group2: group2.and_then(|g| {
+                        bucket_key_for_date(g, local_date, entry, tag.as_ref(), week_start)
+                    }),
+                    interval: iv,
+                    rate: entry.billable_rate,
+                });
+            }
         }
     }
 
@@ -601,6 +704,289 @@ pub fn format_interval_hms(seconds: Option<i64>) -> String {
             format!("{h}:{m:02}:{s:02}")
         }
         None => String::new(),
+    }
+}
+
+// ——— GitHub 风格活动热力图（工时 / 笔记 / 任务 / 综合）————————————
+
+/// 活动热力图统计口径。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeatmapMetric {
+    #[default]
+    Combined,
+    Time,
+    Notes,
+    Tasks,
+}
+
+impl HeatmapMetric {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Combined => "combined",
+            Self::Time => "time",
+            Self::Notes => "notes",
+            Self::Tasks => "tasks",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "time" | "hours" | "工时" => Self::Time,
+            "notes" | "note" | "笔记" => Self::Notes,
+            "tasks" | "task" | "任务" => Self::Tasks,
+            _ => Self::Combined,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Combined => "综合",
+            Self::Time => "工时",
+            Self::Notes => "笔记",
+            Self::Tasks => "任务",
+        }
+    }
+}
+
+/// 活动热力图单日数据。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeatmapDay {
+    pub date: NaiveDate,
+    /// 当日去重墙钟分钟数（跨午夜按本地日切分；有活动 >0s 至少记 1 分钟）。
+    pub time_minutes: u32,
+    /// 当日活跃笔记数（按 `(date, note_id)` 去重统计创建/修改/历史版本）。
+    pub note_count: u32,
+    /// 当日完成任务数。
+    pub task_done_count: u32,
+    /// 综合活跃分：工时每 30 分钟 1 分 + 笔记 * 2 + 完成任务 * 2。
+    pub combined_score: u32,
+}
+
+/// 所选口径下的热力图汇总指标。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeatmapSummary {
+    pub active_days: usize,
+    pub current_streak: usize,
+    pub longest_streak: usize,
+}
+
+/// 近一年 GitHub 风格活动热力图数据快照（通常 53 周 × 7 天）。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ActivityHeatmap {
+    pub start_date: NaiveDate,
+    pub end_date: NaiveDate,
+    pub days: Vec<HeatmapDay>,
+    pub total_time_minutes: u64,
+    pub total_notes: u64,
+    pub total_tasks_done: u64,
+}
+
+impl Default for ActivityHeatmap {
+    fn default() -> Self {
+        let d = NaiveDate::from_ymd_opt(2026, 1, 1).expect("valid date");
+        Self {
+            start_date: d,
+            end_date: d,
+            days: Vec::new(),
+            total_time_minutes: 0,
+            total_notes: 0,
+            total_tasks_done: 0,
+        }
+    }
+}
+
+impl ActivityHeatmap {
+    pub fn metric_value(day: &HeatmapDay, metric: HeatmapMetric) -> u32 {
+        match metric {
+            HeatmapMetric::Combined => day.combined_score,
+            HeatmapMetric::Time => day.time_minutes,
+            HeatmapMetric::Notes => day.note_count,
+            HeatmapMetric::Tasks => day.task_done_count,
+        }
+    }
+
+    /// 计算所选口径下每个日期对应的强度等级 `0..=4`（基于 P95 去极值自适应四档）。
+    pub fn levels_for(&self, metric: HeatmapMetric) -> Vec<u8> {
+        let vals: Vec<u32> = self
+            .days
+            .iter()
+            .map(|d| Self::metric_value(d, metric))
+            .collect();
+        let mut nonzero: Vec<u32> = vals.iter().copied().filter(|&v| v > 0).collect();
+        if nonzero.is_empty() {
+            return vec![0; vals.len()];
+        }
+        nonzero.sort_unstable();
+        let p95_idx = ((nonzero.len() - 1) * 95) / 100;
+        let p95 = nonzero[p95_idx].max(1);
+        vals.into_iter()
+            .map(|v| {
+                if v == 0 {
+                    0
+                } else if p95 <= 4 {
+                    v.min(4) as u8
+                } else {
+                    let scaled = (v as f64 / p95 as f64 * 4.0).ceil() as i32;
+                    scaled.clamp(1, 4) as u8
+                }
+            })
+            .collect()
+    }
+
+    /// 计算活跃天数、当前连续天数（容忍今天尚无活动从昨天起算）与最长连续天数。
+    pub fn summary_for(&self, metric: HeatmapMetric) -> HeatmapSummary {
+        let mut active_days = 0usize;
+        let mut longest = 0usize;
+        let mut run = 0usize;
+        for d in &self.days {
+            if Self::metric_value(d, metric) > 0 {
+                active_days += 1;
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        let mut current = 0usize;
+        let mut iter = self.days.iter().rev();
+        if let Some(last) = iter.next() {
+            if Self::metric_value(last, metric) > 0 {
+                current = 1;
+                for d in iter {
+                    if Self::metric_value(d, metric) > 0 {
+                        current += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                // 今天尚未产生记录时，允许延续截至昨天的连续记录
+                for d in iter {
+                    if Self::metric_value(d, metric) > 0 {
+                        current += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        HeatmapSummary {
+            active_days,
+            current_streak: current,
+            longest_streak: longest,
+        }
+    }
+
+    pub fn weeks(&self) -> usize {
+        if self.days.is_empty() {
+            0
+        } else {
+            (self.days.len() + 6) / 7
+        }
+    }
+
+    pub fn find_day(&self, date: NaiveDate) -> Option<&HeatmapDay> {
+        let idx = (date - self.start_date).num_days();
+        if idx < 0 {
+            return None;
+        }
+        self.days.get(idx as usize).filter(|d| d.date == date)
+    }
+}
+
+/// 纯函数：从跨日原始工时区间、笔记活跃 `(日期, note_id)` 与已完成任务日期构建活动热力图。
+pub fn build_activity_heatmap(
+    end_date: NaiveDate,
+    weeks: usize,
+    time_intervals_utc: &[(NaiveDateTime, NaiveDateTime)],
+    note_events: &[(NaiveDate, Uuid)],
+    task_done_dates: &[NaiveDate],
+    offset: chrono::FixedOffset,
+) -> ActivityHeatmap {
+    let weeks = weeks.clamp(1, 104);
+    let total_span_days = ((weeks - 1) * 7) as i64;
+    let raw_start = end_date - Duration::days(total_span_days);
+    let start_date =
+        raw_start - Duration::days(raw_start.weekday().num_days_from_monday() as i64);
+
+    let mut time_by_day: std::collections::HashMap<NaiveDate, Vec<(NaiveDateTime, NaiveDateTime)>> =
+        std::collections::HashMap::new();
+    for &(s, e) in time_intervals_utc {
+        if e <= s {
+            continue;
+        }
+        for (d, ss, se) in split_interval_by_fixed_offset(s, e, offset) {
+            if d >= start_date && d <= end_date {
+                time_by_day.entry(d).or_default().push((ss, se));
+            }
+        }
+    }
+
+    let mut notes_by_day: std::collections::HashMap<NaiveDate, std::collections::HashSet<Uuid>> =
+        std::collections::HashMap::new();
+    for &(d, nid) in note_events {
+        if d >= start_date && d <= end_date {
+            notes_by_day.entry(d).or_default().insert(nid);
+        }
+    }
+
+    let mut tasks_by_day: std::collections::HashMap<NaiveDate, u32> =
+        std::collections::HashMap::new();
+    for &d in task_done_dates {
+        if d >= start_date && d <= end_date {
+            *tasks_by_day.entry(d).or_default() += 1;
+        }
+    }
+
+    let mut days = Vec::new();
+    let mut total_time_minutes = 0u64;
+    let mut total_notes = 0u64;
+    let mut total_tasks_done = 0u64;
+    let mut cur = start_date;
+    while cur <= end_date {
+        let wall_secs = time_by_day
+            .get(&cur)
+            .map(|ivs| wall_clock_seconds(ivs))
+            .unwrap_or(0);
+        let time_minutes = if wall_secs <= 0 {
+            0
+        } else {
+            ((wall_secs + 59) / 60).max(1) as u32
+        };
+        let note_count = notes_by_day
+            .get(&cur)
+            .map(|s| s.len() as u32)
+            .unwrap_or(0);
+        let task_done_count = tasks_by_day.get(&cur).copied().unwrap_or(0);
+        let time_pts = if time_minutes == 0 {
+            0
+        } else {
+            (time_minutes + 29) / 30
+        };
+        let combined_score = time_pts
+            .saturating_add(note_count.saturating_mul(2))
+            .saturating_add(task_done_count.saturating_mul(2));
+        total_time_minutes += u64::from(time_minutes);
+        total_notes += u64::from(note_count);
+        total_tasks_done += u64::from(task_done_count);
+        days.push(HeatmapDay {
+            date: cur,
+            time_minutes,
+            note_count,
+            task_done_count,
+            combined_score,
+        });
+        cur += Duration::days(1);
+    }
+
+    ActivityHeatmap {
+        start_date,
+        end_date,
+        days,
+        total_time_minutes,
+        total_notes,
+        total_tasks_done,
     }
 }
 

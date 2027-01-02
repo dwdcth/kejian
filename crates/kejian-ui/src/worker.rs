@@ -856,6 +856,7 @@ async fn worker_loop(
 
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_local_date = chrono::Local::now().date_naive();
 
     loop {
         tokio::select! {
@@ -877,6 +878,17 @@ async fn worker_loop(
                 }
             },
             _ = tick.tick() => {
+                let today_now = chrono::Local::now().date_naive();
+                if today_now != last_local_date {
+                    last_local_date = today_now;
+                    if state.backend.is_some() {
+                        if let Err(e) =
+                            reload_and_send_scoped(&mut state, &bus, ReloadScope::NonNotes).await
+                        {
+                            tracing::warn!(error = %e, "midnight rollover reload failed");
+                        }
+                    }
+                }
                 let due = state.auto_sync.as_ref().and_then(|cfg| {
                     if cfg.interval_secs > 0
                         && !cfg.remote_url.trim().is_empty()
@@ -4076,6 +4088,30 @@ async fn reload_and_send_scoped(
     scope: ReloadScope,
 ) -> KejianResult<()> {
     let (backend, org_id, user_id, member_id) = require_ctx(st)?;
+    let local_offset = *chrono::Local::now().offset();
+    if let Ok(rollover) = backend
+        .rollover_overnight_timers(org_id, member_id, local_offset, Utc::now())
+        .await
+    {
+        if !rollover.rolled_over_titles.is_empty() {
+            bus.toast(
+                ToastTone::Info,
+                format!(
+                    "跨夜计时「{}」已在 00:00 自动切分并延续至今日",
+                    rollover.rolled_over_titles.join("、")
+                ),
+            );
+        }
+        if !rollover.capped_stale_titles.is_empty() {
+            bus.toast(
+                ToastTone::Warning,
+                format!(
+                    "已自动截断多日前未结束的计时「{}」",
+                    rollover.capped_stale_titles.join("、")
+                ),
+            );
+        }
+    }
     let db = backend.db();
     let timeline_color_prefs = load_timeline_color_prefs(db, org_id).await?;
 
@@ -4275,6 +4311,7 @@ async fn reload_and_send_scoped(
 
     let now_utc = Utc::now();
     let now_naive = now_utc.naive_utc();
+    let local_offset = *chrono::Local::now().offset();
     let today_local = chrono::Local::now().date_naive();
     let win_start = today_local - chrono::Duration::days(60);
     let win_end = today_local + chrono::Duration::days(14);
@@ -4289,8 +4326,10 @@ async fn reload_and_send_scoped(
     let mut today_raw_intervals = Vec::new();
     let mut today_cum = 0i64;
     let mut timeline_blocks = Vec::new();
-    let mut blocks_by_date: BTreeMap<chrono::NaiveDate, Vec<(Id, NaiveDateTime, NaiveDateTime)>> =
-        BTreeMap::new();
+    let mut blocks_by_date: BTreeMap<
+        chrono::NaiveDate,
+        Vec<(Id, NaiveDateTime, NaiveDateTime, bool)>,
+    > = BTreeMap::new();
     let mut report_map: BTreeMap<String, (i64, Vec<(NaiveDateTime, NaiveDateTime)>, i64, usize)> =
         BTreeMap::new();
 
@@ -4298,6 +4337,10 @@ async fn reload_and_send_scoped(
     let to_local = |dt: NaiveDateTime| {
         chrono::DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc).with_timezone(&chrono::Local)
     };
+    let split_report_by_day = matches!(
+        st.report_group_by.as_str(),
+        "day" | "week" | "month" | "year"
+    );
 
     for e in &db_entries {
         let (pname, pcolor_opt) = e
@@ -4314,41 +4357,65 @@ async fn reload_and_send_scoped(
             pcolor_opt,
         );
         let (s, en) = e.interval_at(now_naive);
-        let secs = (en - s).num_seconds().max(0);
-        let cost = (secs as f64 * e.billable_rate.unwrap_or(0) as f64 / 3600.0).round() as i64;
-        let bucket_key = match st.report_group_by.as_str() {
-            "task" => e
-                .task_id
-                .and_then(|tid| task_names.get(&tid).cloned())
-                .unwrap_or_else(|| "未关联任务".into()),
-            "day" => to_local(s).format("%Y-%m-%d").to_string(),
-            "week" => to_local(s).format("%G-W%V").to_string(),
-            "month" => to_local(s).format("%Y-%m").to_string(),
-            "year" => to_local(s).format("%Y").to_string(),
-            "billable" => if e.billable { "可计费" } else { "非计费" }.into(),
-            "description" => {
-                let d = e.description.trim();
-                if d.is_empty() {
-                    "(无描述)".into()
-                } else {
-                    d.to_string()
-                }
+        let total_secs = (en - s).num_seconds().max(0);
+        let day_slices =
+            kejian_core::aggregation::split_interval_by_fixed_offset(s, en, local_offset);
+
+        if split_report_by_day && !day_slices.is_empty() {
+            for &(d_slice, ss, se) in &day_slices {
+                let slice_secs = (se - ss).num_seconds().max(0);
+                let slice_cost = (slice_secs as f64 * e.billable_rate.unwrap_or(0) as f64
+                    / 3600.0)
+                    .round() as i64;
+                let bucket_key = match st.report_group_by.as_str() {
+                    "day" => d_slice.format("%Y-%m-%d").to_string(),
+                    "week" => d_slice.format("%G-W%V").to_string(),
+                    "month" => d_slice.format("%Y-%m").to_string(),
+                    _ => d_slice.format("%Y").to_string(),
+                };
+                let bucket = report_map.entry(bucket_key).or_default();
+                bucket.0 += slice_secs;
+                bucket.1.push((ss, se));
+                bucket.2 += slice_cost;
+                bucket.3 += 1;
             }
-            "user" => member_names
-                .get(&e.member_id)
-                .cloned()
-                .unwrap_or_else(|| "成员".into()),
-            "tag" => serde_json::from_value::<Vec<String>>(e.tags.clone())
-                .ok()
-                .and_then(|v| v.into_iter().find(|t| !t.trim().is_empty()))
-                .unwrap_or_else(|| "无标签".into()),
-            "project" | "client" | "type" | _ => pname.clone(),
-        };
-        let bucket = report_map.entry(bucket_key).or_default();
-        bucket.0 += secs;
-        bucket.1.push((s, en));
-        bucket.2 += cost;
-        bucket.3 += 1;
+        } else {
+            let cost =
+                (total_secs as f64 * e.billable_rate.unwrap_or(0) as f64 / 3600.0).round() as i64;
+            let bucket_key = match st.report_group_by.as_str() {
+                "task" => e
+                    .task_id
+                    .and_then(|tid| task_names.get(&tid).cloned())
+                    .unwrap_or_else(|| "未关联任务".into()),
+                "day" => to_local(s).format("%Y-%m-%d").to_string(),
+                "week" => to_local(s).format("%G-W%V").to_string(),
+                "month" => to_local(s).format("%Y-%m").to_string(),
+                "year" => to_local(s).format("%Y").to_string(),
+                "billable" => if e.billable { "可计费" } else { "非计费" }.into(),
+                "description" => {
+                    let d = e.description.trim();
+                    if d.is_empty() {
+                        "(无描述)".into()
+                    } else {
+                        d.to_string()
+                    }
+                }
+                "user" => member_names
+                    .get(&e.member_id)
+                    .cloned()
+                    .unwrap_or_else(|| "成员".into()),
+                "tag" => serde_json::from_value::<Vec<String>>(e.tags.clone())
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|t| !t.trim().is_empty()))
+                    .unwrap_or_else(|| "无标签".into()),
+                "project" | "client" | "type" | _ => pname.clone(),
+            };
+            let bucket = report_map.entry(bucket_key).or_default();
+            bucket.0 += total_secs;
+            bucket.1.push((s, en));
+            bucket.2 += cost;
+            bucket.3 += 1;
+        }
 
         let s_loc = to_local(s);
         if e.end_.is_none() && e.member_id == member_id {
@@ -4356,28 +4423,54 @@ async fn reload_and_send_scoped(
                 id: e.id,
                 title: e.description.clone(),
                 project: pname.clone(),
-                elapsed_secs: secs,
+                elapsed_secs: total_secs,
                 started_at: chrono::DateTime::<Utc>::from_naive_utc_and_offset(s, Utc),
                 started_hhmm: s_loc.format("%H:%M").to_string(),
                 color: resolved_color,
             });
         }
-        let d_loc = s_loc.date_naive();
-        if d_loc == today_local {
-            today_cum += secs;
-            today_raw_intervals.push((s, en));
-        }
-        if d_loc >= win_start && d_loc <= win_end {
-            blocks_by_date.entry(d_loc).or_default().push((e.id, s, en));
+        if day_slices.is_empty() {
+            let d_loc = s_loc.date_naive();
+            if d_loc == today_local {
+                today_cum += total_secs;
+                today_raw_intervals.push((s, en));
+            }
+            if d_loc >= win_start && d_loc <= win_end {
+                blocks_by_date
+                    .entry(d_loc)
+                    .or_default()
+                    .push((e.id, s, en, e.end_.is_none()));
+            }
+        } else {
+            let last_idx = day_slices.len() - 1;
+            for (idx, &(d_slice, ss, se)) in day_slices.iter().enumerate() {
+                let slice_secs = (se - ss).num_seconds().max(0);
+                if d_slice == today_local {
+                    today_cum += slice_secs;
+                    today_raw_intervals.push((ss, se));
+                }
+                if d_slice >= win_start && d_slice <= win_end {
+                    let slice_running = e.end_.is_none() && idx == last_idx;
+                    blocks_by_date
+                        .entry(d_slice)
+                        .or_default()
+                        .push((e.id, ss, se, slice_running));
+                }
+            }
         }
     }
 
     let entry_by_id: std::collections::HashMap<Id, &time_entries::Model> =
         db_entries.iter().map(|e| (e.id, e)).collect();
     for (date, intervals) in blocks_by_date {
-        let lane_map = assign_lanes(&intervals);
+        let lane_input: Vec<(usize, NaiveDateTime, NaiveDateTime)> = intervals
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, ss, se, _))| (i, ss, se))
+            .collect();
+        let lane_map = assign_lanes(&lane_input);
         let max_lanes = lane_map.values().copied().max().map(|m| m + 1).unwrap_or(1);
-        for (id, s, en) in intervals {
+        for (i, (id, s, en, slice_running)) in intervals.into_iter().enumerate() {
             if let Some(entry) = entry_by_id.get(&id).copied() {
                 let (pname, pcolor_opt) = entry
                     .project_id
@@ -4412,11 +4505,11 @@ async fn reload_and_send_scoped(
                     day_idx: date.weekday().num_days_from_monday() as usize,
                     start_min: smin.clamp(0, 1435),
                     end_min: emin.clamp(smin + 5, 1440),
-                    lane: lane_map.get(&id).copied().unwrap_or(0),
+                    lane: lane_map.get(&i).copied().unwrap_or(0),
                     lane_count: max_lanes,
                     color: resolved_color,
                     color_override: entry_override,
-                    running: entry.end_.is_none(),
+                    running: slice_running,
                     pinned: false,
                 });
             }
@@ -5025,6 +5118,75 @@ async fn reload_and_send_scoped(
     let (gamification_vm, habit_vms, reward_vms) =
         Box::pin(load_gamification_vms(backend, org_id, user_id)).await?;
 
+    // 构建近 53 周 GitHub 风格活动热力图（仅查询 ID 与时间戳，绝不读取笔记正文）
+    let heatmap_start_date = today_local - chrono::Duration::days(53 * 7);
+    let heatmap_start_utc = heatmap_start_date.and_hms_opt(0, 0, 0).expect("00:00 valid") - local_offset;
+    let time_ivs_for_hm: Vec<(NaiveDateTime, NaiveDateTime)> = db_entries
+        .iter()
+        .map(|e| e.interval_at(now_naive))
+        .collect();
+    let note_ts_rows: Vec<(Id, Option<NaiveDateTime>, Option<NaiveDateTime>)> = {
+        use sea_orm::QuerySelect;
+        notes::Entity::find()
+            .select_only()
+            .column(notes::Column::Id)
+            .column(notes::Column::CreatedAt)
+            .column(notes::Column::UpdatedAt)
+            .filter(notes::Column::OrganizationId.eq(org_id))
+            .filter(notes::Column::DeletedAt.is_null())
+            .filter(notes::Column::Format.ne("folder"))
+            .into_tuple()
+            .all(db)
+            .await
+            .unwrap_or_default()
+    };
+    let rev_ts_rows: Vec<(Id, Option<NaiveDateTime>)> = {
+        use sea_orm::QuerySelect;
+        kejian_core::entities::note_revisions::Entity::find()
+            .select_only()
+            .column(kejian_core::entities::note_revisions::Column::NoteId)
+            .column(kejian_core::entities::note_revisions::Column::CreatedAt)
+            .filter(kejian_core::entities::note_revisions::Column::OrganizationId.eq(org_id))
+            .filter(kejian_core::entities::note_revisions::Column::DeletedAt.is_null())
+            .filter(kejian_core::entities::note_revisions::Column::CreatedAt.gte(heatmap_start_utc))
+            .into_tuple()
+            .all(db)
+            .await
+            .unwrap_or_default()
+    };
+    let mut note_events_hm: Vec<(chrono::NaiveDate, Id)> =
+        Vec::with_capacity(note_ts_rows.len() * 2 + rev_ts_rows.len());
+    for (nid, ca, ua) in note_ts_rows {
+        if let Some(d) = ca {
+            note_events_hm.push(((d + local_offset).date(), nid));
+        }
+        if let Some(d) = ua {
+            note_events_hm.push(((d + local_offset).date(), nid));
+        }
+    }
+    for (nid, ca) in rev_ts_rows {
+        if let Some(d) = ca {
+            note_events_hm.push(((d + local_offset).date(), nid));
+        }
+    }
+    let task_done_dates_hm: Vec<chrono::NaiveDate> = db_tasks
+        .iter()
+        .filter(|t| t.status_enum() == TaskStatus::Done)
+        .filter_map(|t| {
+            t.done_at
+                .map(|d| (d + local_offset).date())
+                .or_else(|| t.updated_at.map(|d| (d + local_offset).date()))
+        })
+        .collect();
+    let activity_heatmap = kejian_core::aggregation::build_activity_heatmap(
+        today_local,
+        53,
+        &time_ivs_for_hm,
+        &note_events_hm,
+        &task_done_dates_hm,
+        local_offset,
+    );
+
     if let Some(titles) = refreshed_note_titles {
         st.cached_note_titles = titles;
     }
@@ -5050,6 +5212,7 @@ async fn reload_and_send_scoped(
         },
         report_rows,
         report_group_by: st.report_group_by.clone(),
+        activity_heatmap,
         ai_messages,
         ai_pending,
         providers,

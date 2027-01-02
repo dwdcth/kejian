@@ -250,6 +250,9 @@ pub struct KejianApp {
     pub selected_note_id: Option<kejian_core::Id>,
     pub selected_conflict_id: Option<kejian_core::Id>,
     pub selected_report_idx: Option<usize>,
+    pub report_heatmap_metric: kejian_core::aggregation::HeatmapMetric,
+    pub selected_heatmap_date: Option<chrono::NaiveDate>,
+    pub hovered_heatmap_date: Option<chrono::NaiveDate>,
 
     // ── 导入导出与提供商草稿 ──
     pub import_kind_key: String,
@@ -530,6 +533,9 @@ impl KejianApp {
             selected_note_id: first_note_id,
             selected_conflict_id: first_conflict_id,
             selected_report_idx,
+            report_heatmap_metric: kejian_core::aggregation::HeatmapMetric::Combined,
+            selected_heatmap_date: None,
+            hovered_heatmap_date: None,
 
             import_kind_key: kejian_import::ImportKind::all()[0].key.to_string(),
             import_dry_run: true,
@@ -2428,12 +2434,12 @@ impl KejianApp {
         self.timeline_anchor_date = chrono::Local::now().date_naive();
     }
 
-    pub fn open_create_time_record_modal(
+    pub fn open_create_time_record_modal_with_mode(
         &mut self,
         date: chrono::NaiveDate,
         start_min: i32,
         end_min: i32,
-        running: bool,
+        mode: crate::state::TimeRecordMode,
     ) {
         let s = start_min.clamp(0, 1435);
         let e = end_min.clamp((s + 5).min(1440), 1440);
@@ -2448,11 +2454,7 @@ impl KejianApp {
         self.time_record_modal = crate::state::TimeRecordModalState {
             editing_id: None,
             editing_was_completed: false,
-            mode: if running {
-                crate::state::TimeRecordMode::StartedEarlier
-            } else {
-                crate::state::TimeRecordMode::AlreadyDone
-            },
+            mode,
             description: prefill_desc,
             project_id_str: String::new(),
             task_link_choice: crate::state::TASK_LINK_CREATE.to_string(),
@@ -2467,6 +2469,29 @@ impl KejianApp {
             color_hex_draft: String::new(),
         };
         self.show_time_record_modal = true;
+    }
+
+    pub fn open_create_time_record_modal(
+        &mut self,
+        date: chrono::NaiveDate,
+        start_min: i32,
+        end_min: i32,
+        running: bool,
+    ) {
+        use chrono::Timelike;
+        let now_loc = chrono::Local::now();
+        let today = now_loc.date_naive();
+        let now_min = (now_loc.hour() * 60 + now_loc.minute()) as i32;
+        let mode = if running {
+            if date == today && start_min < now_min - 5 {
+                crate::state::TimeRecordMode::StartedEarlier
+            } else {
+                crate::state::TimeRecordMode::StartNow
+            }
+        } else {
+            crate::state::TimeRecordMode::AlreadyDone
+        };
+        self.open_create_time_record_modal_with_mode(date, start_min, end_min, mode);
     }
 
     pub fn open_edit_time_record_modal(&mut self, block_id: kejian_core::Id) {
@@ -3427,6 +3452,44 @@ impl KejianApp {
         });
         if self.worker_tx.is_none() {
             self.start_quick_timer(title);
+        }
+    }
+
+    pub fn reset_timer_start_to_now(&mut self, entry_id: kejian_core::Id) {
+        let now_loc = chrono::Local::now();
+        let now_utc = now_loc.with_timezone(&chrono::Utc);
+        let hhmm = now_loc.format("%H:%M").to_string();
+        let today = now_loc.date_naive();
+        use chrono::Timelike;
+        let now_min = (now_loc.hour() * 60 + now_loc.minute()) as i32;
+        if let Some(rt) = self.snap.running_timers.iter_mut().find(|t| t.id == entry_id) {
+            rt.started_at = now_utc;
+            rt.started_hhmm = hhmm;
+            rt.elapsed_secs = 0;
+        }
+        if let Some(b) = self
+            .snap
+            .timeline_blocks
+            .iter_mut()
+            .find(|b| b.id == entry_id && b.running)
+        {
+            b.date = today;
+            b.start_min = now_min.clamp(0, 1435);
+            b.end_min = (b.start_min + 5).min(1440);
+        }
+        self.send_cmd(WorkerCmd::UpdateTimeEntry {
+            entry_id,
+            title: None,
+            project_id: None,
+            task_id: None,
+            start: Some(now_utc),
+            end: None,
+            color_override: None,
+            project_name_hint: None,
+            create_linked_task: false,
+        });
+        if self.worker_tx.is_none() {
+            self.push_toast(ToastTone::Info, "已将计时起点调整为当前时刻");
         }
     }
 
@@ -6796,7 +6859,12 @@ impl App for KejianApp {
                             now_m,
                             now_opt,
                         );
-                        self.open_create_time_record_modal(date, s, e, false);
+                        self.open_create_time_record_modal_with_mode(
+                            date,
+                            s,
+                            e,
+                            crate::state::TimeRecordMode::StartNow,
+                        );
                     } else if ui.shortcut_pressed(Shortcut::new('r')) {
                         self.toggle_primary_timer();
                     } else if ui.shortcut_pressed(Shortcut::new('='))

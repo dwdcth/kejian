@@ -220,7 +220,7 @@ fn offscreen_day_view_drag_create_resize_move_and_double_click() {
             running,
         } => {
             assert_eq!(date, d);
-            assert!(!running);
+            assert!(running, "today drag-create defaults to auto-running timer");
             assert!(end_min - start_min >= 75, "expected ~90m span, got {start_min}..{end_min}");
         }
         other => panic!("expected OpenCreateDialog, got {other:?}"),

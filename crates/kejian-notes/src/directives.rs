@@ -130,25 +130,39 @@ fn bullet_rest(line: &str) -> Option<&str> {
     Some(skip_ws(&t[1..]))
 }
 
-/// 任务行：`- [ ]` / `- [x]`（大小写 x 均可）→ (done, 描述文本)。
+/// 任务行：`- [ ]` / `- [x]` / `- 【】` / `- 【 】` / `- 【x】`（大小写 x 均可）→ (done, 描述文本)。
 fn task_rest(line: &str) -> Option<(bool, &str)> {
     let rest = bullet_rest(line)?;
     let b = rest.as_bytes();
-    if b.len() < 3 || b[0] != b'[' || b[2] != b']' {
-        return None;
+    if b.len() >= 3 && b[0] == b'[' && b[2] == b']' {
+        let done = match b[1] {
+            b' ' => false,
+            b'x' | b'X' => true,
+            _ => return None,
+        };
+        return Some((done, skip_ws(&rest[3..])));
     }
-    let done = match b[1] {
-        b' ' => false,
-        b'x' | b'X' => true,
-        _ => return None,
-    };
-    Some((done, skip_ws(&rest[3..])))
+    if let Some(after) = rest.strip_prefix("【") {
+        if let Some(tail) = after.strip_prefix("】") {
+            return Some((false, skip_ws(tail)));
+        }
+        if let Some(tail) = after.strip_prefix(" 】").or_else(|| after.strip_prefix("\u{3000}】"))
+        {
+            return Some((false, skip_ws(tail)));
+        }
+        if let Some(tail) = after.strip_prefix("x】").or_else(|| after.strip_prefix("X】")) {
+            return Some((true, skip_ws(tail)));
+        }
+    }
+    None
 }
 
-/// 工时行：`- @time <载荷> 描述`。返回 `@time` 之后的文本（载荷起点）。
+/// 工时行：`- @time <载荷> 描述`（兼容全角 `＠time`）。返回 `@time` 之后的文本（载荷起点）。
 fn time_rest(line: &str) -> Option<&str> {
     let rest = bullet_rest(line)?;
-    let after = rest.strip_prefix("@time")?;
+    let after = rest
+        .strip_prefix("@time")
+        .or_else(|| rest.strip_prefix("＠time"))?;
     // `@time` 后必须跟空白（排除 `@timer` 等词）。
     let first = after.chars().next()?;
     if first != ' ' && first != '\t' && first != IDEOGRAPHIC_SPACE {

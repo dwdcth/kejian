@@ -2054,6 +2054,7 @@ pub struct WorkspaceSnapshot {
     pub schedule: ScheduleVm,
     pub report_rows: Vec<ReportRowVm>,
     pub report_group_by: String,
+    pub activity_heatmap: kejian_core::aggregation::ActivityHeatmap,
     pub ai_messages: Vec<AiMessageVm>,
     pub ai_pending: Vec<PendingActionVm>,
     pub providers: Vec<ProviderVm>,
@@ -2070,6 +2071,43 @@ pub struct WorkspaceSnapshot {
     pub gamification: GamificationProfileVm,
     pub habits: Vec<HabitVm>,
     pub rewards: Vec<RewardVm>,
+}
+
+/// 为离屏视觉回归测试生成确定性 53 周 GitHub 风格演示活动热力图。
+pub fn demo_activity_heatmap() -> kejian_core::aggregation::ActivityHeatmap {
+    let today = chrono::Local::now().date_naive();
+    let offset = *chrono::Local::now().offset();
+    let mut time_intervals = Vec::new();
+    let mut note_events = Vec::new();
+    let mut task_dates = Vec::new();
+    for ago in 0..375i64 {
+        let d = today - chrono::Duration::days(ago);
+        let seed = ((ago * 73 + 19) % 17) as usize;
+        if seed % 5 != 0 {
+            let mins = ((seed * 37 + (ago as usize % 4) * 45) % 420) as i64;
+            if mins > 0 {
+                let s = d.and_hms_opt(9, 0, 0).unwrap() - offset;
+                let e = s + chrono::Duration::minutes(mins);
+                time_intervals.push((s, e));
+            }
+        }
+        let n_notes = if seed % 3 == 0 { (seed % 4) + 1 } else { 0 };
+        for k in 0..n_notes {
+            note_events.push((d, Uuid::from_u128(0x9000_0000 + (ago as u128) * 16 + k as u128)));
+        }
+        let n_tasks = if seed % 4 == 1 { (seed % 3) + 1 } else { 0 };
+        for _ in 0..n_tasks {
+            task_dates.push(d);
+        }
+    }
+    kejian_core::aggregation::build_activity_heatmap(
+        today,
+        53,
+        &time_intervals,
+        &note_events,
+        &task_dates,
+        offset,
+    )
 }
 
 impl WorkspaceSnapshot {
@@ -2096,6 +2134,7 @@ impl WorkspaceSnapshot {
             },
             report_rows: Vec::new(),
             report_group_by: "project".into(),
+            activity_heatmap: kejian_core::aggregation::ActivityHeatmap::default(),
             ai_messages: Vec::new(),
             ai_pending: Vec::new(),
             providers: Vec::new(),
@@ -2859,6 +2898,7 @@ impl WorkspaceSnapshot {
                 },
             ],
             report_group_by: "project".into(),
+            activity_heatmap: demo_activity_heatmap(),
             ai_messages: vec![
                 AiMessageVm {
                     id: Uuid::from_u128(0x7001),
