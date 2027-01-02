@@ -25,6 +25,30 @@ pub const DLG_RIGHT_PANEL_SHEET: &str = "kejian-right-panel-sheet";
 pub const DLG_AI_GOAL_PLANNER: &str = "kejian-ai-goal-planner";
 pub const DLG_EQUATION_EDIT: &str = "kejian-equation-edit-modal";
 
+/// 时间记录弹窗「自动开始计时」复选框切换时的模式推导：
+/// - 取消勾选 → `AlreadyDone`
+/// - 勾选且选中过去日期，或今日早于当前 5 分钟以上 → `StartedEarlier`（保留用户已填起止日期与开始时间）
+/// - 其他（今日临近时刻、未来日期或日期/时间无法解析）→ `StartNow`
+pub(crate) fn resolve_auto_timer_toggle_mode(
+    auto_timer: bool,
+    date_str: &str,
+    start_hhmm: &str,
+    today: chrono::NaiveDate,
+    now_m: i32,
+) -> crate::state::TimeRecordMode {
+    if !auto_timer {
+        return crate::state::TimeRecordMode::AlreadyDone;
+    }
+    let picked_date = chrono::NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d").ok();
+    let picked_start = crate::timeline_canvas::parse_hhmm(start_hhmm);
+    match (picked_date, picked_start) {
+        (Some(d), Some(sm)) if d < today || (d == today && sm < now_m - 5) => {
+            crate::state::TimeRecordMode::StartedEarlier
+        }
+        _ => crate::state::TimeRecordMode::StartNow,
+    }
+}
+
 pub fn any_open(ui: &Ui<'_>) -> bool {
     ui.is_dialog_open(DLG_CONFLICT)
         || ui.is_dialog_open(DLG_SYNC_BIND_CHOICE)
@@ -1572,30 +1596,15 @@ fn render_time_record_modal(app: &mut KejianApp, ui: &mut Ui<'_>) {
                             .gap(8)
                             .children(|ui| {
                                 if ui.checkbox(&mut auto_timer, "自动开始计时").changed() {
-                                    if auto_timer {
-                                        let today = chrono::Local::now().date_naive();
-                                        let now_m = (chrono::Local::now().hour() * 60
-                                            + chrono::Local::now().minute())
-                                            as i32;
-                                        let picked_date = chrono::NaiveDate::parse_from_str(
-                                            app.time_record_modal.date_str.trim(),
-                                            "%Y-%m-%d",
-                                        )
-                                        .ok();
-                                        let picked_start =
-                                            parse_hhmm(&app.time_record_modal.start_hhmm);
-                                        app.time_record_modal.mode =
-                                            match (picked_date, picked_start) {
-                                                (Some(d), Some(sm))
-                                                    if d == today && sm < now_m - 5 =>
-                                                {
-                                                    TimeRecordMode::StartedEarlier
-                                                }
-                                                _ => TimeRecordMode::StartNow,
-                                            };
-                                    } else {
-                                        app.time_record_modal.mode = TimeRecordMode::AlreadyDone;
-                                    }
+                                    let now = chrono::Local::now();
+                                    let now_m = (now.hour() * 60 + now.minute()) as i32;
+                                    app.time_record_modal.mode = resolve_auto_timer_toggle_mode(
+                                        auto_timer,
+                                        &app.time_record_modal.date_str,
+                                        &app.time_record_modal.start_hhmm,
+                                        now.date_naive(),
+                                        now_m,
+                                    );
                                 }
                                 ui.text(if auto_timer {
                                     "保存后立即计时"
@@ -3406,5 +3415,45 @@ mod tests {
         // 命令面板确定性：不因 body_loaded=true 而匹配正文
         let body_only = super::build_palette_entries_with_meta("不应命中", &snap_notes, &snap_tasks, Some(&meta));
         assert!(!body_only.iter().any(|e| e.action == PaletteAction::OpenNote(id1)));
+    }
+
+    #[test]
+    fn resolve_auto_timer_toggle_preserves_past_date_and_earlier_today() {
+        use crate::state::TimeRecordMode;
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let yesterday = "2026-12-25";
+        let today_s = "2026-12-26";
+        let tomorrow = "2026-12-27";
+        let now_m = 14 * 60; // 14:00
+
+        // 历史日期勾选自动开始计时 → 必须保留为 StartedEarlier，不丢昨日 start_hhmm
+        assert_eq!(
+            super::resolve_auto_timer_toggle_mode(true, yesterday, "09:00", today, now_m),
+            TimeRecordMode::StartedEarlier
+        );
+        // 今日早于 5 分钟以上 → StartedEarlier
+        assert_eq!(
+            super::resolve_auto_timer_toggle_mode(true, today_s, "13:30", today, now_m),
+            TimeRecordMode::StartedEarlier
+        );
+        // 今日临近时刻（5 分钟内）→ StartNow
+        assert_eq!(
+            super::resolve_auto_timer_toggle_mode(true, today_s, "13:58", today, now_m),
+            TimeRecordMode::StartNow
+        );
+        // 未来日期或空/非法输入 → StartNow
+        assert_eq!(
+            super::resolve_auto_timer_toggle_mode(true, tomorrow, "09:00", today, now_m),
+            TimeRecordMode::StartNow
+        );
+        assert_eq!(
+            super::resolve_auto_timer_toggle_mode(true, "bad-date", "09:00", today, now_m),
+            TimeRecordMode::StartNow
+        );
+        // 取消勾选 → AlreadyDone
+        assert_eq!(
+            super::resolve_auto_timer_toggle_mode(false, yesterday, "09:00", today, now_m),
+            TimeRecordMode::AlreadyDone
+        );
     }
 }

@@ -18,31 +18,31 @@
   };
 
   var SLASH_COMMANDS = [
-    { id: "p", icon: "¶", label: "正文", hint: "普通段落", keys: "p text paragraph zhengwen" },
-    { id: "h1", icon: "H1", label: "标题 1", hint: "# ", keys: "h1 heading title biaoti 1" },
-    { id: "h2", icon: "H2", label: "标题 2", hint: "## ", keys: "h2 heading title biaoti 2" },
-    { id: "h3", icon: "H3", label: "标题 3", hint: "### ", keys: "h3 heading title biaoti 3" },
-    { id: "todo", icon: "☑", label: "待办任务", hint: "[] ", keys: "todo task checkbox daiban renwu" },
-    { id: "bullet", icon: "•", label: "无序列表", hint: "- ", keys: "ul bullet list wuxu liebiao" },
-    { id: "ordered", icon: "1.", label: "有序列表", hint: "1. ", keys: "ol ordered number youxu liebiao" },
-    { id: "quote", icon: "❝", label: "引用", hint: "> ", keys: "quote blockquote yinyong" },
-    { id: "callout", icon: "◈", label: "提示块", hint: "> [!NOTE]", keys: "callout note tip tishi" },
-    { id: "code", icon: "</>", label: "代码块", hint: "```", keys: "code pre daima" },
-    { id: "mermaid", icon: "◇", label: "Mermaid 图表", hint: "流程图/时序/甘特", keys: "mermaid mmd flowchart sequence gantt mindmap tubiao" },
-    { id: "dot", icon: "◈", label: "Graphviz 关系图", hint: "DOT 布局", keys: "dot graphviz digraph guanxitu" },
-    { id: "plantuml", icon: "▤", label: "PlantUML 图表", hint: "时序/活动/WBS", keys: "plantuml puml uml shixutu" },
-    { id: "svgbob", icon: "▦", label: "ASCII 矢量图", hint: "svgbob 框图", keys: "svgbob bob ascii kuangtu" },
-    { id: "d2", icon: "◰", label: "D2 架构图", hint: "声明式架构", keys: "d2 architecture jiagoutu" },
-    { id: "dbml", icon: "⛁", label: "DBML 数据模型", hint: "数据库 ER", keys: "dbml er schema shujumoxing" },
-    { id: "wavedrom", icon: "∿", label: "WaveDrom 波形图", hint: "时序波形", keys: "wavedrom wave timing boxing" },
-    { id: "echarts", icon: "📊", label: "ECharts 统计图", hint: "柱/折/饼/雷达", keys: "echarts echart bar line pie tongjitu" },
-    { id: "vega-lite", icon: "📈", label: "Vega-Lite 图表", hint: "分组/散点/面积", keys: "vega vegalite vl chart tubiao" },
-    { id: "chart", icon: "◔", label: "通用统计图", hint: "32种 JSON 图表", keys: "chart charts gauge heatmap tongjitu" },
-    { id: "abc", icon: "𝄞", label: "五线谱 (ABC)", hint: "乐谱渲染", keys: "abc music score staff wuxianpu yuepu" },
-    { id: "table", icon: "⊞", label: "表格 3×3", hint: "表头 + 2 行", keys: "table grid biaoge" },
-    { id: "divider", icon: "—", label: "分割线", hint: "---", keys: "hr divider line fengexian" },
-    { id: "time_entry", icon: "⏱", label: "@time 工时记录", hint: "记录工时", keys: "time @time log work gongshi" },
-    { id: "image", icon: "🖼", label: "插入图片", hint: "上传本地图片", keys: "image img photo tupian" }
+    { id: "p", icon: "¶", label: "正文", hint: "普通段落", keys: "p text paragraph zhengwen zw" },
+    { id: "h1", icon: "H1", label: "标题 1", hint: "# ", keys: "h1 heading title biaoti bt bt1 1" },
+    { id: "h2", icon: "H2", label: "标题 2", hint: "## ", keys: "h2 heading title biaoti bt bt2 2" },
+    { id: "h3", icon: "H3", label: "标题 3", hint: "### ", keys: "h3 heading title biaoti bt bt3 3" },
+    { id: "todo", icon: "☑", label: "待办任务", hint: "[] ", keys: "todo task checkbox daiban renwu db rw dbrw" },
+    { id: "bullet", icon: "•", label: "无序列表", hint: "- ", keys: "ul bullet list wuxu liebiao wx lb wxlb" },
+    { id: "ordered", icon: "1.", label: "有序列表", hint: "1. ", keys: "ol ordered number youxu liebiao yx lb yxlb" },
+    { id: "quote", icon: "❝", label: "引用", hint: "> ", keys: "quote blockquote yinyong yy" },
+    { id: "callout", icon: "◈", label: "提示块", hint: "> [!NOTE]", keys: "callout note tip tishi ts tsk" },
+    { id: "code", icon: "</>", label: "代码块", hint: "```", keys: "code pre daima dm dmk" },
+    { id: "mermaid", icon: "◇", label: "Mermaid 图表", hint: "流程图/时序/甘特", keys: "mermaid mmd flowchart sequence gantt mindmap tubiao tb lct" },
+    { id: "dot", icon: "◈", label: "Graphviz 关系图", hint: "DOT 布局", keys: "dot graphviz digraph guanxitu gxt" },
+    { id: "plantuml", icon: "▤", label: "PlantUML 图表", hint: "时序/活动/WBS", keys: "plantuml puml uml shixutu sxt" },
+    { id: "svgbob", icon: "▦", label: "ASCII 矢量图", hint: "svgbob 框图", keys: "svgbob bob ascii kuangtu kt" },
+    { id: "d2", icon: "◰", label: "D2 架构图", hint: "声明式架构", keys: "d2 architecture jiagoutu jgt" },
+    { id: "dbml", icon: "⛁", label: "DBML 数据模型", hint: "数据库 ER", keys: "dbml er schema shujumoxing sjmx" },
+    { id: "wavedrom", icon: "∿", label: "WaveDrom 波形图", hint: "时序波形", keys: "wavedrom wave timing boxing boxingtu bxt" },
+    { id: "echarts", icon: "📊", label: "ECharts 统计图", hint: "柱/折/饼/雷达", keys: "echarts echart bar line pie tongjitu tjt" },
+    { id: "vega-lite", icon: "📈", label: "Vega-Lite 图表", hint: "分组/散点/面积", keys: "vega vegalite vl chart tubiao tb" },
+    { id: "chart", icon: "◔", label: "通用统计图", hint: "32种 JSON 图表", keys: "chart charts gauge heatmap tongjitu tjt" },
+    { id: "abc", icon: "𝄞", label: "五线谱 (ABC)", hint: "乐谱渲染", keys: "abc music score staff wuxianpu yuepu wxp yp" },
+    { id: "table", icon: "⊞", label: "表格 3×3", hint: "表头 + 2 行", keys: "table grid biaoge bg" },
+    { id: "divider", icon: "—", label: "分割线", hint: "---", keys: "hr divider line fengexian fgx" },
+    { id: "time_entry", icon: "⏱", label: "@time 工时记录", hint: "记录工时", keys: "time @time log work gongshi gs jishi js" },
+    { id: "image", icon: "🖼", label: "插入图片", hint: "上传本地图片", keys: "image img photo tupian tp" }
   ];
 
   var CONVERT_TYPES = [
@@ -2123,7 +2123,8 @@
       return (
         cmd.label.toLowerCase().indexOf(q) !== -1 ||
         cmd.id.toLowerCase().indexOf(q) !== -1 ||
-        cmd.keys.toLowerCase().indexOf(q) !== -1
+        cmd.keys.toLowerCase().indexOf(q) !== -1 ||
+        cmd.hint.toLowerCase().indexOf(q) !== -1
       );
     });
   }
@@ -2969,14 +2970,7 @@
       var before = raw.slice(0, ws.openAt);
       var after = raw.slice(ws.caretAt);
       var openSlice = raw.slice(ws.openAt, ws.caretAt);
-      var trailing = ["】】", "】", "））", "）", "]]", "]"];
-      if (openSlice.indexOf("【") === 0) {
-        trailing = ["】】", "】]", "]】", "】", "]"];
-      } else if (openSlice.indexOf("（") === 0) {
-        trailing = ["））", "）"];
-      } else if (openSlice.indexOf("[【") === 0) {
-        trailing = ["】]", "]】", "]", "】"];
-      }
+      var trailing = ["】】", "】]", "]】", "））", "]]", "】", "）", "]"];
       for (var ti = 0; ti < trailing.length; ti++) {
         if (after.indexOf(trailing[ti]) === 0) {
           after = after.slice(trailing[ti].length);
@@ -3087,7 +3081,8 @@
         q.indexOf("]]") !== -1 ||
         q.indexOf("】】") !== -1 ||
         q.indexOf("））") !== -1 ||
-        q.length > 48
+        q.indexOf("\n") !== -1 ||
+        q.length > 64
       ) {
         hideWikiMenu();
         return;
@@ -3265,6 +3260,11 @@
       if (ed) {
         var block = getBlockFromNode(state, ed);
         if (block && !checkBlockPrefixShortcut(state, block, ed)) {
+          if (checkInlineShortcut(state, ed)) {
+            pushUndo(state, true);
+            scheduleSync(state);
+            return;
+          }
           checkSlashTrigger(state, ed);
         }
       }

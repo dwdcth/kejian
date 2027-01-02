@@ -3,7 +3,10 @@
 use kejian_core::aggregation::{ActivityHeatmap, DualAggregatedEntry, HeatmapMetric};
 use kejian_core::entities::reports;
 
-use crate::html::{Html, badge, card, data_table, esc, fmt_cost_cents, fmt_duration_secs, kpi_card, select_option};
+use crate::html::{
+    Html, badge, card, data_table, esc, fmt_cost_cents, fmt_duration_secs, kpi_card,
+    percent_encode, select_option,
+};
 use crate::views::ShellCtx;
 
 pub const GROUP_KEYS: [(&str, &str); 12] = [
@@ -27,6 +30,7 @@ pub struct ReportsData {
     pub start: String,
     pub end: String,
     pub metric: HeatmapMetric,
+    pub scope_label: &'static str,
     pub heatmap: ActivityHeatmap,
     pub dual: DualAggregatedEntry,
     pub saved: Vec<reports::Model>,
@@ -48,14 +52,15 @@ fn render_heatmap_card(data: &ReportsData) -> String {
         (HeatmapMetric::Tasks, "任务"),
     ] {
         let active_cls = if m == metric { " btn-primary" } else { "" };
-        let href = format!(
+        let raw_href = format!(
             "/web/reports?metric={}&group={}&sub_group={}&start={}&end={}",
             m.as_str(),
-            esc(&data.group),
-            esc(&data.sub_group),
-            esc(&data.start),
-            esc(&data.end),
+            percent_encode(&data.group),
+            percent_encode(&data.sub_group),
+            percent_encode(&data.start),
+            percent_encode(&data.end),
         );
+        let href = esc(&raw_href);
         tabs.push_str(&format!(
             r#"<a href="{href}" class="btn btn-sm{active_cls}">{lbl}</a>"#
         ));
@@ -133,7 +138,7 @@ fn render_heatmap_card(data: &ReportsData) -> String {
     ));
 
     card(
-        "活动热力图（近一年）",
+        &format!("活动热力图（近一年 · {}）", data.scope_label),
         Some("支持综合 / 工时 / 笔记 / 任务分开或合并统计"),
         None,
         &body,

@@ -901,4 +901,69 @@ fn siyuan_style_chinese_wikilink_slash_block_and_inline_shortcuts() {
     let t6 = inl.core().block(b6).unwrap();
     assert_eq!(t6.text.text, "约翰·史密斯 ￥100");
     assert!(t6.text.runs.iter().all(|r| !r.marks.code && r.marks.inline.is_none()));
+
+    // 6. 中文分割线原地替换不残留多余空段落
+    let mut dv2 = RichEditorSession::from_markdown("", "分割线无空段");
+    dv2.insert_text("——— ");
+    assert!(
+        matches!(dv2.doc().blocks[0].kind, BlockKind::Divider),
+        "divider should replace paragraph in place, got: {:?}",
+        dv2.doc().blocks.iter().map(|b| &b.kind).collect::<Vec<_>>()
+    );
+
+    // 7. 混合括号双链补全尾随消费无残留；完整 【【目标】】 自动规范化为 [[目标]]
+    for (prefix, suffix) in [
+        ("【[目标", "]】"),
+        ("[【目标", "】]"),
+        ("【【目标", "]"),
+        ("【【目标", "】]"),
+    ] {
+        let mut wl = RichEditorSession::from_markdown("", "混合双链");
+        wl.insert_text(prefix);
+        wl.insert_text(suffix);
+        let b = wl.current_block_id();
+        let offset = prefix.len();
+        wl.set_caret(Pos::new(b, offset));
+        assert!(wl.apply_wikilink("目标"), "apply_wikilink failed for {prefix}{suffix}");
+        let txt = wl.core().block(b).unwrap().text.text.clone();
+        assert_eq!(txt, "[[目标]]", "leftover chars for {prefix}{suffix}: {txt:?}");
+    }
+    {
+        let mut wl = RichEditorSession::from_markdown("", "自动规范化双链");
+        wl.insert_text("【【目标");
+        wl.insert_text("】】");
+        let b = wl.current_block_id();
+        assert_eq!(wl.core().block(b).unwrap().text.text, "[[目标]]");
+    }
+
+    // 8. 未闭合 $ 公式内不转换 【【x】】；＃×7 不误转；￥1,000 金额保护；【X】 大写待办
+    let mut guard = RichEditorSession::from_markdown("", "守卫测试");
+    guard.insert_text("$a + ");
+    guard.insert_text("【【x】】");
+    let gb0 = guard.current_block_id();
+    assert!(
+        guard.core().block(gb0).unwrap().text.text.contains("【【x】】"),
+        "must not normalize wikilink inside unclosed math"
+    );
+
+    guard.enter();
+    guard.insert_text("＃＃＃＃＃＃＃＃＃＃ ");
+    let gb1 = guard.current_block_id();
+    assert!(matches!(guard.core().block(gb1).unwrap().kind, BlockKind::Text));
+
+    guard.enter();
+    guard.insert_text("＃＃＃＃＃＃＃\u{3000}");
+    let gb1_fw = guard.current_block_id();
+    assert!(matches!(guard.core().block(gb1_fw).unwrap().kind, BlockKind::Text));
+
+    guard.enter();
+    guard.insert_text("￥1,000");
+    let gb2 = guard.current_block_id();
+    assert_eq!(guard.core().block(gb2).unwrap().text.text, "￥1,000");
+    assert!(guard.core().block(gb2).unwrap().text.runs.iter().all(|r| r.marks.inline.is_none()));
+
+    guard.enter();
+    guard.insert_text("【X】 ");
+    let gb3 = guard.current_block_id();
+    assert!(matches!(guard.core().block(gb3).unwrap().kind, BlockKind::Todo { done: true }));
 }

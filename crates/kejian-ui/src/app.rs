@@ -253,6 +253,12 @@ pub struct KejianApp {
     pub report_heatmap_metric: kejian_core::aggregation::HeatmapMetric,
     pub selected_heatmap_date: Option<chrono::NaiveDate>,
     pub hovered_heatmap_date: Option<chrono::NaiveDate>,
+    pub heatmap_rev: u64,
+    pub heatmap_render_cache: Option<(
+        u64,
+        kejian_core::aggregation::HeatmapMetric,
+        std::sync::Arc<crate::views::reports::HeatmapRenderCache>,
+    )>,
 
     // ── 导入导出与提供商草稿 ──
     pub import_kind_key: String,
@@ -536,6 +542,8 @@ impl KejianApp {
             report_heatmap_metric: kejian_core::aggregation::HeatmapMetric::Combined,
             selected_heatmap_date: None,
             hovered_heatmap_date: None,
+            heatmap_rev: 0,
+            heatmap_render_cache: None,
 
             import_kind_key: kejian_import::ImportKind::all()[0].key.to_string(),
             import_dry_run: true,
@@ -618,6 +626,9 @@ impl KejianApp {
             .min_size(MIN_WIN.0, MIN_WIN.1)
             .decorations(true)
             .appearance(appearance)
+            .pause_loading_when_unfocused(true)
+            .popups_outside(true)
+            .spare_surface_idle_timeout(std::time::Duration::from_millis(500))
             .themes(
                 build_theme(false, self.settings.accent_seed, self.settings.compact),
                 build_theme(true, self.settings.accent_seed, self.settings.compact),
@@ -5737,6 +5748,7 @@ impl KejianApp {
                 self.push_toast(ToastTone::Danger, format!("本地数据库连接失败：{error}"));
             }
             AppMsg::SnapshotLoaded(mut snap) => {
+                self.heatmap_rev = self.heatmap_rev.wrapping_add(1);
                 self.db_connect_error = None;
                 let org_switched_or_first = self.loaded_org_id != Some(snap.active_org_id);
                 let org_changed = self
@@ -5760,6 +5772,8 @@ impl KejianApp {
                     self.selected_revision_id = None;
                     self.selected_conflict_id = None;
                     self.selected_report_idx = None;
+                    self.selected_heatmap_date = None;
+                    self.hovered_heatmap_date = None;
                     self.adding_task_in_project = None;
                     self.project_task_draft.clear();
                     self.notes_tag_filter = None;
@@ -6444,7 +6458,7 @@ impl App for KejianApp {
         );
         if self.cached_theme.as_ref().map(|(k, _)| *k) != Some(theme_key) {
             let theme = build_theme(theme_key.0, theme_key.1, theme_key.2);
-            ui.set_theme(theme.clone());
+            ui.set_theme(theme);
             self.cached_theme = Some((theme_key, theme));
         }
         ui.set_toast_position(ToastPosition::BottomRight);
@@ -6859,12 +6873,12 @@ impl App for KejianApp {
                             now_m,
                             now_opt,
                         );
-                        self.open_create_time_record_modal_with_mode(
-                            date,
-                            s,
-                            e,
-                            crate::state::TimeRecordMode::StartNow,
-                        );
+                        let mode = if date == now.date_naive() {
+                            crate::state::TimeRecordMode::StartNow
+                        } else {
+                            crate::state::TimeRecordMode::AlreadyDone
+                        };
+                        self.open_create_time_record_modal_with_mode(date, s, e, mode);
                     } else if ui.shortcut_pressed(Shortcut::new('r')) {
                         self.toggle_primary_timer();
                     } else if ui.shortcut_pressed(Shortcut::new('='))
@@ -8925,6 +8939,34 @@ mod tests {
                 .iter()
                 .any(|&i| app.snap.notes[i].id == target_id),
             "tags sidebar must support pinyin search"
+        );
+    }
+
+    #[test]
+    fn org_switch_clears_heatmap_selection_state() {
+        let mut app = KejianApp::for_demo(crate::state::Tab::Reports, false);
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        app.selected_heatmap_date = Some(d);
+        app.hovered_heatmap_date = Some(d);
+        app.loaded_org_id = Some(uuid::Uuid::new_v4());
+        let mut next = crate::state::WorkspaceSnapshot::demo();
+        next.active_org_id = uuid::Uuid::new_v4();
+        let prev_rev = app.heatmap_rev;
+        app.handle_app_msg(crate::bus::AppMsg::SnapshotLoaded(Box::new(next)));
+        assert!(app.selected_heatmap_date.is_none());
+        assert!(app.hovered_heatmap_date.is_none());
+        assert_eq!(app.heatmap_rev, prev_rev.wrapping_add(1));
+    }
+
+    #[test]
+    fn main_window_options_enables_cpui_050_flags() {
+        let app = KejianApp::for_demo(crate::state::Tab::Timeline, false);
+        let opts = app.main_window_options();
+        assert!(opts.pause_loading_when_unfocused);
+        assert!(opts.popups_outside);
+        assert_eq!(
+            opts.spare_surface_idle_timeout,
+            Some(std::time::Duration::from_millis(500))
         );
     }
 }

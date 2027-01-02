@@ -755,12 +755,12 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>) {
         let date = app.timeline_anchor_date;
         let now_opt = (date == today).then_some(now_min_actual);
         let (s, e) = find_gap_around(&app.snap.timeline_blocks, date, now_min_actual, now_opt);
-        app.open_create_time_record_modal_with_mode(
-            date,
-            s,
-            e,
-            crate::state::TimeRecordMode::StartNow,
-        );
+        let mode = if date == today {
+            crate::state::TimeRecordMode::StartNow
+        } else {
+            crate::state::TimeRecordMode::AlreadyDone
+        };
+        app.open_create_time_record_modal_with_mode(date, s, e, mode);
     }
     if let Some(new_name) = tl_create_proj_req {
         let _ = app.create_project_inline(&new_name);
@@ -1224,12 +1224,12 @@ pub fn render_workbench_pane(app: &mut KejianApp, ui: &mut Ui<'_>, layout: Adapt
         let date = app.timeline_anchor_date;
         let now_opt = (date == today).then_some(now_min_actual);
         let (s, e) = find_gap_around(&app.snap.timeline_blocks, date, now_min_actual, now_opt);
-        app.open_create_time_record_modal_with_mode(
-            date,
-            s,
-            e,
-            crate::state::TimeRecordMode::StartNow,
-        );
+        let mode = if date == today {
+            crate::state::TimeRecordMode::StartNow
+        } else {
+            crate::state::TimeRecordMode::AlreadyDone
+        };
+        app.open_create_time_record_modal_with_mode(date, s, e, mode);
     }
     if let Some((entry_id, tid_opt)) = ac_complete_timer {
         app.stop_timer(entry_id);

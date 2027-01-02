@@ -431,3 +431,197 @@ fn activity_heatmap_splits_metrics_and_computes_streaks() {
     assert_eq!(hm.total_notes, 1);
     assert_eq!(hm.total_time_minutes, 120);
 }
+
+#[tokio::test]
+async fn rollover_overnight_timers_is_concurrency_safe_and_deterministic() {
+    use chrono::NaiveDate;
+    let db = test_db().await;
+    let s = seed(&db, "rollover-race@example.test").await;
+    let b = KejianBackend::new(db, "dev-test");
+    let tz = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let day1_start = Utc.with_ymd_and_hms(2026, 12, 25, 14, 0, 0).unwrap(); // 本地 22:00
+    let day2_now = Utc.with_ymd_and_hms(2026, 12, 26, 1, 30, 0).unwrap(); // 本地 09:30
+    let task = b
+        .create_task(s.org_id, "并发过夜", None, None, None, kejian_core::TaskStatus::Todo, 0, None, None)
+        .await
+        .unwrap();
+    let orig = b
+        .start_timer(
+            s.org_id,
+            s.user_id,
+            s.member_id,
+            None,
+            Some(task.id),
+            "过夜并发任务",
+            day1_start,
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    // 模拟双标签页 / 并发请求同时触发结转
+    let (r1, r2) = tokio::join!(
+        b.rollover_overnight_timers(s.org_id, s.member_id, tz, day2_now),
+        b.rollover_overnight_timers(s.org_id, s.member_id, tz, day2_now),
+    );
+    let (o1, o2) = (r1.unwrap(), r2.unwrap());
+    assert_eq!(
+        o1.rolled_over_titles.len() + o2.rolled_over_titles.len(),
+        1,
+        "only one concurrent rollover should insert continuation"
+    );
+
+    let running = b
+        .repos()
+        .running_entries_of_member(s.org_id, s.member_id)
+        .await
+        .unwrap();
+    assert_eq!(running.len(), 1, "must not duplicate running continuation");
+    let cutoff_utc = NaiveDate::from_ymd_opt(2026, 12, 26)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        - tz;
+    let expected_id = KejianBackend::rollover_continuation_id(s.org_id, s.member_id, orig.id, cutoff_utc);
+    assert_eq!(running[0].id, expected_id);
+    assert_eq!(running[0].start, cutoff_utc);
+    assert_eq!(orig.sync_version, 1);
+
+    let closed = b
+        .repos()
+        .time_entry_find_in_org(orig.id, s.org_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed.end_, Some(cutoff_utc));
+    assert_eq!(closed.sync_version, 2);
+}
+
+#[tokio::test]
+async fn rollover_caps_multiday_stale_timer_and_recalcs_spent_time() {
+    use chrono::NaiveDate;
+    let db = test_db().await;
+    let s = seed(&db, "rollover-stale@example.test").await;
+    let b = KejianBackend::new(db, "dev-test");
+    let tz = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let day1_start = Utc.with_ymd_and_hms(2026, 12, 20, 14, 0, 0).unwrap(); // 本地 22:00
+    let now = Utc.with_ymd_and_hms(2026, 12, 26, 2, 0, 0).unwrap();
+    let task = b
+        .create_task(s.org_id, "遗忘任务", None, None, None, kejian_core::TaskStatus::Todo, 0, None, None)
+        .await
+        .unwrap();
+    let orig = b
+        .start_timer(
+            s.org_id,
+            s.user_id,
+            s.member_id,
+            None,
+            Some(task.id),
+            "遗忘计时",
+            day1_start,
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let out = b
+        .rollover_overnight_timers(s.org_id, s.member_id, tz, now)
+        .await
+        .unwrap();
+    assert!(out.rolled_over_titles.is_empty());
+    assert_eq!(out.capped_stale_titles, vec!["遗忘计时".to_string()]);
+    assert!(
+        b.repos()
+            .running_entries_of_member(s.org_id, s.member_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let closed = b
+        .repos()
+        .time_entry_find_in_org(orig.id, s.org_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected_end = NaiveDate::from_ymd_opt(2026, 12, 21)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        - tz;
+    assert_eq!(closed.end_, Some(expected_end));
+    let refreshed_task = b
+        .repos()
+        .task_find_in_org(task.id, s.org_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed_task.spent_time, 2 * 3600);
+}
+
+#[test]
+fn heatmap_entry_interval_caps_stale_running_and_levels_p95_small() {
+    use chrono::NaiveDate;
+    use kejian_core::aggregation::{build_activity_heatmap, heatmap_entry_interval, HeatmapMetric};
+
+    let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let start = NaiveDate::from_ymd_opt(2026, 12, 20)
+        .unwrap()
+        .and_hms_opt(22, 0, 0)
+        .unwrap()
+        - offset;
+    let now = NaiveDate::from_ymd_opt(2026, 12, 26)
+        .unwrap()
+        .and_hms_opt(10, 0, 0)
+        .unwrap()
+        - offset;
+    let (s, e) = heatmap_entry_interval(start, None, now, offset);
+    assert_eq!(s, start);
+    assert_eq!(
+        e,
+        NaiveDate::from_ymd_opt(2026, 12, 21)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            - offset
+    );
+
+    // p95 <= 4 分支：各天完成任务数 0/1/2/3/4 → 线性映射到等级 0/1/2/3/4
+    let today = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+    let mut done_dates = Vec::new();
+    for (ago, count) in [(0, 4), (1, 3), (2, 2), (3, 1)] {
+        for _ in 0..count {
+            done_dates.push(today - Duration::days(ago));
+        }
+    }
+    let hm = build_activity_heatmap(today, 2, &[], &[], &done_dates, offset);
+    let levels = hm.levels_for(HeatmapMetric::Tasks);
+    let level_of = |d: NaiveDate| {
+        let idx = hm.days.iter().position(|x| x.date == d).unwrap();
+        levels[idx]
+    };
+    assert_eq!(level_of(today), 4);
+    assert_eq!(level_of(today - Duration::days(1)), 3);
+    assert_eq!(level_of(today - Duration::days(2)), 2);
+    assert_eq!(level_of(today - Duration::days(3)), 1);
+    assert_eq!(level_of(today - Duration::days(4)), 0);
+}
+
+#[test]
+fn split_interval_handles_midnight_dst_gap() {
+    use chrono::NaiveDate;
+    use kejian_core::aggregation::split_interval_by_local_day;
+    let tz: chrono_tz::Tz = "America/Havana".parse().unwrap();
+    // 2026-03-08 00:00 在 America/Havana 春季 DST 跳变到 01:00
+    let start_utc = NaiveDate::from_ymd_opt(2026, 3, 7)
+        .unwrap()
+        .and_hms_opt(23, 0, 0)
+        .unwrap()
+        + Duration::hours(5); // 2026-03-07 23:00 CST (UTC-5) = 2026-03-08 04:00 UTC
+    let end_utc = start_utc + Duration::hours(3); // 跨过午夜跳变进入 2026-03-08 03:00 CDT
+    let slices = split_interval_by_local_day(start_utc, end_utc, &tz);
+    assert_eq!(slices.len(), 2, "expected exact 2 local-day slices: {slices:?}");
+    assert_eq!(slices[0].0, NaiveDate::from_ymd_opt(2026, 3, 7).unwrap());
+    assert_eq!((slices[0].2 - slices[0].1).num_hours(), 1);
+    assert_eq!(slices[1].0, NaiveDate::from_ymd_opt(2026, 3, 8).unwrap());
+    assert_eq!((slices[1].2 - slices[1].1).num_hours(), 2);
+}

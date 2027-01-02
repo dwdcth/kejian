@@ -26,6 +26,7 @@ pub struct TimelineData {
     pub color_prefs: TimelineColorPrefs,
     pub today_cumulative_secs: i64,
     pub today_wall_secs: i64,
+    pub flash_error: Option<String>,
 }
 
 fn clamp_day_minutes(
@@ -248,8 +249,19 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
         String::new()
     };
 
+    let flash_html = data
+        .flash_error
+        .as_deref()
+        .map(|msg| {
+            format!(
+                "<div class=\"alert alert-danger\" style=\"margin-bottom:8px\">{}</div>",
+                esc(msg)
+            )
+        })
+        .unwrap_or_default();
+
     let board = Html(format!(
-        r#"<div class="pill-strip" style="margin-bottom:8px">
+        r#"{flash_html}<div class="pill-strip" style="margin-bottom:8px">
   <span class="badge badge-accent">实际工时（实心）</span>
   <span class="badge badge-info">计划块（半透明·可拖拽）</span>
   <span class="badge">固定日程（灰底）</span>
@@ -257,12 +269,13 @@ pub fn render(ctx: &ShellCtx, data: &TimelineData) -> (Html, Html) {
   <span class="spacer"></span>
   <form method="post" action="/web/timers/start" class="inline-form">
     <input type="text" name="description" placeholder="开始新计时器或补录…" style="width:180px">
+    <input type="hidden" name="auto_timer_present" value="1">
     <label class="muted" style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;white-space:nowrap">
-      <input type="checkbox" name="auto_timer" value="1" checked> 自动计时
+      <input type="checkbox" name="auto_timer" value="1" checked onchange="var f=this.form;if(f){{var d=this.checked;f.start_time.disabled=d;f.end_time.disabled=d;}}"> 自动计时
     </label>
     <input type="hidden" name="date" value="{day_str}">
-    <input type="time" name="start_time" title="非自动计时时的开始时间" style="width:82px">
-    <input type="time" name="end_time" title="非自动计时时的结束时间" style="width:82px">
+    <input type="time" name="start_time" title="非自动计时时的开始时间" style="width:82px" disabled>
+    <input type="time" name="end_time" title="非自动计时时的结束时间" style="width:82px" disabled>
     <button type="submit" class="btn btn-primary btn-sm">▶ 添加</button>
   </form>
 </div>
@@ -630,6 +643,7 @@ mod tests {
                 color_prefs,
                 today_cumulative_secs: 3600,
                 today_wall_secs: 3600,
+                flash_error: None,
             },
         );
         let html = main_html.0;

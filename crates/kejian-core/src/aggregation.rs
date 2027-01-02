@@ -111,6 +111,13 @@ pub fn split_interval_by_local_day(
         let next_midnight_utc = tz
             .from_local_datetime(&next_midnight_local)
             .earliest()
+            .or_else(|| {
+                // 夏季午夜跳变型时区（如 America/Havana 春季 00:00 不存在）向后探测有效时刻
+                (1..=3).find_map(|h| {
+                    tz.from_local_datetime(&(next_midnight_local + Duration::hours(h)))
+                        .earliest()
+                })
+            })
             .map(|dt| dt.naive_utc())
             .filter(|&dt| dt > cur)
             .unwrap_or_else(|| cur + Duration::days(1));
@@ -122,6 +129,16 @@ pub fn split_interval_by_local_day(
             break;
         }
         cur = slice_end;
+    }
+    if cur < end_utc {
+        tracing::warn!(
+            start_utc = %start_utc,
+            end_utc = %end_utc,
+            stopped_at = %cur,
+            max_days = MAX_DAYS,
+            tz = %tz,
+            "split_interval_by_local_day truncated interval at MAX_DAYS"
+        );
     }
     out
 }
@@ -152,6 +169,15 @@ pub fn split_interval_by_fixed_offset(
             break;
         }
         cur = slice_end;
+    }
+    if cur < end_utc {
+        tracing::warn!(
+            start_utc = %start_utc,
+            end_utc = %end_utc,
+            stopped_at = %cur,
+            max_days = MAX_DAYS,
+            "split_interval_by_fixed_offset truncated interval at MAX_DAYS"
+        );
     }
     out
 }
@@ -892,6 +918,31 @@ impl ActivityHeatmap {
             return None;
         }
         self.days.get(idx as usize).filter(|d| d.date == date)
+    }
+}
+
+/// 活动热力图专用条目区间换算：
+/// 对 `end_` 为空且本地开始日期早于今日（遗忘未关闭的跨日运行中条目）按其开始当日 24:00 截断，
+/// 避免管理员视图中被他人陈旧未关的计时器拉高中间所有空白天。
+pub fn heatmap_entry_interval(
+    start: NaiveDateTime,
+    end_: Option<NaiveDateTime>,
+    now_utc: NaiveDateTime,
+    tz_offset: chrono::FixedOffset,
+) -> (NaiveDateTime, NaiveDateTime) {
+    if let Some(e) = end_ {
+        return (start, e.max(start));
+    }
+    let start_local_date = (start + tz_offset).date();
+    let today_local = (now_utc + tz_offset).date();
+    if start_local_date < today_local {
+        let cutoff = (start_local_date + Duration::days(1))
+            .and_hms_opt(0, 0, 0)
+            .expect("00:00:00 valid")
+            - tz_offset;
+        (start, cutoff.max(start))
+    } else {
+        (start, now_utc.max(start))
     }
 }
 

@@ -4089,27 +4089,32 @@ async fn reload_and_send_scoped(
 ) -> KejianResult<()> {
     let (backend, org_id, user_id, member_id) = require_ctx(st)?;
     let local_offset = *chrono::Local::now().offset();
-    if let Ok(rollover) = backend
+    match backend
         .rollover_overnight_timers(org_id, member_id, local_offset, Utc::now())
         .await
     {
-        if !rollover.rolled_over_titles.is_empty() {
-            bus.toast(
-                ToastTone::Info,
-                format!(
-                    "跨夜计时「{}」已在 00:00 自动切分并延续至今日",
-                    rollover.rolled_over_titles.join("、")
-                ),
-            );
+        Ok(rollover) => {
+            if !rollover.rolled_over_titles.is_empty() {
+                bus.toast(
+                    ToastTone::Info,
+                    format!(
+                        "跨夜计时「{}」已在 00:00 自动切分并延续至今日",
+                        rollover.rolled_over_titles.join("、")
+                    ),
+                );
+            }
+            if !rollover.capped_stale_titles.is_empty() {
+                bus.toast(
+                    ToastTone::Warning,
+                    format!(
+                        "已自动截断多日前未结束的计时「{}」",
+                        rollover.capped_stale_titles.join("、")
+                    ),
+                );
+            }
         }
-        if !rollover.capped_stale_titles.is_empty() {
-            bus.toast(
-                ToastTone::Warning,
-                format!(
-                    "已自动截断多日前未结束的计时「{}」",
-                    rollover.capped_stale_titles.join("、")
-                ),
-            );
+        Err(e) => {
+            tracing::warn!(error = %e, org_id = %org_id, member_id = %member_id, "rollover_overnight_timers failed in worker reload");
         }
     }
     let db = backend.db();
@@ -5118,12 +5123,17 @@ async fn reload_and_send_scoped(
     let (gamification_vm, habit_vms, reward_vms) =
         Box::pin(load_gamification_vms(backend, org_id, user_id)).await?;
 
-    // 构建近 53 周 GitHub 风格活动热力图（仅查询 ID 与时间戳，绝不读取笔记正文）
-    let heatmap_start_date = today_local - chrono::Duration::days(53 * 7);
-    let heatmap_start_utc = heatmap_start_date.and_hms_opt(0, 0, 0).expect("00:00 valid") - local_offset;
+    // 构建近 53 周 GitHub 风格活动热力图（额外多拉 7 天缓冲覆盖周一回退对齐；绝不读取笔记正文）
+    let heatmap_start_date = today_local - chrono::Duration::days(53 * 7 + 7);
+    let heatmap_start_utc =
+        heatmap_start_date.and_hms_opt(0, 0, 0).expect("00:00 valid") - local_offset;
     let time_ivs_for_hm: Vec<(NaiveDateTime, NaiveDateTime)> = db_entries
         .iter()
-        .map(|e| e.interval_at(now_naive))
+        .map(|e| {
+            kejian_core::aggregation::heatmap_entry_interval(
+                e.start, e.end_, now_naive, local_offset,
+            )
+        })
         .collect();
     let note_ts_rows: Vec<(Id, Option<NaiveDateTime>, Option<NaiveDateTime>)> = {
         use sea_orm::QuerySelect;
@@ -5135,6 +5145,11 @@ async fn reload_and_send_scoped(
             .filter(notes::Column::OrganizationId.eq(org_id))
             .filter(notes::Column::DeletedAt.is_null())
             .filter(notes::Column::Format.ne("folder"))
+            .filter(
+                sea_orm::Condition::any()
+                    .add(notes::Column::CreatedAt.gte(heatmap_start_utc))
+                    .add(notes::Column::UpdatedAt.gte(heatmap_start_utc)),
+            )
             .into_tuple()
             .all(db)
             .await
@@ -5175,7 +5190,7 @@ async fn reload_and_send_scoped(
         .filter_map(|t| {
             t.done_at
                 .map(|d| (d + local_offset).date())
-                .or_else(|| t.updated_at.map(|d| (d + local_offset).date()))
+                .or_else(|| t.created_at.map(|d| (d + local_offset).date()))
         })
         .collect();
     let activity_heatmap = kejian_core::aggregation::build_activity_heatmap(

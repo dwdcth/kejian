@@ -206,11 +206,26 @@ impl KejianBackend {
         Ok(updated)
     }
 
-    /// 幂等结转跨本地 00:00 的运行中计时器：
+    /// 确定性跨夜延续计时器 ID（UUID v5）：
+    /// 多设备在各自本地库于零点独立结转同一条跨夜记录时产生相同 ID，便于同步合并去重。
+    pub fn rollover_continuation_id(
+        organization_id: Uuid,
+        member_id: Uuid,
+        origin_entry_id: Uuid,
+        cutoff_utc: NaiveDateTime,
+    ) -> Uuid {
+        let name = format!(
+            "kejian:rollover:{organization_id}:{member_id}:{origin_entry_id}:{}",
+            cutoff_utc.and_utc().timestamp()
+        );
+        Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes())
+    }
+
+    /// 幂等且并发安全地结转跨本地 00:00 的运行中计时器：
     /// - 对昨日开始的运行中记录：将其 `end_` 结账至昨日 24:00（即今日 00:00 UTC），
-    ///   并在同一事务中创建今日 00:00 起无缝延续的新运行中记录；
+    ///   并在同一事务中创建今日 00:00 起无缝延续的新运行中记录（使用确定性 UUID v5）；
     /// - 对更早（多日前）遗忘未关的运行中记录：仅截断至其开始当日 24:00，不伪造中间空天。
-    /// 天然兼容严格互斥与并行模式；重复调用幂等安全。
+    /// 使用乐观 `sync_version` + `end IS NULL` 条件更新避免并发竞态双插延续记录。
     pub async fn rollover_overnight_timers(
         &self,
         organization_id: Uuid,
@@ -239,6 +254,8 @@ impl KejianBackend {
 
         let txn = self.db.begin().await?;
         for entry in overdue {
+            let old_id = entry.id;
+            let old_ver = entry.sync_version;
             let start_local_date = (entry.start + tz).date();
             let next_day = start_local_date + chrono::Duration::days(1);
             let cutoff_utc = next_day
@@ -262,48 +279,71 @@ impl KejianBackend {
             let tags_json = entry.tags.clone();
             let desc = entry.description.clone();
             let color = entry.color.clone();
-            let next_ver = entry.sync_version + 1;
+            let next_ver = old_ver + 1;
 
-            let mut old_am: time_entries::ActiveModel = entry.into();
-            old_am = old_am.reset_all();
-            old_am.end_ = Set(Some(cutoff_utc));
-            old_am.updated_at = Set(Some(now_naive));
-            old_am.sync_seq = Set(0);
-            old_am.sync_version = Set(next_ver);
-            old_am.last_modified_by = Set(Some(user_id));
-            old_am.last_device_id = Set(Some(self.device_id.clone()));
-            old_am.update(&txn).await?;
+            // 原子条件更新：仅当记录仍处于未删除运行中且 sync_version 未被抢改时结账，防并发重复结转。
+            let patch = time_entries::ActiveModel {
+                end_: Set(Some(cutoff_utc)),
+                updated_at: Set(Some(now_naive)),
+                sync_seq: Set(0),
+                sync_version: Set(next_ver),
+                last_modified_by: Set(Some(user_id)),
+                last_device_id: Set(Some(self.device_id.clone())),
+                ..Default::default()
+            };
+            let upd = time_entries::Entity::update_many()
+                .set(patch)
+                .filter(
+                    sea_orm::Condition::all()
+                        .add(time_entries::Column::Id.eq(old_id))
+                        .add(time_entries::Column::OrganizationId.eq(org_id))
+                        .add(time_entries::Column::End.is_null())
+                        .add(time_entries::Column::DeletedAt.is_null())
+                        .add(time_entries::Column::SyncVersion.eq(old_ver)),
+                )
+                .exec(&txn)
+                .await?;
+            if upd.rows_affected == 0 {
+                continue;
+            }
             recalc_spent_time_on(&txn, proj_id, task_id).await?;
 
             if next_day == today_local {
-                let new_am = time_entries::ActiveModel {
-                    id: Set(Uuid::new_v4()),
-                    description: Set(desc),
-                    start: Set(cutoff_utc),
-                    end_: Set(None),
-                    billable_rate: Set(billable_rate),
-                    billable: Set(billable),
-                    type_: Set(type_),
-                    tags: Set(tags_json),
-                    user_id: Set(user_id),
-                    member_id: Set(mem_id),
-                    is_imported: Set(false),
-                    still_active_email_sent_at: Set(None),
-                    created_at: Set(Some(now_naive)),
-                    updated_at: Set(Some(now_naive)),
-                    organization_id: Set(org_id),
-                    project_id: Set(proj_id),
-                    client_id: Set(client_id),
-                    task_id: Set(task_id),
-                    color: Set(color),
-                    sync_seq: Set(0),
-                    sync_version: Set(1),
-                    deleted_at: Set(None),
-                    last_modified_by: Set(Some(user_id)),
-                    last_device_id: Set(Some(self.device_id.clone())),
-                };
-                new_am.insert(&txn).await?;
-                outcome.rolled_over_titles.push(title);
+                let cont_id = Self::rollover_continuation_id(org_id, mem_id, old_id, cutoff_utc);
+                let exists = time_entries::Entity::find_by_id(cont_id)
+                    .one(&txn)
+                    .await?
+                    .is_some();
+                if !exists {
+                    let new_am = time_entries::ActiveModel {
+                        id: Set(cont_id),
+                        description: Set(desc),
+                        start: Set(cutoff_utc),
+                        end_: Set(None),
+                        billable_rate: Set(billable_rate),
+                        billable: Set(billable),
+                        type_: Set(type_),
+                        tags: Set(tags_json),
+                        user_id: Set(user_id),
+                        member_id: Set(mem_id),
+                        is_imported: Set(false),
+                        still_active_email_sent_at: Set(None),
+                        created_at: Set(Some(now_naive)),
+                        updated_at: Set(Some(now_naive)),
+                        organization_id: Set(org_id),
+                        project_id: Set(proj_id),
+                        client_id: Set(client_id),
+                        task_id: Set(task_id),
+                        color: Set(color),
+                        sync_seq: Set(0),
+                        sync_version: Set(1),
+                        deleted_at: Set(None),
+                        last_modified_by: Set(Some(user_id)),
+                        last_device_id: Set(Some(self.device_id.clone())),
+                    };
+                    new_am.insert(&txn).await?;
+                    outcome.rolled_over_titles.push(title);
+                }
             } else {
                 outcome.capped_stale_titles.push(title);
             }

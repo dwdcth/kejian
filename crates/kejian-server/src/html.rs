@@ -25,6 +25,20 @@ pub fn esc(s: &str) -> String {
     out
 }
 
+/// RFC 3986 查询参数值百分号编码（保留 `A-Z a-z 0-9 - _ . ~`）。
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// 剥除危险控制字符后做 URL 属性校验（仅放行站内相对路径、`#` 锚点及 `http`/`https`）。
 pub fn safe_href(raw: &str) -> String {
     let trimmed = raw.trim();

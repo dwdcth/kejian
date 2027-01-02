@@ -982,7 +982,10 @@ impl RichEditorSession {
             .chars()
             .any(|c| matches!(c, '*' | '_' | '~' | '＊' | '～'));
         if had_md_trigger || in_unclosed_math {
-            let converted = if had_cjk_inline && self.try_normalize_chinese_wikilink_at_caret() {
+            let converted = if had_cjk_inline
+                && !in_unclosed_math
+                && self.try_normalize_chinese_wikilink_at_caret()
+            {
                 true
             } else if in_unclosed_math && has_emph_delim && !s.contains('`') {
                 // 在未闭合 `$...$` 内输入 `*`/`_`/`~` 时跳过行内格式快捷转换，防止破坏公式
@@ -1036,17 +1039,20 @@ impl RichEditorSession {
             None => return false,
         };
 
-        // 分割线：——— / －－－ / ＊＊＊
+        // 分割线：——— / －－－ / ＊＊＊（原地替换，避免上方残留空段落）
         if !in_callout && matches!(body, "———" | "－－－" | "＊＊＊") {
             let tail = self.core.text_of(p.block).unwrap().slice(end..t.len());
-            self.core.replace_in_block(p.block, 0..t.len(), "");
-            self.turn_current_into(RichBlockKind::Divider);
-            if !tail.is_empty() {
-                let next_id = self.current_block_id();
-                if let Some(nt) = self.core.text_mut(next_id) {
-                    *nt = tail;
-                }
+            self.core.turn_into(&[p.block], BlockKind::Divider);
+            if let Some(b) = self.core.block_mut(p.block) {
+                b.text = RichText::default();
             }
+            let next_id = self.core.ensure_paragraph_after(p.block);
+            if !tail.is_empty()
+                && let Some(nt) = self.core.text_mut(next_id)
+            {
+                *nt = tail;
+            }
+            self.core.sel = Selection::caret(Pos::new(next_id, 0));
             return true;
         }
 
@@ -1114,6 +1120,9 @@ impl RichEditorSession {
 
     /// 完整输入 `【【目标】】` 或 `（（目标））` 时原地转为规范双链 `[[目标]]`。
     fn try_normalize_chinese_wikilink_at_caret(&mut self) -> bool {
+        if !self.core.typing.md_shortcuts {
+            return false;
+        }
         let p = self.core.sel.head;
         if !self.core.sel.is_collapsed() || p.block == TITLE || self.core.is_code(p.block) {
             return false;
@@ -1455,8 +1464,12 @@ impl RichEditorSession {
             return true;
         }
         if matches!(text, "———" | "－－－" | "＊＊＊") {
-            self.core.replace_in_block(p.block, 0..end, "");
-            self.turn_current_into(RichBlockKind::Divider);
+            self.core.turn_into(&[p.block], BlockKind::Divider);
+            if let Some(b) = self.core.block_mut(p.block) {
+                b.text = RichText::default();
+            }
+            let next_id = self.core.ensure_paragraph_after(p.block);
+            self.core.sel = Selection::caret(Pos::new(next_id, 0));
             return true;
         }
         if let Some(lang) = text
@@ -3070,20 +3083,13 @@ impl RichEditorSession {
         };
         let mut end = self.core.sel.head.offset.min(self.core.len_of(bid));
         if let Some(t) = self.core.text_of(bid) {
-            let open_slice = &t.text[open_at..end];
+            const WIKILINK_TRAILING_CLOSERS: &[&str] =
+                &["】】", "】]", "]】", "））", "]]", "】", "）", "]"];
             let tail = &t.text[end..];
-            let trailing_consume: &[&str] = if open_slice.starts_with("【【") {
-                &["】】", "】"]
-            } else if open_slice.starts_with("（（") {
-                &["））", "）"]
-            } else if open_slice.starts_with("【[") {
-                &["]】", "】]", "】", "]"]
-            } else if open_slice.starts_with("[【") {
-                &["】]", "]】", "]", "】"]
-            } else {
-                &["]]", "]"]
-            };
-            if let Some(matched) = trailing_consume.iter().find(|&&c| tail.starts_with(c)) {
+            if let Some(matched) = WIKILINK_TRAILING_CLOSERS
+                .iter()
+                .find(|&&c| tail.starts_with(c))
+            {
                 end += matched.len();
             }
         }

@@ -1,8 +1,10 @@
 //! 视图 5：报表（KPI 卡片 + GitHub 风格活动热力图 + 双口径累计/墙钟对比图 + 虚拟化 `ui.table` 延迟动作收集）。
 
+use std::sync::Arc;
+
 use chrono::Datelike;
 use cpui::{Align, Color, CursorIcon, Font, IconName, Rect, Sizing, Style, TableColumn, Tone, Ui};
-use kejian_core::aggregation::{ActivityHeatmap, HeatmapMetric};
+use kejian_core::aggregation::{ActivityHeatmap, HeatmapMetric, HeatmapSummary};
 
 use crate::app::KejianApp;
 use crate::state::{format_report_markdown, weekday_zh, Tab, REPORT_GROUP_KEYS};
@@ -79,25 +81,36 @@ fn heatmap_palette(metric: HeatmapMetric, dark: bool) -> [Color; 5] {
     }
 }
 
-/// 共享几何参数：渲染与鼠标命中测试使用同一套计算公式，杜绝坐标漂移。
-struct HeatmapGeom {
-    left: f32,
-    top: f32,
-    cols: usize,
-    cell: f32,
-    step: f32,
-    total_h: f32,
+/// 缓存后的热力图渲染包：仅在快照或统计口径变化时重建，避免每帧深克隆与 P95 重算。
+pub struct HeatmapRenderCache {
+    pub heatmap: ActivityHeatmap,
+    pub levels: Vec<u8>,
+    pub summary: HeatmapSummary,
 }
 
-fn heatmap_geometry(w: f32, weeks: usize) -> HeatmapGeom {
+/// 共享几何参数：渲染与鼠标命中测试使用同一套计算公式，杜绝坐标漂移。
+pub(crate) struct HeatmapGeom {
+    pub(crate) left: f32,
+    pub(crate) top: f32,
+    pub(crate) cols: usize,
+    pub(crate) cell: f32,
+    pub(crate) step: f32,
+    pub(crate) total_h: f32,
+}
+
+pub(crate) fn heatmap_geometry(w: f32, max_h: Option<f32>, weeks: usize) -> HeatmapGeom {
     let cols = weeks.max(1);
     let left = 26.0;
     let top = 20.0;
     let right = 8.0;
-    let gap = if w < 520.0 { 2.0 } else { 2.5 };
     let avail = (w - left - right).max(120.0);
+    let gap = if avail < 460.0 { 1.0 } else { 2.0 };
     let raw_cell = (avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
-    let cell = raw_cell.clamp(6.0, 14.0);
+    let mut cell = raw_cell.clamp(3.0, 14.0);
+    if let Some(mh) = max_h {
+        let h_cell = (mh - top - 6.0 - 6.0 * gap) / 7.0;
+        cell = cell.min(h_cell.max(3.0));
+    }
     let step = cell + gap;
     let total_h = top + 7.0 * cell + 6.0 * gap + 6.0;
     HeatmapGeom {
@@ -110,8 +123,14 @@ fn heatmap_geometry(w: f32, weeks: usize) -> HeatmapGeom {
     }
 }
 
-fn heatmap_hit_date(hm: &ActivityHeatmap, w: f32, px: f32, py: f32) -> Option<chrono::NaiveDate> {
-    let g = heatmap_geometry(w, hm.weeks());
+pub(crate) fn heatmap_hit_date(
+    hm: &ActivityHeatmap,
+    w: f32,
+    max_h: Option<f32>,
+    px: f32,
+    py: f32,
+) -> Option<chrono::NaiveDate> {
+    let g = heatmap_geometry(w, max_h, hm.weeks());
     if px < g.left || py < g.top {
         return None;
     }
@@ -223,16 +242,30 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
             });
         }
 
-        // GitHub 风格活动热力图（支持综合 / 工时 / 笔记 / 任务分开或合并统计）
-        let hm_snap = app.snap.activity_heatmap.clone();
+        // GitHub 风格活动热力图（支持综合 / 工时 / 笔记 / 任务分开或合并统计；Arc 缓存防每帧克隆与重算）
         let hm_metric = app.report_heatmap_metric;
         let hm_dark = app.settings.dark_mode;
-        let hm_summary = hm_snap.summary_for(hm_metric);
-        let hm_levels = hm_snap.levels_for(hm_metric);
+        let hm_rev = app.heatmap_rev;
+        let hm_cache = match &app.heatmap_render_cache {
+            Some((r, m, arc)) if *r == hm_rev && *m == hm_metric => Arc::clone(arc),
+            _ => {
+                let hm = app.snap.activity_heatmap.clone();
+                let levels = hm.levels_for(hm_metric);
+                let summary = hm.summary_for(hm_metric);
+                let arc = Arc::new(HeatmapRenderCache {
+                    heatmap: hm,
+                    levels,
+                    summary,
+                });
+                app.heatmap_render_cache = Some((hm_rev, hm_metric, Arc::clone(&arc)));
+                arc
+            }
+        };
+        let hm_summary = hm_cache.summary;
         let hm_palette = heatmap_palette(hm_metric, hm_dark);
         let hm_selected = app.selected_heatmap_date;
         let hm_hovered = app.hovered_heatmap_date;
-        let hm_weeks = hm_snap.weeks();
+        let hm_weeks = hm_cache.heatmap.weeks();
 
         ui.container(card_style(&t).p(14).gap(8)).children(|ui| {
             ui.flow()
@@ -242,7 +275,9 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
                 .gap(8)
                 .children(|ui| {
                     ui.row().gap(8).items_center().children(|ui| {
-                        ui.text("活动热力图（近一年）").text_size(14).font_semibold();
+                        ui.text("活动热力图（近一年 · 全工作区）")
+                            .text_size(14)
+                            .font_semibold();
                         ui.badge(format!(
                             "活跃 {} 天 · 连续 {} 天 · 最长 {} 天",
                             hm_summary.active_days,
@@ -262,7 +297,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
                 });
             divider_h(ui, border);
 
-            if hm_snap.days.is_empty() {
+            if hm_cache.heatmap.days.is_empty() {
                 empty_state(
                     ui,
                     IconName::Calendar,
@@ -271,9 +306,8 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
                 );
             } else {
                 let est_w = (ui.window_size().0 - 300.0).clamp(320.0, 1100.0);
-                let g_est = heatmap_geometry(est_w, hm_weeks);
-                let hm_for_paint = hm_snap.clone();
-                let hm_levels_paint = hm_levels.clone();
+                let g_est = heatmap_geometry(est_w, None, hm_weeks);
+                let cache_for_paint = Arc::clone(&hm_cache);
                 let canvas_resp = ui
                     .canvas(Sizing::FILL, Sizing::Fixed(g_est.total_h))
                     .track_pointer()
@@ -284,7 +318,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
                         }
                         let pt = *p.theme();
                         p.rect(Rect::new(0.0, 0.0, w, h), pt.surface);
-                        let g = heatmap_geometry(w, hm_for_paint.weeks());
+                        let g = heatmap_geometry(w, Some(h), cache_for_paint.heatmap.weeks());
                         let lbl_font = Font::ui(10.0);
 
                         // 星期标签（一 / 三 / 五）
@@ -297,7 +331,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
                         let mut last_month_x = -100.0f32;
                         let mut last_month = 0u32;
                         for col in 0..g.cols {
-                            let Some(day) = hm_for_paint.days.get(col * 7) else {
+                            let Some(day) = cache_for_paint.heatmap.days.get(col * 7) else {
                                 break;
                             };
                             let m = day.date.month();
@@ -312,12 +346,12 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
                         }
 
                         // 53×7 网格方格
-                        for (idx, day) in hm_for_paint.days.iter().enumerate() {
+                        for (idx, day) in cache_for_paint.heatmap.days.iter().enumerate() {
                             let col = idx / 7;
                             let row = idx % 7;
                             let x = g.left + col as f32 * g.step;
                             let y = g.top + row as f32 * g.step;
-                            let lvl = hm_levels_paint.get(idx).copied().unwrap_or(0) as usize;
+                            let lvl = cache_for_paint.levels.get(idx).copied().unwrap_or(0) as usize;
                             let fill = hm_palette[lvl.min(4)];
                             let cell_rect = Rect::new(x, y, g.cell, g.cell);
                             if hm_selected == Some(day.date) || hm_hovered == Some(day.date) {
@@ -335,7 +369,13 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
                 if canvas_resp.hovered()
                     && let Some((px, py)) = ui.pointer()
                 {
-                    let hit = heatmap_hit_date(&hm_snap, c_rect.w, px - c_rect.x, py - c_rect.y);
+                    let hit = heatmap_hit_date(
+                        &hm_cache.heatmap,
+                        c_rect.w,
+                        Some(c_rect.h),
+                        px - c_rect.x,
+                        py - c_rect.y,
+                    );
                     app.hovered_heatmap_date = hit;
                     if hit.is_some() {
                         ui.set_cursor(CursorIcon::Pointer);
@@ -357,7 +397,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
                 let focus_day = app
                     .hovered_heatmap_date
                     .or(app.selected_heatmap_date)
-                    .and_then(|d| hm_snap.find_day(d));
+                    .and_then(|d| hm_cache.heatmap.find_day(d));
                 ui.flow()
                     .w_fill()
                     .items_center()
@@ -377,10 +417,10 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
                             .font_medium()
                             .mono();
                         } else {
-                            let total_hrs = hm_snap.total_time_minutes as f64 / 60.0;
+                            let total_hrs = hm_cache.heatmap.total_time_minutes as f64 / 60.0;
                             ui.text(format!(
                                 "近一年：工时 {total_hrs:.1}h · 活跃笔记 {} 篇次 · 完成任务 {} 项（悬停或点击方格查看单日）",
-                                hm_snap.total_notes, hm_snap.total_tasks_done
+                                hm_cache.heatmap.total_notes, hm_cache.heatmap.total_tasks_done
                             ))
                             .text_sm()
                             .muted();
@@ -489,6 +529,7 @@ pub fn render_main(app: &mut KejianApp, ui: &mut Ui<'_>, kpi_cols: usize) {
                 .table(&cols, rows.len())
                 .h(table_h)
                 .row_height(t.row_height)
+                .striped()
                 .selected(&mut selected_row)
                 .show(|row, idx| {
                     let r = &rows[idx];
@@ -647,5 +688,45 @@ pub fn render_right(app: &mut KejianApp, ui: &mut Ui<'_>) {
     }
     if let Some(txt) = copy_row_text {
         app.copy_to_clipboard(&txt, "已复制分组明细");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use kejian_core::aggregation::build_activity_heatmap;
+
+    #[test]
+    fn heatmap_geometry_fits_narrow_width_and_roundtrips_hit_test() {
+        let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let hm = build_activity_heatmap(today, 53, &[], &[], &[], offset);
+
+        // 窄屏 320px：53 列不得横向溢出画布宽度
+        let g_narrow = heatmap_geometry(320.0, None, hm.weeks());
+        let right_edge = g_narrow.left + g_narrow.cols as f32 * g_narrow.step;
+        assert!(
+            right_edge <= 320.0 + 1.0,
+            "heatmap overflowed narrow canvas: right_edge={right_edge}"
+        );
+
+        // 高度约束：当容器高度偏小，底行（row=6）仍不得被裁切
+        let g_capped = heatmap_geometry(900.0, Some(90.0), hm.weeks());
+        assert!(
+            g_capped.total_h <= 90.5,
+            "heatmap exceeded max_h: total_h={}",
+            g_capped.total_h
+        );
+
+        // 命中测试与绘制坐标完全一致
+        let g = heatmap_geometry(900.0, None, hm.weeks());
+        let col = 10usize;
+        let row = 6usize;
+        let cx = g.left + col as f32 * g.step + g.cell * 0.5;
+        let cy = g.top + row as f32 * g.step + g.cell * 0.5;
+        let expected = hm.days[col * 7 + row].date;
+        assert_eq!(heatmap_hit_date(&hm, 900.0, Some(g.total_h), cx, cy), Some(expected));
+        assert_eq!(heatmap_hit_date(&hm, 900.0, Some(g.total_h), 2.0, 2.0), None);
     }
 }

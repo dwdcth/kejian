@@ -2239,7 +2239,11 @@ async fn web_reports_heatmap_and_timeline_auto_timer_checkbox() {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let html = body_text(resp).await;
-        assert!(html.contains("活动热力图（近一年）"), "missing heatmap card for {metric}");
+        assert!(html.contains("活动热力图（近一年"), "missing heatmap card for {metric}");
+        assert!(
+            html.contains("仅本人") || html.contains("全组织"),
+            "missing heatmap scope label for {metric}"
+        );
         assert!(
             html.contains(&format!(r#"data-metric="{metric}""#)),
             "missing data-metric={metric}"
@@ -2259,5 +2263,170 @@ async fn web_reports_heatmap_and_timeline_auto_timer_checkbox() {
         .unwrap();
     assert_eq!(tl_resp.status(), StatusCode::OK);
     let tl_html = body_text(tl_resp).await;
+    assert!(tl_html.contains(r#"name="auto_timer_present" value="1""#));
     assert!(tl_html.contains(r#"name="auto_timer" value="1" checked"#));
+}
+
+#[tokio::test]
+async fn web_timer_start_respects_timezone_and_rejects_invalid_manual_bounds() {
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    let app_ctx = setup_app().await;
+    let (user, org, token) =
+        create_user_with_token(&app_ctx.state.db, "TZ User", "tz@example.test").await;
+    // 将用户时区设为 Asia/Shanghai (UTC+8)
+    let mut u_am: kejian_core::entities::users::ActiveModel = user.into();
+    u_am.timezone = Set("Asia/Shanghai".to_string());
+    u_am.update(&app_ctx.state.db).await.unwrap();
+
+    let app = build_router(app_ctx.state.clone());
+
+    // 1. 合法手动补录：本地 09:00-10:30 应存为 UTC 01:00-02:30
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/web/timers/start")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "description=TZBackfill&auto_timer_present=1&date=2026-04-10&start_time=09%3A00&end_time=10%3A30",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        ok_resp.headers().get(header::LOCATION).unwrap(),
+        "/web/timeline?day=2026-04-10"
+    );
+    let entries = kejian_core::entities::time_entries::Entity::find()
+        .filter(kejian_core::entities::time_entries::Column::OrganizationId.eq(org.id))
+        .all(&app_ctx.state.db)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].start,
+        chrono::NaiveDate::from_ymd_opt(2026, 4, 10)
+            .unwrap()
+            .and_hms_opt(1, 0, 0)
+            .unwrap()
+    );
+    assert_eq!(
+        entries[0].end_,
+        Some(
+            chrono::NaiveDate::from_ymd_opt(2026, 4, 10)
+                .unwrap()
+                .and_hms_opt(2, 30, 0)
+                .unwrap()
+        )
+    );
+
+    // 2. 取消勾选自动计时但缺少 end_time → 重定向 err=bad_time，且不启动 live timer
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/web/timers/start")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "description=BadManual&auto_timer_present=1&date=2026-04-10&start_time=09%3A00&end_time=",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::SEE_OTHER);
+    assert!(
+        bad_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("err=bad_time")
+    );
+
+    // 3. 勾选自动计时且同时提交起止时间 → 重定向 err=conflict_auto_time，且不创建记录
+    let conflict_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/web/timers/start")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "description=Conflict&auto_timer_present=1&auto_timer=1&date=2026-04-10&start_time=09%3A00&end_time=10%3A00",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::SEE_OTHER);
+    assert!(
+        conflict_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("err=conflict_auto_time")
+    );
+
+    let after_entries = kejian_core::entities::time_entries::Entity::find()
+        .filter(kejian_core::entities::time_entries::Column::OrganizationId.eq(org.id))
+        .all(&app_ctx.state.db)
+        .await
+        .unwrap();
+    assert_eq!(after_entries.len(), 1, "invalid submissions must not create entries");
+}
+
+#[tokio::test]
+async fn web_reports_percent_encodes_metric_links_and_assets_have_pinyin_and_dark_theme() {
+    let app_ctx = setup_app().await;
+    let (_user, _org, token) =
+        create_user_with_token(&app_ctx.state.db, "Enc User", "enc@example.test").await;
+    let app = build_router(app_ctx.state.clone());
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/web/reports?group=project&start=2026-01-01%26x%3D1")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(
+        html.contains("start=2026-01-01%26x%3D1"),
+        "expected percent-encoded query param in metric tab href"
+    );
+    assert!(
+        !html.contains("start=2026-01-01&amp;x=1"),
+        "raw & must not leak into href query params"
+    );
+
+    let editor_js = include_str!("../web/editor.js");
+    for initial in ["bt", "dm", "db", "bg", "yy", "fgx", "gs", "tp"] {
+        let matched = editor_js
+            .lines()
+            .filter(|l| l.contains("keys:"))
+            .any(|l| l.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == initial));
+        assert!(
+            matched,
+            "editor.js SLASH_COMMANDS missing pinyin initial {initial:?}"
+        );
+    }
+    let app_css = include_str!("../web/app.css");
+    assert!(app_css.contains(r#":root:not([data-theme="light"])"#));
+    assert!(app_css.contains(r#":root[data-theme="dark"]"#));
+    assert!(app_css.contains("--hm-combined-1"));
 }
